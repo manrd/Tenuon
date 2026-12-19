@@ -1,0 +1,85 @@
+[build-system]
+requires = ["scikit-build-core>=0.10,<2", "nanobind>=2.2,<4"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "tenuon"
+version = "0.1.0"
+description = "Lean C++20, CUDA, and Python compute kernel library for scientific continuum mechanics"
+authors = [
+    { name = "Manuel Alejandro Rodriguez Diaz, PhD" }
+]
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.24,<3",
+]
+
+[project.urls]
+Homepage = "https://github.com/manrd/Tenuon"
+Repository = "https://github.com/manrd/Tenuon"
+Issues = "https://github.com/manrd/Tenuon/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0,<10",
+    "ruff>=0.9,<1",
+]
+
+[tool.scikit-build]
+cmake.version = ">=3.22"
+ninja.make-fallback = true
+wheel.packages = ["python/tenuon"]
+sdist.include = [
+    "CMakeLists.txt",
+    "cmake/*",
+    "include/**/*",
+    "src/**/*",
+    "python/**/*",
+    "LICENSE",
+    "README.md",
+]
+cmake.define.TENUON_BUILD_PYTHON = "ON"
+cmake.define.TENUON_BUILD_TESTS = "OFF"
+cmake.define.TENUON_BUILD_BENCHMARKS = "OFF"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+addopts = "-p no:cacheprovider"
+markers = [
+    "cuda: tests requiring a CUDA-enabled build and NVIDIA GPU",
+]
+
+[tool.ruff]
+line-length = 130
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "D"]
+ignore = [
+    "E501",
+    "E741",
+    "B905",
+    "D105",
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011", "D"]
+"__init__.py" = ["F401"]

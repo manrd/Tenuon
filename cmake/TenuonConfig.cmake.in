@@ -1,0 +1,12 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+find_dependency(OpenMP)
+
+if(@TENUON_CUDA_ACTIVE@)
+    find_dependency(CUDAToolkit)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/TenuonTargets.cmake")
+check_required_components(Tenuon)

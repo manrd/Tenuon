@@ -1,0 +1,135 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <vector>
+
+#include "tenuon/core/config.hpp"
+#include "tenuon/core/device_buffer.hpp"
+#include "tenuon/core/math_types.hpp"
+#include "tenuon/core/precision.hpp"
+#include "tenuon/core/scratch_arena.hpp"
+#include "tenuon/core/stream.hpp"
+#include "tenuon/core/views.hpp"
+
+#define TENUON_TEST_CHECK(cond)                                                 \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            std::cerr << "CHECK FAILED at " << __FILE__ << ":" << __LINE__      \
+                      << ": " << #cond << "\n";                                 \
+            std::exit(1);                                                       \
+        }                                                                       \
+    } while (0)
+
+namespace {
+
+template <typename Real>
+void test_buffer_invariants(tenuon::core::Backend backend) {
+    using namespace tenuon::core;
+
+    Stream stream(backend);
+    DeviceBuffer<Real> buf(backend);
+    TENUON_TEST_CHECK(buf.empty());
+    TENUON_TEST_CHECK(buf.size() == 0U);
+    TENUON_TEST_CHECK(buf.capacity() == 0U);
+
+    constexpr std::size_t kCap = 2048U;
+    buf.reserve(kCap, stream);
+    TENUON_TEST_CHECK(buf.capacity() >= kCap);
+    TENUON_TEST_CHECK(buf.size() == 0U);
+
+    const Real* const base_ptr = buf.data();
+    TENUON_TEST_CHECK(base_ptr != nullptr);
+    const auto addr = reinterpret_cast<std::uintptr_t>(base_ptr);
+    TENUON_TEST_CHECK((addr % kAlignmentBytes) == 0U);
+
+    for (std::size_t step = 1U; step <= 100U; ++step) {
+        const std::size_t n = (step * 17U) % kCap + 1U;
+        buf.resize(n, stream);
+        TENUON_TEST_CHECK(buf.size() == n);
+        TENUON_TEST_CHECK(buf.data() == base_ptr);
+    }
+
+    constexpr std::size_t kCount = 512U;
+    std::vector<Real> h_in(kCount);
+    std::vector<Real> h_out(kCount, Real(0));
+    for (std::size_t i = 0; i < kCount; ++i) {
+        h_in[i] = static_cast<Real>(i) * Real(0.25) - Real(10.0);
+    }
+
+    buf.copy_from_host(h_in.data(), kCount, stream);
+    TENUON_TEST_CHECK(buf.data() == base_ptr);
+    buf.copy_to_host(h_out.data(), kCount, stream);
+    stream.synchronize();
+
+    for (std::size_t i = 0; i < kCount; ++i) {
+        TENUON_TEST_CHECK(std::abs(h_out[i] - h_in[i]) == Real(0));
+    }
+
+    buf.reserve(kCap * 2U, stream);
+    TENUON_TEST_CHECK(buf.capacity() >= kCap * 2U);
+    TENUON_TEST_CHECK((reinterpret_cast<std::uintptr_t>(buf.data()) % kAlignmentBytes) == 0U);
+
+    std::vector<Real> h_after_grow(kCount, Real(0));
+    buf.copy_to_host(h_after_grow.data(), kCount, stream);
+    stream.synchronize();
+    for (std::size_t i = 0; i < kCount; ++i) {
+        TENUON_TEST_CHECK(std::abs(h_after_grow[i] - h_in[i]) == Real(0));
+    }
+
+    ScratchArena arena(backend);
+    {
+        auto scratch = arena.allocate<Real>(1024U, stream);
+        TENUON_TEST_CHECK(scratch.size() == 1024U);
+        TENUON_TEST_CHECK(scratch.data() != nullptr);
+        TENUON_TEST_CHECK((reinterpret_cast<std::uintptr_t>(scratch.data()) % kAlignmentBytes) == 0U);
+    }
+    stream.synchronize();
+}
+
+template <typename Real>
+void test_math_and_views() {
+    using namespace tenuon::core;
+
+    const Vec3<Real> a{Real(1), Real(2), Real(3)};
+    const Vec3<Real> b{Real(-4), Real(5), Real(6)};
+    const Real d = dot(a, b);
+    TENUON_TEST_CHECK(std::abs(d - Real(24)) < Real(1e-5));
+
+    const Vec3<Real> c = cross(a, b);
+    TENUON_TEST_CHECK(std::abs(c.x - Real(-3)) < Real(1e-5));
+    TENUON_TEST_CHECK(std::abs(c.y - Real(-18)) < Real(1e-5));
+    TENUON_TEST_CHECK(std::abs(c.z - Real(13)) < Real(1e-5));
+
+    const Vec4<Real> v4 = Vec4<Real>::from_xyz(a, Real(7));
+    TENUON_TEST_CHECK(v4.w == Real(7));
+    TENUON_TEST_CHECK(v4.xyz().y == Real(2));
+
+    std::vector<Real> mat_data(12U, Real(0));
+    auto row_view = MatrixView<Real>::make(mat_data.data(), 3, 4, Layout::RowMajor);
+    row_view.at(2, 1) = Real(42);
+    TENUON_TEST_CHECK(mat_data[2U * 4U + 1U] == Real(42));
+
+    auto col_view = MatrixView<Real>::make(mat_data.data(), 3, 4, Layout::ColMajor);
+    col_view.at(2, 1) = Real(99);
+    TENUON_TEST_CHECK(mat_data[1U * 3U + 2U] == Real(99));
+}
+
+}  // namespace
+
+int main() {
+    test_math_and_views<float>();
+    test_math_and_views<double>();
+
+    test_buffer_invariants<float>(tenuon::core::Backend::Cpu);
+    test_buffer_invariants<double>(tenuon::core::Backend::Cpu);
+
+    if (tenuon::core::has_cuda_backend()) {
+        test_buffer_invariants<float>(tenuon::core::Backend::Cuda);
+        test_buffer_invariants<double>(tenuon::core::Backend::Cuda);
+        std::cout << "test_core_buffers: CPU + CUDA passed\n";
+    } else {
+        std::cout << "test_core_buffers: CPU passed (CUDA unavailable)\n";
+    }
+    return 0;
+}
