@@ -9,7 +9,7 @@
 
 namespace tenuon::interact {
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
 namespace detail {
 
 template <typename TargetView, typename SourceView, typename OutputView,
@@ -151,7 +151,7 @@ void tiled_reduce(
         return;
     }
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
     tenuon::core::require_cuda_stream(stream, "tiled_reduce");
     const int targets_per_block = BLOCK_SIZE * TARGETS_PER_THREAD;
     const int grid = static_cast<int>((targets.size + targets_per_block - 1) / targets_per_block);

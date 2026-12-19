@@ -9,7 +9,7 @@
 
 namespace tenuon::interact {
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
 namespace detail {
 
 /// ColMajor coalesced kernel: threadIdx.x maps to target row i, sources j are tiled in shared memory.
@@ -277,7 +277,7 @@ void tiled_assemble(
         return;
     }
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
     tenuon::core::require_cuda_stream(stream, "tiled_assemble");
     if (out.layout == tenuon::core::Layout::ColMajor) {
         const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
@@ -415,7 +415,7 @@ void tiled_assemble_dual(
         return;
     }
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
     tenuon::core::require_cuda_stream(stream, "tiled_assemble_dual");
     const tenuon::core::Layout layout =
         (out_a.ptr != nullptr) ? out_a.layout : out_b.layout;

@@ -10,7 +10,7 @@
 
 namespace tenuon::interact {
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
 namespace detail {
 
 template <typename Real>
@@ -115,7 +115,7 @@ void axpby(
         return;
     }
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
     tenuon::core::require_cuda_stream(stream, "axpby");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((y.size + kBlock - 1) / kBlock);
@@ -163,7 +163,7 @@ void axpbypcz(
         return;
     }
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
     tenuon::core::require_cuda_stream(stream, "axpbypcz");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((w.size + kBlock - 1) / kBlock);
@@ -215,7 +215,7 @@ void fused_update_vec3(
         return;
     }
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
     tenuon::core::require_cuda_stream(stream, "fused_update_vec3");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((x.size + kBlock - 1) / kBlock);

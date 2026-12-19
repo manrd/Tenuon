@@ -307,7 +307,7 @@ void precompute_polygons_3d_from_corners_cpu(
     }
 }
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
 namespace detail {
 
 template <typename Real>
@@ -948,7 +948,7 @@ inline void laplace_polygon_single_matvec_cpu(
     }
 }
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_CUDA_DEVICE_COMPILATION
 namespace detail {
 
 /// Tiled single-layer multi-column matvec kernel (K <= 6 fast path in registers, zero global RMW).

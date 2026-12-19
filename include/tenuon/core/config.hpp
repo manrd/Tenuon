@@ -13,6 +13,12 @@
     #define TENUON_CUDA_ENABLED 0
 #endif
 
+#if TENUON_CUDA_ENABLED && defined(__CUDACC__)
+    #define TENUON_CUDA_DEVICE_COMPILATION 1
+#else
+    #define TENUON_CUDA_DEVICE_COMPILATION 0
+#endif
+
 #if defined(__CUDACC__)
     #define TENUON_HD __host__ __device__
     #define TENUON_HOST __host__
