@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpu-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          python -m pip install --upgrade pip
+          python -m pip install scikit-build-core nanobind numpy pytest ruff
+      - name: Lint with ruff
+        run: ruff check .
+      - name: Build and run C++ tests (CPU-only)
+        run: |
+          cmake -S . -B build/ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTENUON_ENABLE_CUDA=OFF \
+            -DTENUON_BUILD_PYTHON=OFF \
+            -DTENUON_BUILD_TESTS=ON \
+            -DTENUON_BUILD_BENCHMARKS=ON
+          cmake --build build/ci
+          ctest --test-dir build/ci --output-on-failure
+      - name: Build and test Python extension
+        run: |
+          python -m pip install --no-build-isolation -e .
+          python -m pytest -v
+
+  cpu-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install build and test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install scikit-build-core nanobind ninja cmake numpy pytest ruff
+      - name: Lint with ruff
+        run: ruff check .
+      - name: Build and run C++ tests (CPU-only)
+        run: |
+          cmake -S . -B build/ci -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DTENUON_ENABLE_CUDA=OFF `
+            -DTENUON_BUILD_PYTHON=OFF `
+            -DTENUON_BUILD_TESTS=ON `
+            -DTENUON_BUILD_BENCHMARKS=ON
+          cmake --build build/ci
+          ctest --test-dir build/ci --output-on-failure
+      - name: Build and test Python extension
+        run: |
+          python -m pip install --no-build-isolation -e .
+          python -m pytest -v
