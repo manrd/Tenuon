@@ -1,5 +1,13 @@
 # Per-target compiler and linker flag helpers for Tenuon.
 # Supports Windows MSVC, Linux GCC/Clang, and optional CUDA nvcc.
+#
+# Floating-Point Policy:
+#   - Strict IEEE-754 arithmetic is the default (/fp:precise on MSVC; no fast-math).
+#   - Hardware FMA contraction (--fmad=true on nvcc, standard FMA intrinsics on CPU)
+#     stays enabled by default; cross-backend numerical parity is verified to < 1e-12
+#     relative L2 in FP64 and < 1e-5 in FP32.
+#   - Opt-in fast math (TENUON_INTERACT_FAST_MATH=ON) is scoped strictly to CUDA
+#     interact/ops targets.
 
 include(CheckCXXCompilerFlag)
 
@@ -11,17 +19,24 @@ function(tenuon_apply_cxx_flags target_name)
             $<$<COMPILE_LANGUAGE:CXX>:/permissive->
             $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
             $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
-        )
-        # Keep strict IEEE-754 floating-point semantics by default.
-        target_compile_options(${target_name} PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:/fp:precise>
         )
+        if(TENUON_WARNINGS_AS_ERRORS)
+            target_compile_options(${target_name} PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:/WX>
+            )
+        endif()
     else()
         target_compile_options(${target_name} PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:-Wall>
             $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
             $<$<COMPILE_LANGUAGE:CXX>:-Wpedantic>
         )
+        if(TENUON_WARNINGS_AS_ERRORS)
+            target_compile_options(${target_name} PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:-Werror>
+            )
+        endif()
     endif()
 
     if(OpenMP_CXX_FOUND)

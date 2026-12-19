@@ -10,14 +10,15 @@
 namespace tenuon::ops {
 
 // ---------------------------------------------------------------------------
-// Biot-Savart CPU and CUDA entry points (instantiated for float and double)
+// Biot-Savart and vec_ops CPU entry points
 // ---------------------------------------------------------------------------
 template <typename Real>
 void launch_biot_savart_segment_eval_cpu(
     tenuon::core::ConstVec3AoS<Real> targets,
     SegmentSourceView<Real> sources,
     tenuon::core::Vec3AoS<Real> out,
-    Regularization reg);
+    Regularization reg,
+    AccumulateMode acc_mode = AccumulateMode::Auto);
 
 template <typename Real>
 void launch_biot_savart_segment_matrix_cpu(
@@ -31,7 +32,8 @@ void launch_biot_savart_ray_eval_cpu(
     tenuon::core::ConstVec3AoS<Real> targets,
     RaySourceView<Real> sources,
     tenuon::core::Vec3AoS<Real> out,
-    Regularization reg);
+    Regularization reg,
+    AccumulateMode acc_mode = AccumulateMode::Auto);
 
 template <typename Real>
 void launch_biot_savart_ray_matrix_cpu(
@@ -67,45 +69,50 @@ void launch_fused_update_vec3_cpu(
     tenuon::core::ConstVec3AoS<Real> v2,
     tenuon::core::Vec3<Real> c0);
 
-template <typename Real>
+// ---------------------------------------------------------------------------
+// Planar Laplace CPU entry points (FP64 compute; float or double matrix out)
+// ---------------------------------------------------------------------------
+template <typename OutReal>
 void launch_laplace_polygon_matrices_cpu(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    tenuon::core::MatrixView<Real> out_double,
-    tenuon::core::MatrixView<Real> out_single);
+    tenuon::core::MatrixView<OutReal> out_double,
+    tenuon::core::MatrixView<OutReal> out_single);
 
-template <typename Real>
 void launch_laplace_polygon_eval_cpu(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    WeightedPolygon3DView<Real> polys,
-    Real reg_radius,
+    tenuon::core::ConstVec3AoS<double> targets,
+    WeightedPolygon3DView<double> polys,
+    double reg_radius,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    PotentialAndGradOutputView<Real> out);
+    PotentialAndGradOutputView<double> out);
 
-template <typename Real>
 void launch_laplace_polygon_single_matvec_cpu(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
-    const Real* sigma,
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* sigma,
     tenuon::core::Index n_cols,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    Real* out);
+    double* out);
 
 #if TENUON_CUDA_ENABLED
+// ---------------------------------------------------------------------------
+// Biot-Savart and vec_ops CUDA entry points
+// ---------------------------------------------------------------------------
 template <typename Real>
 void launch_biot_savart_segment_eval_cuda(
     tenuon::core::ConstVec3AoS<Real> targets,
     SegmentSourceView<Real> sources,
     tenuon::core::Vec3AoS<Real> out,
     Regularization reg,
-    const tenuon::core::Stream& stream);
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode = AccumulateMode::Auto);
 
 template <typename Real>
 void launch_biot_savart_segment_matrix_cuda(
@@ -121,7 +128,8 @@ void launch_biot_savart_ray_eval_cuda(
     RaySourceView<Real> sources,
     tenuon::core::Vec3AoS<Real> out,
     Regularization reg,
-    const tenuon::core::Stream& stream);
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode = AccumulateMode::Auto);
 
 template <typename Real>
 void launch_biot_savart_ray_matrix_cuda(
@@ -161,38 +169,45 @@ void launch_fused_update_vec3_cuda(
     tenuon::core::Vec3<Real> c0,
     const tenuon::core::Stream& stream);
 
-template <typename Real>
+// ---------------------------------------------------------------------------
+// Planar Laplace CUDA entry points (FP64 compute; float or double matrix out)
+// ---------------------------------------------------------------------------
+void launch_precompute_polygons_3d_cuda(
+    const double* corners,
+    tenuon::core::Index n_polys,
+    Polygon3DElement<double>* out,
+    const tenuon::core::Stream& stream);
+
+template <typename OutReal>
 void launch_laplace_polygon_matrices_cuda(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    tenuon::core::MatrixView<Real> out_double,
-    tenuon::core::MatrixView<Real> out_single,
+    tenuon::core::MatrixView<OutReal> out_double,
+    tenuon::core::MatrixView<OutReal> out_single,
     const tenuon::core::Stream& stream);
 
-template <typename Real>
 void launch_laplace_polygon_eval_cuda(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    WeightedPolygon3DView<Real> polys,
-    Real reg_radius,
+    tenuon::core::ConstVec3AoS<double> targets,
+    WeightedPolygon3DView<double> polys,
+    double reg_radius,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    PotentialAndGradOutputView<Real> out,
+    PotentialAndGradOutputView<double> out,
     const tenuon::core::Stream& stream);
 
-template <typename Real>
 void launch_laplace_polygon_single_matvec_cuda(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
-    const Real* sigma,
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* sigma,
     tenuon::core::Index n_cols,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    Real* out,
+    double* out,
     const tenuon::core::Stream& stream);
 #endif
 

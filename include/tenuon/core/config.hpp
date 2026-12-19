@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -36,6 +37,12 @@
     #define TENUON_RESTRICT __restrict__
 #endif
 
+#if defined(__CUDA_ARCH__)
+    #define TENUON_UNROLL _Pragma("unroll")
+#else
+    #define TENUON_UNROLL
+#endif
+
 #if TENUON_CUDA_ENABLED
     #define TENUON_CUDA_CHECK(call)                                                     \
         do {                                                                            \
@@ -66,10 +73,34 @@ enum class Backend : std::uint8_t {
     Cuda = 2,
 };
 
-/// Round byte count up to a multiple of a power-of-two alignment.
-[[nodiscard]] constexpr std::size_t align_up(
+/// Convert a host size_t dimension to 32-bit Index with overflow checking.
+[[nodiscard]] inline Index checked_index(std::size_t n, const char* name) {
+    if (n > static_cast<std::size_t>(std::numeric_limits<Index>::max())) {
+        throw std::overflow_error(
+            std::string(name) + " length exceeds int32 maximum (" +
+            std::to_string(std::numeric_limits<Index>::max()) + ")");
+    }
+    return static_cast<Index>(n);
+}
+
+/// Checked multiplication of count * elem_bytes, throwing std::overflow_error on overflow.
+[[nodiscard]] inline std::size_t checked_byte_size(std::size_t count, std::size_t elem_bytes) {
+    if (elem_bytes != 0U && count > (std::numeric_limits<std::size_t>::max() / elem_bytes)) {
+        throw std::overflow_error("Buffer byte size overflows size_t");
+    }
+    return count * elem_bytes;
+}
+
+/// Round byte count up to a multiple of a power-of-two alignment with overflow guard.
+[[nodiscard]] inline std::size_t align_up(
     std::size_t bytes,
-    std::size_t alignment = kAlignmentBytes) noexcept {
+    std::size_t alignment = kAlignmentBytes) {
+    if (alignment == 0U || (alignment & (alignment - 1U)) != 0U) {
+        throw std::invalid_argument("align_up requires a non-zero power-of-two alignment");
+    }
+    if (bytes > (std::numeric_limits<std::size_t>::max() - (alignment - 1U))) {
+        throw std::overflow_error("align_up byte count overflows size_t");
+    }
     return (bytes + alignment - 1U) & ~(alignment - 1U);
 }
 
@@ -90,6 +121,14 @@ enum class Backend : std::uint8_t {
         return has_cuda_backend() ? Backend::Cuda : Backend::Cpu;
     }
     return requested;
+}
+
+/// Require an explicit concrete backend (Cpu or Cuda); rejects Backend::Auto.
+inline void require_concrete_backend(Backend backend, const char* caller) {
+    if (backend == Backend::Auto) {
+        throw std::invalid_argument(
+            std::string(caller) + " requires a concrete Backend (Cpu or Cuda), not Backend::Auto");
+    }
 }
 
 }  // namespace tenuon::core

@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/device_buffer.hpp"
@@ -55,6 +56,7 @@ private:
     tenuon::core::DeviceBuffer<std::int64_t> ipiv_{tenuon::core::Backend::Cpu};
     tenuon::core::DeviceBuffer<std::uint8_t> dev_workspace_{tenuon::core::Backend::Cpu};
     tenuon::core::DeviceBuffer<int> dev_info_{tenuon::core::Backend::Cpu};
+    std::vector<std::uint8_t> host_workspace_{};
     tenuon::core::Index n_ = 0;
     bool factorized_ = false;
 };

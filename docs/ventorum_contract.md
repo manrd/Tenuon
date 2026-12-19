@@ -44,6 +44,7 @@ The audit found two distinct regularization models in use across the consumer, p
    - **Finite segment:** Let $d_{01} = \mathbf{r}_0 \cdot \mathbf{r}_1$, $d_{02} = \mathbf{r}_0 \cdot \mathbf{r}_2$, $r_1 = \sqrt{|\mathbf{r}_1|^2 + \epsilon}$, $r_2 = \sqrt{|\mathbf{r}_2|^2 + \epsilon}$.
      - Over the segment ($d_{01} \ge 0$ and $d_{02} \le 0$):
        $$\mathbf{u}(\mathbf{x}_p) = \frac{\Gamma}{4\pi} \, \frac{\mathbf{r}_1 \times \mathbf{r}_2}{|\mathbf{r}_1 \times \mathbf{r}_2|^2 + r_c^2 |\mathbf{r}_0|^2} \, \left(\mathbf{r}_0 \cdot \left(\frac{\mathbf{r}_1}{r_1} - \frac{\mathbf{r}_2}{r_2}\right)\right)$$
+       Implementation note: Tenuon evaluates the projection factor $\mathbf{r}_0 \cdot (\mathbf{r}_1 / r_1 - \mathbf{r}_2 / r_2)$ in cancellation-free algebraic form using the exact identity $\mathbf{r}_0 \cdot (\mathbf{r}_1/r_1 - \mathbf{r}_2/r_2) = (r_1 + r_2)(r_1 r_2 - \mathbf{r}_1 \cdot \mathbf{r}_2) / (r_1 r_2)$, replacing $r_1 r_2 - \mathbf{r}_1 \cdot \mathbf{r}_2$ with $|\mathbf{r}_1 \times \mathbf{r}_2|^2 / (r_1 r_2 + \mathbf{r}_1 \cdot \mathbf{r}_2)$ when $\mathbf{r}_1 \cdot \mathbf{r}_2 \ge 0$. This preserves full precision for slender segments ($h \ll L$).
      - Outside the segment ($d_{01} < 0$ or $d_{02} > 0$), with $D^2 = |\mathbf{r}_1|^2$ if $d_{01} < 0$ else $|\mathbf{r}_2|^2$, and $e = r_1 r_2 + \mathbf{r}_1 \cdot \mathbf{r}_2$:
        $$\mathbf{u}(\mathbf{x}_p) = \frac{\Gamma}{4\pi} \, \frac{(\mathbf{r}_1 \times \mathbf{r}_2)(r_1 + r_2)}{r_1 r_2 \, e} \, \frac{D^2}{D^2 + r_c^2}$$
      - Guard denominator against zero with $\epsilon = 10^{-300}$ (FP64) or $\epsilon = 10^{-30}$ (FP32), returning zero when the denominator is at or below $\epsilon$.
@@ -58,8 +59,9 @@ The audit found two distinct regularization models in use across the consumer, p
    - Segment: $\frac{\Gamma}{4\pi} \frac{(\mathbf{r}_1 \times \mathbf{r}_2)(r_1 + r_2)}{r_1 r_2(r_1 r_2 + \mathbf{r}_1 \cdot \mathbf{r}_2) + \frac{1}{2} r_c^2 |\mathbf{r}_0|^2 + \epsilon}$.
    - Ray: cancellation-free branchless form with $R_\sigma = \sqrt{|\mathbf{r}|^2 + r_c^2}$.
 
-3. **`Cutoff` (Finite-part singular cutoff for planar double-layer boundary gradients):**
-   - Evaluates the exact cancellation-free segment kernel (using $|\mathbf{r}_1 \times \mathbf{r}_2|^2 / (r_1 r_2 - \mathbf{r}_1 \cdot \mathbf{r}_2)$ when $\mathbf{r}_1 \cdot \mathbf{r}_2 < 0$) and returns zero if $r_1 \le \tau$, $r_2 \le \tau$, or ($\mathbf{r}_1 \cdot \mathbf{r}_2 < 0$ and $|\mathbf{r}_1 \times \mathbf{r}_2|^2 \le \tau^2 |\mathbf{r}_0|^2$).
+3. **`Cutoff` (Finite-part singular cutoff for line integrals and planar double-layer boundary gradients):**
+   - Segment: evaluates the exact cancellation-free segment kernel (using $|\mathbf{r}_1 \times \mathbf{r}_2|^2 / (r_1 r_2 - \mathbf{r}_1 \cdot \mathbf{r}_2)$ when $\mathbf{r}_1 \cdot \mathbf{r}_2 < 0$) and returns zero if $r_1 \le \tau$, $r_2 \le \tau$, or ($\mathbf{r}_1 \cdot \mathbf{r}_2 < 0$ and $|\mathbf{r}_1 \times \mathbf{r}_2|^2 \le \tau^2 |\mathbf{r}_0|^2$).
+   - Ray: evaluates the exact singular ray kernel ($\mathbf{c} / (r(r - a))$ for $a < 0$, or $\mathbf{c}(1 + a/r) / |\mathbf{c}|^2$ for $a \ge 0$) and returns zero if $r \le \tau$ or ($a \ge 0$ and $|\mathbf{c}|^2 \le \tau^2$).
 
 ### 2.3 Planar 3D Polygon Laplace Layer Potentials
 
@@ -113,9 +115,10 @@ All signs in the consumer match the following exact conventions:
 | Multi-RHS vectors | `(M, K)` or `(M,)` | C-contiguous | `float64` or `float32` | Accept 1D `(M,)` or 2D `(M, K)` |
 | Index / group arrays | `(N,)` | C-contiguous | `int64` (CPU), `int32` (GPU) | Internal kernel `Index = int32_t`; Python bindings accept `int32` directly (zero-copy) and validate bounds if converting `int64` |
 
-### Float32 Precision Note from Consumer Audit
-- For Biot-Savart in FP32, the consumer uses compensated float32 pairs (Dekker 1971; Ogita, Rump, and Oishi 2005) and FP64 accumulation over sources when targets sit near filament lines or far from the origin. Tenuon's `Precision<StorageT, ComputeT>` and `tiled_reduce` `acc_type` support FP32 storage with FP64 accumulation cleanly.
-- For 3D planar Laplace potentials, the consumer enforces FP64 geometry and near-field assembly arithmetic, optionally storing the assembled matrix in FP32 to halve VRAM usage before LU factorization.
+### Precision, Accumulation, and FMA Contraction Policy
+- **Float32 Biot-Savart accumulation:** By default (`accumulate="auto"`), FP32 pairwise reductions use compensated Neumaier FP32 summation (`NeumaierVec3<float>`). Callers who need full FP64 accumulation over large source counts can pass `accumulate="float64"`.
+- **Planar 3D Laplace precision:** Tenuon enforces FP64 geometry and near-field assembly arithmetic. Matrix assembly accepts `out_dtype="float32"` to cast the assembled FP64 values directly to FP32 output arrays without extra copies.
+- **IEEE-754 arithmetic and FMA contraction:** Strict IEEE-754 arithmetic is the default (`TENUON_INTERACT_FAST_MATH=OFF`). CUDA compilation retains NVCC default IEEE-754 fused multiply-add contraction (`--fmad=true`, which is IEEE-754 compliant single-rounding FMA). Documented CPU-to-CUDA cross-backend parity tolerances are `< 1e-12` relative (`< 1e-13` absolute) in FP64 and `< 1e-5` relative in FP32.
 
 ---
 

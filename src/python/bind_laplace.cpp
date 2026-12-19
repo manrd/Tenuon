@@ -15,6 +15,7 @@
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/stream.hpp"
+#include "tenuon/ops/dense_lu.hpp"
 #include "tenuon/ops/dispatch.hpp"
 #include "tenuon/ops/laplace_polygon.cuh"
 
@@ -24,15 +25,89 @@ namespace tenuon::py {
 
 namespace {
 
-using PolyBufferVariant = std::variant<
-    tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<float>>,
-    tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<double>>>;
-
 struct PyPolygon3DGeom {
-    PolyBufferVariant storage;
+    tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<double>> storage{tenuon::core::Backend::Cpu};
     tenuon::core::Index count = 0;
-    std::string dtype_name;
     tenuon::core::Backend backend = tenuon::core::Backend::Cpu;
+};
+
+struct PyDenseLU {
+    std::variant<tenuon::ops::DenseLU<float>, tenuon::ops::DenseLU<double>> solver;
+    std::string dtype_name;
+
+    explicit PyDenseLU(const std::string& dtype) : dtype_name(dtype) {
+        if (dtype == "float64" || dtype == "f64") {
+            dtype_name = "float64";
+            solver.emplace<tenuon::ops::DenseLU<double>>();
+        } else if (dtype == "float32" || dtype == "f32") {
+            dtype_name = "float32";
+            solver.emplace<tenuon::ops::DenseLU<float>>();
+        } else {
+            throw nb::value_error("DenseLU dtype must be 'float64' or 'float32'");
+        }
+    }
+
+    void factorize(const nb::ndarray<>& mat, const tenuon::core::Stream* stream_ptr) {
+        const auto layout = require_2d_contiguous_layout(mat, "matrix");
+        if (layout != tenuon::core::Layout::ColMajor) {
+            throw nb::value_error("DenseLU.factorize requires a ColMajor (F-contiguous) square matrix");
+        }
+        if (backend_from_dlpack(mat, "matrix") != tenuon::core::Backend::Cuda) {
+            throw nb::value_error("DenseLU.factorize requires a CUDA array");
+        }
+        const auto rows = tenuon::core::checked_index(mat.shape(0), "matrix.rows");
+        const auto cols = tenuon::core::checked_index(mat.shape(1), "matrix.cols");
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "DenseLU.factorize");
+
+        if (dtype_name == "float64") {
+            if (!is_float64(mat.dtype())) {
+                throw nb::value_error("DenseLU(float64) requires a float64 matrix");
+            }
+            auto view = tenuon::core::MatrixView<double>::make(
+                static_cast<double*>(mat.data()), rows, cols, layout);
+            nb::gil_scoped_release release;
+            std::get<tenuon::ops::DenseLU<double>>(solver).factorize(view, st);
+        } else {
+            if (!is_float32(mat.dtype())) {
+                throw nb::value_error("DenseLU(float32) requires a float32 matrix");
+            }
+            auto view = tenuon::core::MatrixView<float>::make(
+                static_cast<float*>(mat.data()), rows, cols, layout);
+            nb::gil_scoped_release release;
+            std::get<tenuon::ops::DenseLU<float>>(solver).factorize(view, st);
+        }
+    }
+
+    void solve(const nb::ndarray<>& rhs, const tenuon::core::Stream* stream_ptr) const {
+        const auto layout = require_2d_contiguous_layout(rhs, "rhs");
+        if (layout != tenuon::core::Layout::ColMajor) {
+            throw nb::value_error("DenseLU.solve requires a ColMajor (F-contiguous) rhs matrix");
+        }
+        if (backend_from_dlpack(rhs, "rhs") != tenuon::core::Backend::Cuda) {
+            throw nb::value_error("DenseLU.solve requires a CUDA array");
+        }
+        const auto rows = tenuon::core::checked_index(rhs.shape(0), "rhs.rows");
+        const auto cols = tenuon::core::checked_index(rhs.shape(1), "rhs.cols");
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "DenseLU.solve");
+
+        if (dtype_name == "float64") {
+            if (!is_float64(rhs.dtype())) {
+                throw nb::value_error("DenseLU(float64) requires a float64 rhs");
+            }
+            auto view = tenuon::core::MatrixView<double>::make(
+                static_cast<double*>(rhs.data()), rows, cols, layout);
+            nb::gil_scoped_release release;
+            std::get<tenuon::ops::DenseLU<double>>(solver).solve(view, st);
+        } else {
+            if (!is_float32(rhs.dtype())) {
+                throw nb::value_error("DenseLU(float32) requires a float32 rhs");
+            }
+            auto view = tenuon::core::MatrixView<float>::make(
+                static_cast<float*>(rhs.data()), rows, cols, layout);
+            nb::gil_scoped_release release;
+            std::get<tenuon::ops::DenseLU<float>>(solver).solve(view, st);
+        }
+    }
 };
 
 tenuon::ops::PlaneLimit parse_plane_limit(const std::string& name) {
@@ -69,42 +144,7 @@ void require_vec3(const nb::ndarray<>& arr, const char* name) {
     }
 }
 
-template <typename Real>
-PyPolygon3DGeom precompute_from_corners_impl(
-    const nb::ndarray<>& corners,
-    tenuon::core::Backend backend,
-    const tenuon::core::Stream* stream_ptr) {
-    const auto n_polys = static_cast<tenuon::core::Index>(corners.shape(0));
-    tenuon::core::Stream fallback(backend);
-    const auto& st = (stream_ptr != nullptr) ? *stream_ptr : fallback;
-
-    tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<Real>> buf(
-        static_cast<std::size_t>(n_polys), st, backend);
-
-    if (backend == tenuon::core::Backend::Cpu) {
-        tenuon::ops::precompute_polygons_3d_from_corners_cpu<Real>(
-            static_cast<const Real*>(corners.data()), n_polys, buf.data());
-    } else {
-#if TENUON_CUDA_ENABLED
-        tenuon::ops::precompute_polygons_3d_from_corners_cuda<Real>(
-            static_cast<const Real*>(corners.data()), n_polys, buf.data(), st);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
-#else
-        throw std::runtime_error("CUDA backend is not enabled in this build");
-#endif
-    }
-
-    PyPolygon3DGeom geom;
-    geom.storage = std::move(buf);
-    geom.count = n_polys;
-    geom.dtype_name = std::is_same_v<Real, double> ? "float64" : "float32";
-    geom.backend = backend;
-    return geom;
-}
-
-template <typename Real>
+template <typename OutReal>
 void dispatch_laplace_matrices_impl(
     const nb::ndarray<>& targets,
     const PyPolygon3DGeom& geom,
@@ -116,125 +156,30 @@ void dispatch_laplace_matrices_impl(
     const nb::ndarray<>* out_single,
     tenuon::core::Layout layout_s,
     const tenuon::core::Stream* stream_ptr) {
-    const auto nt = static_cast<tenuon::core::Index>(targets.shape(0));
-    const auto& buf = std::get<tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<Real>>>(geom.storage);
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
 
-    tenuon::core::ConstVec3AoS<Real> t_view{static_cast<const Real*>(targets.data()), nt};
-    tenuon::ops::Polygon3DView<Real> p_view{buf.data(), geom.count};
+    tenuon::core::ConstVec3AoS<double> t_view{static_cast<const double*>(targets.data()), nt};
+    tenuon::ops::Polygon3DView<double> p_view{geom.storage.data(), geom.count};
 
-    tenuon::core::MatrixView<Real> m_d{};
+    tenuon::core::MatrixView<OutReal> m_d{};
     if (out_double != nullptr) {
-        m_d = tenuon::core::MatrixView<Real>::make(
-            static_cast<Real*>(out_double->data()), nt, geom.count, layout_d);
+        m_d = tenuon::core::MatrixView<OutReal>::make(
+            static_cast<OutReal*>(out_double->data()), nt, geom.count, layout_d);
     }
-    tenuon::core::MatrixView<Real> m_s{};
+    tenuon::core::MatrixView<OutReal> m_s{};
     if (out_single != nullptr) {
-        m_s = tenuon::core::MatrixView<Real>::make(
-            static_cast<Real*>(out_single->data()), nt, geom.count, layout_s);
+        m_s = tenuon::core::MatrixView<OutReal>::make(
+            static_cast<OutReal*>(out_single->data()), nt, geom.count, layout_s);
     }
 
     if (geom.backend == tenuon::core::Backend::Cpu) {
-        tenuon::ops::launch_laplace_polygon_matrices_cpu<Real>(
-            t_view, p_view, plane_limit, static_cast<Real>(far_field_ratio), far_mode, m_d, m_s);
+        tenuon::ops::launch_laplace_polygon_matrices_cpu<OutReal>(
+            t_view, p_view, plane_limit, far_field_ratio, far_mode, m_d, m_s);
     } else {
 #if TENUON_CUDA_ENABLED
-        tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-        const auto& st = (stream_ptr != nullptr) ? *stream_ptr : fallback;
-        tenuon::ops::launch_laplace_polygon_matrices_cuda<Real>(
-            t_view, p_view, plane_limit, static_cast<Real>(far_field_ratio), far_mode, m_d, m_s, st);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
-#else
-        (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
-#endif
-    }
-}
-
-template <typename Real>
-void dispatch_laplace_eval_impl(
-    const nb::ndarray<>& targets,
-    const PyPolygon3DGeom& geom,
-    const nb::ndarray<>* single_density,
-    const nb::ndarray<>* double_density,
-    double reg_radius,
-    tenuon::ops::PlaneLimit plane_limit,
-    double far_field_ratio,
-    tenuon::ops::FarFieldMode far_mode,
-    const nb::ndarray<>* out_phi,
-    const nb::ndarray<>* out_grad,
-    const tenuon::core::Stream* stream_ptr) {
-    const auto nt = static_cast<tenuon::core::Index>(targets.shape(0));
-    const auto& buf = std::get<tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<Real>>>(geom.storage);
-
-    tenuon::core::ConstVec3AoS<Real> t_view{static_cast<const Real*>(targets.data()), nt};
-    tenuon::ops::WeightedPolygon3DView<Real> p_view{
-        buf.data(),
-        single_density != nullptr ? static_cast<const Real*>(single_density->data()) : nullptr,
-        double_density != nullptr ? static_cast<const Real*>(double_density->data()) : nullptr,
-        geom.count,
-    };
-    tenuon::ops::PotentialAndGradOutputView<Real> o_view{
-        out_phi != nullptr ? static_cast<Real*>(out_phi->data()) : nullptr,
-        out_grad != nullptr ? static_cast<Real*>(out_grad->data()) : nullptr,
-        nt,
-    };
-
-    if (geom.backend == tenuon::core::Backend::Cpu) {
-        tenuon::ops::launch_laplace_polygon_eval_cpu<Real>(
-            t_view, p_view, static_cast<Real>(reg_radius), plane_limit,
-            static_cast<Real>(far_field_ratio), far_mode, o_view);
-    } else {
-#if TENUON_CUDA_ENABLED
-        tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-        const auto& st = (stream_ptr != nullptr) ? *stream_ptr : fallback;
-        tenuon::ops::launch_laplace_polygon_eval_cuda<Real>(
-            t_view, p_view, static_cast<Real>(reg_radius), plane_limit,
-            static_cast<Real>(far_field_ratio), far_mode, o_view, st);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
-#else
-        (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
-#endif
-    }
-}
-
-template <typename Real>
-void dispatch_laplace_single_matvec_impl(
-    const nb::ndarray<>& targets,
-    const PyPolygon3DGeom& geom,
-    const nb::ndarray<>& sigma,
-    tenuon::core::Index n_cols,
-    tenuon::ops::PlaneLimit plane_limit,
-    double far_field_ratio,
-    tenuon::ops::FarFieldMode far_mode,
-    const nb::ndarray<>& out,
-    const tenuon::core::Stream* stream_ptr) {
-    const auto nt = static_cast<tenuon::core::Index>(targets.shape(0));
-    const auto& buf = std::get<tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<Real>>>(geom.storage);
-
-    tenuon::core::ConstVec3AoS<Real> t_view{static_cast<const Real*>(targets.data()), nt};
-    tenuon::ops::Polygon3DView<Real> p_view{buf.data(), geom.count};
-
-    if (geom.backend == tenuon::core::Backend::Cpu) {
-        tenuon::ops::launch_laplace_polygon_single_matvec_cpu<Real>(
-            t_view, p_view, static_cast<const Real*>(sigma.data()), n_cols,
-            plane_limit, static_cast<Real>(far_field_ratio), far_mode,
-            static_cast<Real*>(out.data()));
-    } else {
-#if TENUON_CUDA_ENABLED
-        tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-        const auto& st = (stream_ptr != nullptr) ? *stream_ptr : fallback;
-        tenuon::ops::launch_laplace_polygon_single_matvec_cuda<Real>(
-            t_view, p_view, static_cast<const Real*>(sigma.data()), n_cols,
-            plane_limit, static_cast<Real>(far_field_ratio), far_mode,
-            static_cast<Real*>(out.data()), st);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "laplace_polygon_matrices");
+        tenuon::ops::launch_laplace_polygon_matrices_cuda<OutReal>(
+            t_view, p_view, plane_limit, far_field_ratio, far_mode, m_d, m_s, st);
 #else
         (void)stream_ptr;
         throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -247,8 +192,20 @@ void dispatch_laplace_single_matvec_impl(
 void bind_laplace(nb::module_& m) {
     nb::class_<PyPolygon3DGeom>(m, "Polygon3DGeom")
         .def_prop_ro("count", [](const PyPolygon3DGeom& g) { return g.count; })
-        .def_prop_ro("dtype", [](const PyPolygon3DGeom& g) { return g.dtype_name; })
+        .def_prop_ro("dtype", [](const PyPolygon3DGeom&) { return std::string("float64"); })
         .def_prop_ro("backend", [](const PyPolygon3DGeom& g) { return backend_name(g.backend); });
+
+    nb::class_<PyDenseLU>(m, "DenseLU")
+        .def(nb::init<const std::string&>(), nb::arg("dtype") = "float64")
+        .def("factorize", &PyDenseLU::factorize, nb::arg("matrix"), nb::arg("stream") = nullptr)
+        .def("solve", &PyDenseLU::solve, nb::arg("rhs"), nb::arg("stream") = nullptr)
+        .def_prop_ro("dtype", [](const PyDenseLU& d) { return d.dtype_name; })
+        .def_prop_ro("size", [](const PyDenseLU& d) {
+            return std::visit([](const auto& s) { return s.size(); }, d.solver);
+        })
+        .def_prop_ro("is_factorized", [](const PyDenseLU& d) {
+            return std::visit([](const auto& s) { return s.is_factorized(); }, d.solver);
+        });
 
     m.def(
         "precompute_polygons_3d_corners",
@@ -257,16 +214,38 @@ void bind_laplace(nb::module_& m) {
             if (corners.ndim() != 3U || corners.shape(1) != 4U || corners.shape(2) != 3U) {
                 throw nb::value_error("corners must have shape (M, 4, 3)");
             }
+            if (!is_float64(corners.dtype())) {
+                throw nb::value_error(
+                    "Planar Laplace geometry requires float64 corners (use out_dtype='float32' on matrix assembly for FP32 outputs)");
+            }
             const auto backend = backend_from_dlpack(corners, "corners");
-            const auto dt = corners.dtype();
+            const auto n_polys = tenuon::core::checked_index(corners.shape(0), "corners");
+
             nb::gil_scoped_release release;
-            if (is_float64(dt)) {
-                return precompute_from_corners_impl<double>(corners, backend, stream);
+            tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
+            const tenuon::core::Stream& st = (backend == tenuon::core::Backend::Cuda)
+                ? resolve_cuda_stream_for_py(stream, "precompute_polygons_3d")
+                : cpu_st;
+
+            tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<double>> buf(
+                static_cast<std::size_t>(n_polys), st, backend);
+            if (backend == tenuon::core::Backend::Cpu) {
+                tenuon::ops::precompute_polygons_3d_from_corners_cpu<double>(
+                    static_cast<const double*>(corners.data()), n_polys, buf.data());
+            } else {
+#if TENUON_CUDA_ENABLED
+                tenuon::ops::launch_precompute_polygons_3d_cuda(
+                    static_cast<const double*>(corners.data()), n_polys, buf.data(), st);
+#else
+                throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
             }
-            if (is_float32(dt)) {
-                return precompute_from_corners_impl<float>(corners, backend, stream);
-            }
-            throw std::invalid_argument("Unsupported dtype; expected float64 or float32");
+
+            PyPolygon3DGeom geom;
+            geom.storage = std::move(buf);
+            geom.count = n_polys;
+            geom.backend = backend;
+            return geom;
         },
         nb::arg("corners"),
         nb::arg("stream") = nullptr);
@@ -282,23 +261,21 @@ void bind_laplace(nb::module_& m) {
            const std::optional<nb::ndarray<>>& out_single,
            const tenuon::core::Stream* stream) {
             require_vec3(targets, "targets");
+            tenuon::ops::validate_far_field_ratio(far_field_ratio);
+            if (!is_float64(targets.dtype())) {
+                throw nb::value_error("Planar Laplace targets must have dtype float64");
+            }
             const auto backend = backend_from_dlpack(targets, "targets");
             if (backend != poly_geom.backend) {
                 throw nb::value_error("targets and poly_geom must reside on the same backend");
-            }
-            const auto dt = targets.dtype();
-            const bool is64 = is_float64(dt);
-            const bool is32 = is_float32(dt);
-            if ((is64 && poly_geom.dtype_name != "float64") ||
-                (is32 && poly_geom.dtype_name != "float32") ||
-                (!is64 && !is32)) {
-                throw nb::value_error("targets dtype must match poly_geom dtype (float64 or float32)");
             }
 
             const nb::ndarray<>* d_ptr = nullptr;
             const nb::ndarray<>* s_ptr = nullptr;
             auto layout_d = tenuon::core::Layout::RowMajor;
             auto layout_s = tenuon::core::Layout::RowMajor;
+            nb::dlpack::dtype out_dt{};
+            bool has_out_dt = false;
 
             if (out_double.has_value()) {
                 layout_d = require_2d_contiguous_layout(*out_double, "out_double");
@@ -306,10 +283,11 @@ void bind_laplace(nb::module_& m) {
                     out_double->shape(1) != static_cast<std::size_t>(poly_geom.count)) {
                     throw nb::value_error("out_double must have shape (N_t, N_p)");
                 }
-                if (backend_from_dlpack(*out_double, "out_double") != backend ||
-                    out_double->dtype() != dt) {
-                    throw nb::value_error("out_double device and dtype must match targets");
+                if (backend_from_dlpack(*out_double, "out_double") != backend) {
+                    throw nb::value_error("out_double must reside on the same backend as targets");
                 }
+                out_dt = out_double->dtype();
+                has_out_dt = true;
                 d_ptr = &(*out_double);
             }
             if (out_single.has_value()) {
@@ -318,13 +296,17 @@ void bind_laplace(nb::module_& m) {
                     out_single->shape(1) != static_cast<std::size_t>(poly_geom.count)) {
                     throw nb::value_error("out_single must have shape (N_t, N_p)");
                 }
-                if (backend_from_dlpack(*out_single, "out_single") != backend ||
-                    out_single->dtype() != dt) {
-                    throw nb::value_error("out_single device and dtype must match targets");
+                if (backend_from_dlpack(*out_single, "out_single") != backend) {
+                    throw nb::value_error("out_single must reside on the same backend as targets");
                 }
+                if (has_out_dt && out_single->dtype() != out_dt) {
+                    throw nb::value_error("out_double and out_single must have the same dtype");
+                }
+                out_dt = out_single->dtype();
+                has_out_dt = true;
                 s_ptr = &(*out_single);
             }
-            if (d_ptr == nullptr && s_ptr == nullptr) {
+            if (!has_out_dt) {
                 throw nb::value_error("At least one of out_double or out_single must be provided");
             }
             if (d_ptr != nullptr && s_ptr != nullptr && layout_d != layout_s) {
@@ -335,12 +317,14 @@ void bind_laplace(nb::module_& m) {
             const auto fm = parse_far_field_mode(far_field_mode);
 
             nb::gil_scoped_release release;
-            if (is64) {
+            if (is_float64(out_dt)) {
                 dispatch_laplace_matrices_impl<double>(
                     targets, poly_geom, pl, far_field_ratio, fm, d_ptr, layout_d, s_ptr, layout_s, stream);
-            } else {
+            } else if (is_float32(out_dt)) {
                 dispatch_laplace_matrices_impl<float>(
                     targets, poly_geom, pl, far_field_ratio, fm, d_ptr, layout_d, s_ptr, layout_s, stream);
+            } else {
+                throw std::invalid_argument("Matrix outputs must have dtype float64 or float32");
             }
         },
         nb::arg("targets"),
@@ -366,17 +350,13 @@ void bind_laplace(nb::module_& m) {
            const std::optional<nb::ndarray<>>& out_grad,
            const tenuon::core::Stream* stream) {
             require_vec3(targets, "targets");
+            tenuon::ops::validate_far_field_ratio(far_field_ratio);
+            if (!is_float64(targets.dtype())) {
+                throw nb::value_error("Planar Laplace evaluation requires float64 arrays");
+            }
             const auto backend = backend_from_dlpack(targets, "targets");
             if (backend != poly_geom.backend) {
                 throw nb::value_error("targets and poly_geom must reside on the same backend");
-            }
-            const auto dt = targets.dtype();
-            const bool is64 = is_float64(dt);
-            const bool is32 = is_float32(dt);
-            if ((is64 && poly_geom.dtype_name != "float64") ||
-                (is32 && poly_geom.dtype_name != "float32") ||
-                (!is64 && !is32)) {
-                throw nb::value_error("targets dtype must match poly_geom dtype");
             }
 
             const nb::ndarray<>* sd_ptr = nullptr;
@@ -388,8 +368,8 @@ void bind_laplace(nb::module_& m) {
                     throw nb::value_error("single_density must have shape (N_p,)");
                 }
                 if (backend_from_dlpack(*single_density, "single_density") != backend ||
-                    single_density->dtype() != dt) {
-                    throw nb::value_error("single_density device and dtype must match targets");
+                    !is_float64(single_density->dtype())) {
+                    throw nb::value_error("single_density must be float64 on the same backend");
                 }
                 sd_ptr = &(*single_density);
             }
@@ -400,8 +380,8 @@ void bind_laplace(nb::module_& m) {
                     throw nb::value_error("double_density must have shape (N_p,)");
                 }
                 if (backend_from_dlpack(*double_density, "double_density") != backend ||
-                    double_density->dtype() != dt) {
-                    throw nb::value_error("double_density device and dtype must match targets");
+                    !is_float64(double_density->dtype())) {
+                    throw nb::value_error("double_density must be float64 on the same backend");
                 }
                 dd_ptr = &(*double_density);
             }
@@ -413,8 +393,8 @@ void bind_laplace(nb::module_& m) {
                 if (out_phi->ndim() != 1U || out_phi->shape(0) != targets.shape(0)) {
                     throw nb::value_error("out_phi must have shape (N_t,)");
                 }
-                if (backend_from_dlpack(*out_phi, "out_phi") != backend || out_phi->dtype() != dt) {
-                    throw nb::value_error("out_phi device and dtype must match targets");
+                if (backend_from_dlpack(*out_phi, "out_phi") != backend || !is_float64(out_phi->dtype())) {
+                    throw nb::value_error("out_phi must be float64 on the same backend");
                 }
                 phi_ptr = &(*out_phi);
             }
@@ -423,8 +403,8 @@ void bind_laplace(nb::module_& m) {
                 if (out_grad->shape(0) != targets.shape(0)) {
                     throw nb::value_error("out_grad must have shape (N_t, 3)");
                 }
-                if (backend_from_dlpack(*out_grad, "out_grad") != backend || out_grad->dtype() != dt) {
-                    throw nb::value_error("out_grad device and dtype must match targets");
+                if (backend_from_dlpack(*out_grad, "out_grad") != backend || !is_float64(out_grad->dtype())) {
+                    throw nb::value_error("out_grad must be float64 on the same backend");
                 }
                 grad_ptr = &(*out_grad);
             }
@@ -432,18 +412,36 @@ void bind_laplace(nb::module_& m) {
                 throw nb::value_error("At least one of out_phi or out_grad must be provided");
             }
 
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
             const auto pl = parse_plane_limit(plane_limit);
             const auto fm = parse_far_field_mode(far_field_mode);
 
+            tenuon::core::ConstVec3AoS<double> t_view{static_cast<const double*>(targets.data()), nt};
+            tenuon::ops::WeightedPolygon3DView<double> p_view{
+                poly_geom.storage.data(),
+                sd_ptr != nullptr ? static_cast<const double*>(sd_ptr->data()) : nullptr,
+                dd_ptr != nullptr ? static_cast<const double*>(dd_ptr->data()) : nullptr,
+                poly_geom.count,
+            };
+            tenuon::ops::PotentialAndGradOutputView<double> o_view{
+                phi_ptr != nullptr ? static_cast<double*>(phi_ptr->data()) : nullptr,
+                grad_ptr != nullptr ? static_cast<double*>(grad_ptr->data()) : nullptr,
+                nt,
+            };
+
             nb::gil_scoped_release release;
-            if (is64) {
-                dispatch_laplace_eval_impl<double>(
-                    targets, poly_geom, sd_ptr, dd_ptr, reg_radius, pl, far_field_ratio, fm,
-                    phi_ptr, grad_ptr, stream);
+            if (backend == tenuon::core::Backend::Cpu) {
+                tenuon::ops::launch_laplace_polygon_eval_cpu(
+                    t_view, p_view, reg_radius, pl, far_field_ratio, fm, o_view);
             } else {
-                dispatch_laplace_eval_impl<float>(
-                    targets, poly_geom, sd_ptr, dd_ptr, reg_radius, pl, far_field_ratio, fm,
-                    phi_ptr, grad_ptr, stream);
+#if TENUON_CUDA_ENABLED
+                const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_eval");
+                tenuon::ops::launch_laplace_polygon_eval_cuda(
+                    t_view, p_view, reg_radius, pl, far_field_ratio, fm, o_view, st);
+#else
+                (void)stream;
+                throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
             }
         },
         nb::arg("targets"),
@@ -471,17 +469,15 @@ void bind_laplace(nb::module_& m) {
             require_vec3(targets, "targets");
             require_c_contiguous(sigma, "sigma");
             require_c_contiguous(out, "out");
-            const auto backend = backend_from_dlpack(targets, "targets");
-            if (backend != poly_geom.backend) {
-                throw nb::value_error("targets and poly_geom must reside on the same backend");
+            tenuon::ops::validate_far_field_ratio(far_field_ratio);
+            if (!is_float64(targets.dtype()) || !is_float64(sigma.dtype()) || !is_float64(out.dtype())) {
+                throw nb::value_error("laplace_polygon_single_matvec requires float64 arrays");
             }
-            const auto dt = targets.dtype();
-            const bool is64 = is_float64(dt);
-            const bool is32 = is_float32(dt);
-            if ((is64 && poly_geom.dtype_name != "float64") ||
-                (is32 && poly_geom.dtype_name != "float32") ||
-                (!is64 && !is32)) {
-                throw nb::value_error("targets dtype must match poly_geom dtype");
+            const auto backend = backend_from_dlpack(targets, "targets");
+            if (backend != poly_geom.backend ||
+                backend_from_dlpack(sigma, "sigma") != backend ||
+                backend_from_dlpack(out, "out") != backend) {
+                throw nb::value_error("targets, poly_geom, sigma, and out must share the same backend");
             }
             if (sigma.ndim() != 2U || sigma.shape(0) != static_cast<std::size_t>(poly_geom.count)) {
                 throw nb::value_error("sigma must have shape (N_p, K)");
@@ -489,22 +485,30 @@ void bind_laplace(nb::module_& m) {
             if (out.ndim() != 2U || out.shape(0) != targets.shape(0) || out.shape(1) != sigma.shape(1)) {
                 throw nb::value_error("out must have shape (N_t, K)");
             }
-            if (backend_from_dlpack(sigma, "sigma") != backend || sigma.dtype() != dt ||
-                backend_from_dlpack(out, "out") != backend || out.dtype() != dt) {
-                throw nb::value_error("sigma and out device/dtype must match targets");
-            }
 
-            const auto n_cols = static_cast<tenuon::core::Index>(sigma.shape(1));
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto n_cols = tenuon::core::checked_index(sigma.shape(1), "sigma.cols");
             const auto pl = parse_plane_limit(plane_limit);
             const auto fm = parse_far_field_mode(far_field_mode);
 
+            tenuon::core::ConstVec3AoS<double> t_view{static_cast<const double*>(targets.data()), nt};
+            tenuon::ops::Polygon3DView<double> p_view{poly_geom.storage.data(), poly_geom.count};
+
             nb::gil_scoped_release release;
-            if (is64) {
-                dispatch_laplace_single_matvec_impl<double>(
-                    targets, poly_geom, sigma, n_cols, pl, far_field_ratio, fm, out, stream);
+            if (backend == tenuon::core::Backend::Cpu) {
+                tenuon::ops::launch_laplace_polygon_single_matvec_cpu(
+                    t_view, p_view, static_cast<const double*>(sigma.data()), n_cols,
+                    pl, far_field_ratio, fm, static_cast<double*>(out.data()));
             } else {
-                dispatch_laplace_single_matvec_impl<float>(
-                    targets, poly_geom, sigma, n_cols, pl, far_field_ratio, fm, out, stream);
+#if TENUON_CUDA_ENABLED
+                const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_single_matvec");
+                tenuon::ops::launch_laplace_polygon_single_matvec_cuda(
+                    t_view, p_view, static_cast<const double*>(sigma.data()), n_cols,
+                    pl, far_field_ratio, fm, static_cast<double*>(out.data()), st);
+#else
+                (void)stream;
+                throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
             }
         },
         nb::arg("targets"),

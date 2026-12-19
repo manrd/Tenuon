@@ -2,6 +2,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "tenuon/core/config.hpp"
@@ -115,11 +118,59 @@ void test_math_and_views() {
     TENUON_TEST_CHECK(mat_data[1U * 3U + 2U] == Real(99));
 }
 
+void test_safety_and_stream_invariants() {
+    using namespace tenuon::core;
+
+    TENUON_TEST_CHECK(checked_index(0U, "zero") == 0);
+    TENUON_TEST_CHECK(checked_index(12345U, "valid") == 12345);
+
+    bool threw_index_overflow = false;
+    try {
+        const std::size_t too_big =
+            static_cast<std::size_t>(std::numeric_limits<Index>::max()) + 1U;
+        (void)checked_index(too_big, "overflow");
+    } catch (const std::overflow_error&) {
+        threw_index_overflow = true;
+    }
+    TENUON_TEST_CHECK(threw_index_overflow);
+
+    bool threw_align_overflow = false;
+    try {
+        (void)align_up(std::numeric_limits<std::size_t>::max(), kAlignmentBytes);
+    } catch (const std::overflow_error&) {
+        threw_align_overflow = true;
+    }
+    TENUON_TEST_CHECK(threw_align_overflow);
+
+    bool threw_auto_backend = false;
+    try {
+        (void)require_concrete_backend(Backend::Auto, "test_op");
+    } catch (const std::invalid_argument&) {
+        threw_auto_backend = true;
+    }
+    TENUON_TEST_CHECK(threw_auto_backend);
+
+    bool threw_null_cuda = false;
+    try {
+        (void)Stream::from_external(nullptr, Backend::Cuda);
+    } catch (const std::invalid_argument&) {
+        threw_null_cuda = true;
+    }
+    TENUON_TEST_CHECK(threw_null_cuda);
+
+    Stream moved_src(Backend::Cpu);
+    Stream moved_dst(std::move(moved_src));
+    TENUON_TEST_CHECK(moved_dst.backend() == Backend::Cpu);
+    TENUON_TEST_CHECK(moved_src.backend() == Backend::Cpu);
+    TENUON_TEST_CHECK(moved_src.raw_handle() == 0U);
+}
+
 }  // namespace
 
 int main() {
     test_math_and_views<float>();
     test_math_and_views<double>();
+    test_safety_and_stream_invariants();
 
     test_buffer_invariants<float>(tenuon::core::Backend::Cpu);
     test_buffer_invariants<double>(tenuon::core::Backend::Cpu);

@@ -3,7 +3,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace tenuon::ops {
 
@@ -51,6 +50,7 @@ DenseLU<Real>::DenseLU(DenseLU&& other) noexcept
       ipiv_(std::move(other.ipiv_)),
       dev_workspace_(std::move(other.dev_workspace_)),
       dev_info_(std::move(other.dev_info_)),
+      host_workspace_(std::move(other.host_workspace_)),
       n_(std::exchange(other.n_, 0)),
       factorized_(std::exchange(other.factorized_, false)) {}
 
@@ -64,6 +64,7 @@ DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
         ipiv_ = std::move(other.ipiv_);
         dev_workspace_ = std::move(other.dev_workspace_);
         dev_info_ = std::move(other.dev_info_);
+        host_workspace_ = std::move(other.host_workspace_);
         n_ = std::exchange(other.n_, 0);
         factorized_ = std::exchange(other.factorized_, false);
     }
@@ -85,12 +86,14 @@ void DenseLU<Real>::release() noexcept {
 template <typename Real>
 void DenseLU<Real>::factorize(
     tenuon::core::MatrixView<Real> matrix, const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "DenseLU::factorize");
     if (matrix.layout != tenuon::core::Layout::ColMajor) {
         throw std::invalid_argument("DenseLU::factorize requires a ColMajor matrix");
     }
     if (matrix.rows != matrix.cols || matrix.rows <= 0) {
         throw std::invalid_argument("DenseLU::factorize requires a non-empty square matrix");
     }
+    factorized_ = false;
     check_cusolver(cusolverDnSetStream(handle_, stream.native_handle()), "cusolverDnSetStream");
 
     const std::int64_t n = static_cast<std::int64_t>(matrix.rows);
@@ -107,15 +110,28 @@ void DenseLU<Real>::factorize(
     ipiv_.resize(static_cast<std::size_t>(n), stream);
     dev_workspace_.resize(d_bytes, stream);
     dev_info_.resize(1U, stream);
-    std::vector<std::uint8_t> host_work(h_bytes);
+    host_workspace_.resize(h_bytes);
 
     check_cusolver(
         cusolverDnXgetrf(
             handle_, params_, n, n, dt, matrix.ptr, lda, ipiv_.data(), dt,
             dev_workspace_.data(), d_bytes,
-            h_bytes > 0U ? host_work.data() : nullptr, h_bytes,
+            h_bytes > 0U ? host_workspace_.data() : nullptr, h_bytes,
             dev_info_.data()),
         "cusolverDnXgetrf");
+
+    int host_info = 0;
+    dev_info_.copy_to_host(&host_info, 1U, stream);
+    stream.synchronize();
+    if (host_info < 0) {
+        throw std::invalid_argument(
+            "DenseLU::factorize invalid cuSOLVER parameter at index " + std::to_string(-host_info));
+    }
+    if (host_info > 0) {
+        throw std::runtime_error(
+            "DenseLU::factorize singular matrix: zero pivot U(" +
+            std::to_string(host_info) + "," + std::to_string(host_info) + ")");
+    }
 
     lu_view_ = matrix;
     n_ = matrix.rows;
@@ -125,6 +141,7 @@ void DenseLU<Real>::factorize(
 template <typename Real>
 void DenseLU<Real>::solve(
     tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream) const {
+    tenuon::core::require_cuda_stream(stream, "DenseLU::solve");
     if (!factorized_) {
         throw std::logic_error("DenseLU::solve called before factorize()");
     }

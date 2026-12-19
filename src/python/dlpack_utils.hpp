@@ -8,6 +8,7 @@
 #include <nanobind/ndarray.h>
 
 #include "tenuon/core/config.hpp"
+#include "tenuon/core/stream.hpp"
 #include "tenuon/core/views.hpp"
 
 namespace nb = nanobind;
@@ -15,7 +16,6 @@ namespace nb = nanobind;
 namespace tenuon::py {
 
 /// Verify that a DLPack ndarray is C-contiguous (row-major with unit inner stride).
-/// Throws nb::value_error with a clear message instead of silently copying.
 inline void require_c_contiguous(const nb::ndarray<>& arr, const char* name) {
     if (!arr.is_valid()) {
         throw nb::value_error((std::string(name) + " is not a valid array").c_str());
@@ -29,7 +29,8 @@ inline void require_c_contiguous(const nb::ndarray<>& arr, const char* name) {
         const std::size_t dim = arr.shape(k);
         if (dim > 1U && arr.stride(k) != expected_stride) {
             throw nb::value_error(
-                (std::string(name) + " must be C-contiguous (non-contiguous arrays are rejected to prevent silent copies)")
+                (std::string(name) +
+                 " must be C-contiguous (non-contiguous arrays are rejected to prevent silent copies)")
                     .c_str());
         }
         expected_stride *= static_cast<std::int64_t>(dim);
@@ -78,6 +79,18 @@ inline tenuon::core::Backend backend_from_dlpack(const nb::ndarray<>& arr, const
         return tenuon::core::Backend::Cuda;
     }
     throw nb::value_error((std::string(name) + " resides on an unsupported DLPack device").c_str());
+}
+
+/// Resolve an optional user stream for a CUDA op.
+/// If stream_ptr is provided, validates it is a non-null CUDA stream (rejecting CPU/moved-from streams).
+/// If stream_ptr is null, returns the per-thread cached blocking CUDA stream for safe default-stream ordering.
+inline const tenuon::core::Stream& resolve_cuda_stream_for_py(
+    const tenuon::core::Stream* stream_ptr, const char* caller) {
+    if (stream_ptr != nullptr) {
+        tenuon::core::require_cuda_stream(*stream_ptr, caller);
+        return *stream_ptr;
+    }
+    return tenuon::core::Stream::thread_blocking_cuda();
 }
 
 inline bool is_float32(const nb::dlpack::dtype& dt) noexcept {

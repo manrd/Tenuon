@@ -14,14 +14,17 @@
 //   - Jackson (1999, section 4.1) Cartesian quadrupole (or monopole) far-field
 //     expansion about the area centroid.
 //
-// Mathematical Sign Conventions (verified against consumer contract):
-//   - Polygon corners (p0, p1, p2, p3) are ordered CCW viewed from +normal,
-//     with normal = normalize((p2 - p0) x (p3 - p1)). Triangles set p3 == p2.
-//   - Gradient convention: v = +grad(Phi).
-//   - Far-field leading terms: Phi_S ~ -A / (4*pi*r), Phi_D ~ -A * zeta / (4*pi*r^3).
-//   - On-plane jump limit (default PlaneLimit::MinusNormal):
-//       Phi_D -> +1/2 inside, 0 outside, +1/4 on an edge, theta/(4*pi) at a corner.
-//       grad(Phi_S) . n -> -1/2 inside.
+// Precision Contract (docs/ventorum_contract.md section 3):
+//   - Planar geometry precomputation and near-field/far-field evaluation always
+//     execute in IEEE-754 float64 to preserve edge and on-plane accuracy.
+//   - Dense matrix outputs support both float64 and float32 (OutReal) so GPU
+//     solvers can halve matrix VRAM while keeping full FP64 assembly accuracy.
+//
+// CUDA Shared-Memory & Register Discipline:
+//   - Polygon tiles use TILE_SIZE = 32 (<= 15 KB static __shared__ in FP64),
+//     well under the 48 KB per-block limit.
+//   - Shared elements are consumed by const reference with scalar corner
+//     distances so hot kernels compile with 0 bytes local-memory spill.
 
 #include <cmath>
 #include <cstdint>
@@ -51,6 +54,9 @@ enum class FarFieldMode : std::uint8_t {
     Quadrupole = 0,  // Area + second moments of area about area centroid: O((D/r)^3)
     Monopole = 1,    // Leading area monopole/dipole only: O((D/r)^2)
 };
+
+/// Shared-memory tile size for Polygon3DElement<double> (~440 B each -> ~14 KB/block).
+inline constexpr int kPolygonTileSize = 32;
 
 /// Self-contained precomputed planar polygon geometry element (POD, GPU/CPU friendly).
 template <typename Real>
@@ -87,9 +93,14 @@ struct Polygon3DView {
         tenuon::core::Index j) const noexcept {
         return elems[j];
     }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE const Polygon3DElement<Real>& at_ref(
+        tenuon::core::Index j) const noexcept {
+        return elems[j];
+    }
 };
 
-/// Weighted polygon source view for matrix-free evaluation of potentials and gradients.
+/// Weighted polygon source for matrix-free evaluation of potentials and gradients.
 template <typename Real>
 struct WeightedPolygon3D {
     Polygon3DElement<Real> poly;
@@ -141,6 +152,13 @@ struct PotentialAndGradOutputView {
     }
 };
 
+/// Validate far_field_ratio > 0 (finite positive or +infinity).
+inline void validate_far_field_ratio(double far_field_ratio) {
+    if (std::isnan(far_field_ratio) || far_field_ratio <= 0.0) {
+        throw std::invalid_argument("far_field_ratio must be strictly positive (or +inf)");
+    }
+}
+
 /// Precompute a single planar polygon element from 4 corner coordinates.
 /// Triangles are specified with p3 == p2 (or p3 == p0, normalized to p3 = p2).
 template <typename Real>
@@ -152,7 +170,6 @@ template <typename Real>
     using M = tenuon::core::Math<Real>;
     using V3 = tenuon::core::Vec3<Real>;
 
-    // Normalize triangles given as (a, b, c, a) to (a, b, c, c).
     if (p3.x == p0.x && p3.y == p0.y && p3.z == p0.z) {
         p3 = p2;
     }
@@ -160,10 +177,12 @@ template <typename Real>
     const V3 raw_p[4] = {p0, p1, p2, p3};
     Real diam_sq = Real(0);
     Real scale = Real(0);
+    TENUON_UNROLL
     for (int i = 0; i < 4; ++i) {
         scale = M::max(scale, M::abs(raw_p[i].x));
         scale = M::max(scale, M::abs(raw_p[i].y));
         scale = M::max(scale, M::abs(raw_p[i].z));
+        TENUON_UNROLL
         for (int j = i + 1; j < 4; ++j) {
             const V3 diff = raw_p[i] - raw_p[j];
             diam_sq = M::max(diam_sq, tenuon::core::dot(diff, diff));
@@ -179,9 +198,9 @@ template <typename Real>
     const Real n_norm = tenuon::core::norm(n_raw);
     const V3 normal = n_raw / M::max(n_norm, M::eps_floor());
 
-    // Project corners onto mean plane through the 4-corner average.
     const V3 p_avg = (p0 + p1 + p2 + p3) * Real(0.25);
     V3 proj[4];
+    TENUON_UNROLL
     for (int k = 0; k < 4; ++k) {
         const Real dist = tenuon::core::dot(raw_p[k] - p_avg, normal);
         proj[k] = raw_p[k] - normal * dist;
@@ -209,6 +228,7 @@ template <typename Real>
     elem.diameter = diameter;
     elem.edge_mask = 0U;
 
+    TENUON_UNROLL
     for (int k = 0; k < 4; ++k) {
         elem.corners_proj[k] = proj[k];
         const V3 disp = proj[k] - origin;
@@ -216,6 +236,7 @@ template <typename Real>
         elem.y_loc[k] = tenuon::core::dot(disp, e2);
     }
 
+    TENUON_UNROLL
     for (int k = 0; k < 4; ++k) {
         const int kn = (k + 1) & 3;
         const Real dx = elem.x_loc[kn] - elem.x_loc[k];
@@ -233,13 +254,13 @@ template <typename Real>
         }
     }
 
-    // Green's theorem (shoelace) for area centroid and second moments of area.
     Real a_poly = Real(0);
     Real cx_num = Real(0);
     Real cy_num = Real(0);
     Real i_xx = Real(0);
     Real i_yy = Real(0);
     Real i_xy = Real(0);
+    TENUON_UNROLL
     for (int k = 0; k < 4; ++k) {
         const int kn = (k + 1) & 3;
         const Real x0 = elem.x_loc[k];
@@ -314,6 +335,7 @@ void precompute_polygons_3d_from_corners_cuda(
     tenuon::core::Index n_polys,
     Polygon3DElement<Real>* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "precompute_polygons_3d_from_corners_cuda");
     if (n_polys <= 0) {
         return;
     }
@@ -348,32 +370,26 @@ template <typename Real>
     return Real(2) * M::atan2(num_pos * inv, den);
 }
 
-/// Signed solid angle of one triangle (k0, k1, k2) in local coordinates.
-/// Positive on the +normal side (z > 0).
+/// Signed solid angle of one triangle (k0, k1, k2) in local coordinates (scalar corner distances).
 template <typename Real>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real triangle_solid_angle_pos(
     Real x, Real y, Real z,
-    const Polygon3DElement<Real>& poly,
-    const Real r[4],
-    int k0, int k1, int k2) noexcept {
+    Real xk0, Real yk0, Real r0,
+    Real xk1, Real yk1, Real r1,
+    Real xk2, Real yk2, Real r2) noexcept {
     using M = tenuon::core::Math<Real>;
 
-    const Real dx0 = poly.x_loc[k0] - x;
-    const Real dy0 = poly.y_loc[k0] - y;
-    const Real dx1 = poly.x_loc[k1] - x;
-    const Real dy1 = poly.y_loc[k1] - y;
-    const Real dx2 = poly.x_loc[k2] - x;
-    const Real dy2 = poly.y_loc[k2] - y;
+    const Real dx0 = xk0 - x;
+    const Real dy0 = yk0 - y;
+    const Real dx1 = xk1 - x;
+    const Real dy1 = yk1 - y;
+    const Real dx2 = xk2 - x;
+    const Real dy2 = yk2 - y;
 
-    const Real area2 =
-        (poly.x_loc[k1] - poly.x_loc[k0]) * (poly.y_loc[k2] - poly.y_loc[k0]) -
-        (poly.y_loc[k1] - poly.y_loc[k0]) * (poly.x_loc[k2] - poly.x_loc[k0]);
+    const Real area2 = (xk1 - xk0) * (yk2 - yk0) - (yk1 - yk0) * (xk2 - xk0);
     const Real num_pos = area2 * z;
 
     const Real z2 = z * z;
-    const Real r0 = r[k0];
-    const Real r1 = r[k1];
-    const Real r2 = r[k2];
     const Real dot01 = dx0 * dx1 + dy0 * dy1 + z2;
     const Real dot02 = dx0 * dx2 + dy0 * dy2 + z2;
     const Real dot12 = dx1 * dx2 + dy1 * dy2 + z2;
@@ -404,6 +420,7 @@ template <typename Real>
     const Real tol = poly.plane_tol;
     Real total = Real(0);
 
+    TENUON_UNROLL
     for (int k = 0; k < 4; ++k) {
         if ((poly.edge_mask & static_cast<std::uint8_t>(1U << k)) == 0U) {
             continue;
@@ -432,7 +449,7 @@ template <typename Real>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real polygon_solid_angle_pos(
     Real x, Real y, Real z,
     const Polygon3DElement<Real>& poly,
-    const Real r[4],
+    Real r0, Real r1, Real r2, Real r3,
     PlaneLimit plane_limit) noexcept {
     using M = tenuon::core::Math<Real>;
 
@@ -444,12 +461,20 @@ template <typename Real>
         return (plane_limit == PlaneLimit::MinusNormal) ? -winding : winding;
     }
 
-    Real omega = triangle_solid_angle_pos(x, y, z, poly, r, 0, 1, 2);
+    Real omega = triangle_solid_angle_pos(
+        x, y, z,
+        poly.x_loc[0], poly.y_loc[0], r0,
+        poly.x_loc[1], poly.y_loc[1], r1,
+        poly.x_loc[2], poly.y_loc[2], r2);
     const bool quad_second_tri =
         ((poly.edge_mask & static_cast<std::uint8_t>(1U << 2)) != 0U) &&
         ((poly.edge_mask & static_cast<std::uint8_t>(1U << 3)) != 0U);
     if (quad_second_tri) {
-        omega += triangle_solid_angle_pos(x, y, z, poly, r, 0, 2, 3);
+        omega += triangle_solid_angle_pos(
+            x, y, z,
+            poly.x_loc[0], poly.y_loc[0], r0,
+            poly.x_loc[2], poly.y_loc[2], r2,
+            poly.x_loc[3], poly.y_loc[3], r3);
     }
     return omega;
 }
@@ -480,6 +505,81 @@ template <typename Real>
 }
 
 }  // namespace detail
+
+/// Evaluate unit-density single-layer potential Phi_S only (skips unused Phi_D outputs).
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real eval_laplace_polygon_single_potential(
+    const tenuon::core::Vec3<Real>& xp,
+    const Polygon3DElement<Real>& poly,
+    PlaneLimit plane_limit,
+    Real far_field_ratio,
+    FarFieldMode far_mode) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+
+    const V3 r_far_vec = xp - poly.far_center;
+    const Real r_far_sq = tenuon::core::dot(r_far_vec, r_far_vec);
+    const Real far_thresh = far_field_ratio * poly.diameter;
+    if (M::isfinite(far_field_ratio) && r_far_sq > far_thresh * far_thresh) {
+        const Real r = M::max(M::sqrt(r_far_sq), M::eps_floor());
+        if (far_mode == FarFieldMode::Quadrupole) {
+            const Real inv_r2 = Real(1) / (r * r);
+            const Real r3 = r * r * r;
+            const Real x_far = tenuon::core::dot(r_far_vec, poly.e1);
+            const Real y_far = tenuon::core::dot(r_far_vec, poly.e2);
+            const Real a =
+                poly.q_xx * x_far * x_far +
+                Real(2) * poly.q_xy * x_far * y_far +
+                poly.q_yy * y_far * y_far;
+            const Real q = poly.q_xx + poly.q_yy;
+            const Real t_s = (Real(1.5) * a * inv_r2 - Real(0.5) * q) / r3;
+            return -M::inv_4pi() * (poly.area / r + t_s);
+        }
+        return -M::inv_4pi() * (poly.area / r);
+    }
+
+    const V3 rel = xp - poly.origin;
+    const Real x_loc = tenuon::core::dot(rel, poly.e1);
+    const Real y_loc = tenuon::core::dot(rel, poly.e2);
+    const Real z_loc = tenuon::core::dot(rel, poly.normal);
+    const Real z2 = z_loc * z_loc;
+
+    const Real dx0 = x_loc - poly.x_loc[0];
+    const Real dy0 = y_loc - poly.y_loc[0];
+    const Real dx1 = x_loc - poly.x_loc[1];
+    const Real dy1 = y_loc - poly.y_loc[1];
+    const Real dx2 = x_loc - poly.x_loc[2];
+    const Real dy2 = y_loc - poly.y_loc[2];
+    const Real dx3 = x_loc - poly.x_loc[3];
+    const Real dy3 = y_loc - poly.y_loc[3];
+    const Real r0 = M::sqrt(dx0 * dx0 + dy0 * dy0 + z2);
+    const Real r1 = M::sqrt(dx1 * dx1 + dy1 * dy1 + z2);
+    const Real r2 = M::sqrt(dx2 * dx2 + dy2 * dy2 + z2);
+    const Real r3 = M::sqrt(dx3 * dx3 + dy3 * dy3 + z2);
+
+    const Real omega_pos = (M::abs(z_loc) > poly.plane_tol)
+        ? detail::polygon_solid_angle_pos(x_loc, y_loc, z_loc, poly, r0, r1, r2, r3, plane_limit)
+        : Real(0);
+
+    Real sum_edge = Real(0);
+    auto accum_edge = [&](int k, int kn, Real ra, Real rb) {
+        if ((poly.edge_mask & static_cast<std::uint8_t>(1U << k)) != 0U) {
+            const Real qk = detail::edge_log_term(
+                x_loc, y_loc, z_loc,
+                poly.x_loc[k], poly.y_loc[k],
+                poly.x_loc[kn], poly.y_loc[kn],
+                ra, rb, poly.edge_len[k]);
+            const Real pk = (x_loc - poly.x_loc[k]) * poly.edge_sin[k] -
+                            (y_loc - poly.y_loc[k]) * poly.edge_cos[k];
+            sum_edge += pk * qk;
+        }
+    };
+    accum_edge(0, 1, r0, r1);
+    accum_edge(1, 2, r1, r2);
+    accum_edge(2, 3, r2, r3);
+    accum_edge(3, 0, r3, r0);
+    return M::inv_4pi() * (sum_edge + z_loc * omega_pos);
+}
 
 /// Evaluate unit-density double-layer and single-layer potentials (Phi_D, Phi_S) in a single pass.
 template <typename Real>
@@ -528,31 +628,40 @@ TENUON_HD TENUON_FORCEINLINE void eval_laplace_polygon_potentials(
     const Real z_loc = tenuon::core::dot(rel, poly.normal);
     const Real z2 = z_loc * z_loc;
 
-    Real r[4];
-    for (int k = 0; k < 4; ++k) {
-        const Real dx = x_loc - poly.x_loc[k];
-        const Real dy = y_loc - poly.y_loc[k];
-        r[k] = M::sqrt(dx * dx + dy * dy + z2);
-    }
+    const Real dx0 = x_loc - poly.x_loc[0];
+    const Real dy0 = y_loc - poly.y_loc[0];
+    const Real dx1 = x_loc - poly.x_loc[1];
+    const Real dy1 = y_loc - poly.y_loc[1];
+    const Real dx2 = x_loc - poly.x_loc[2];
+    const Real dy2 = y_loc - poly.y_loc[2];
+    const Real dx3 = x_loc - poly.x_loc[3];
+    const Real dy3 = y_loc - poly.y_loc[3];
+    const Real r0 = M::sqrt(dx0 * dx0 + dy0 * dy0 + z2);
+    const Real r1 = M::sqrt(dx1 * dx1 + dy1 * dy1 + z2);
+    const Real r2 = M::sqrt(dx2 * dx2 + dy2 * dy2 + z2);
+    const Real r3 = M::sqrt(dx3 * dx3 + dy3 * dy3 + z2);
 
-    const Real omega_pos = detail::polygon_solid_angle_pos(x_loc, y_loc, z_loc, poly, r, plane_limit);
+    const Real omega_pos = detail::polygon_solid_angle_pos(
+        x_loc, y_loc, z_loc, poly, r0, r1, r2, r3, plane_limit);
     phi_d = -M::inv_4pi() * omega_pos;
 
     Real sum_edge = Real(0);
-    for (int k = 0; k < 4; ++k) {
-        if ((poly.edge_mask & static_cast<std::uint8_t>(1U << k)) == 0U) {
-            continue;
+    auto accum_edge = [&](int k, int kn, Real ra, Real rb) {
+        if ((poly.edge_mask & static_cast<std::uint8_t>(1U << k)) != 0U) {
+            const Real qk = detail::edge_log_term(
+                x_loc, y_loc, z_loc,
+                poly.x_loc[k], poly.y_loc[k],
+                poly.x_loc[kn], poly.y_loc[kn],
+                ra, rb, poly.edge_len[k]);
+            const Real pk = (x_loc - poly.x_loc[k]) * poly.edge_sin[k] -
+                            (y_loc - poly.y_loc[k]) * poly.edge_cos[k];
+            sum_edge += pk * qk;
         }
-        const int kn = (k + 1) & 3;
-        const Real qk = detail::edge_log_term(
-            x_loc, y_loc, z_loc,
-            poly.x_loc[k], poly.y_loc[k],
-            poly.x_loc[kn], poly.y_loc[kn],
-            r[k], r[kn], poly.edge_len[k]);
-        const Real pk = (x_loc - poly.x_loc[k]) * poly.edge_sin[k] -
-                        (y_loc - poly.y_loc[k]) * poly.edge_cos[k];
-        sum_edge += pk * qk;
-    }
+    };
+    accum_edge(0, 1, r0, r1);
+    accum_edge(1, 2, r1, r2);
+    accum_edge(2, 3, r2, r3);
+    accum_edge(3, 0, r3, r0);
     phi_s = M::inv_4pi() * (sum_edge + z_loc * omega_pos);
 }
 
@@ -620,14 +729,21 @@ TENUON_HD TENUON_FORCEINLINE void eval_laplace_polygon_all(
     const Real z_loc = tenuon::core::dot(rel, poly.normal);
     const Real z2 = z_loc * z_loc;
 
-    Real r[4];
-    for (int k = 0; k < 4; ++k) {
-        const Real dx = x_loc - poly.x_loc[k];
-        const Real dy = y_loc - poly.y_loc[k];
-        r[k] = M::sqrt(dx * dx + dy * dy + z2);
-    }
+    const Real dx0 = x_loc - poly.x_loc[0];
+    const Real dy0 = y_loc - poly.y_loc[0];
+    const Real dx1 = x_loc - poly.x_loc[1];
+    const Real dy1 = y_loc - poly.y_loc[1];
+    const Real dx2 = x_loc - poly.x_loc[2];
+    const Real dy2 = y_loc - poly.y_loc[2];
+    const Real dx3 = x_loc - poly.x_loc[3];
+    const Real dy3 = y_loc - poly.y_loc[3];
+    const Real r0 = M::sqrt(dx0 * dx0 + dy0 * dy0 + z2);
+    const Real r1 = M::sqrt(dx1 * dx1 + dy1 * dy1 + z2);
+    const Real r2 = M::sqrt(dx2 * dx2 + dy2 * dy2 + z2);
+    const Real r3 = M::sqrt(dx3 * dx3 + dy3 * dy3 + z2);
 
-    const Real omega_pos = detail::polygon_solid_angle_pos(x_loc, y_loc, z_loc, poly, r, plane_limit);
+    const Real omega_pos = detail::polygon_solid_angle_pos(
+        x_loc, y_loc, z_loc, poly, r0, r1, r2, r3, plane_limit);
     phi_d = -M::inv_4pi() * omega_pos;
 
     Real sum_edge = Real(0);
@@ -637,23 +753,21 @@ TENUON_HD TENUON_FORCEINLINE void eval_laplace_polygon_all(
     const bool use_cutoff = (reg_radius <= Real(0));
     const Real rc2_eff = use_cutoff ? (poly.segment_tol * poly.segment_tol) : (reg_radius * reg_radius);
 
-    for (int k = 0; k < 4; ++k) {
+    auto accum_edge = [&](int k, int kn, Real ra, Real rb) {
         if ((poly.edge_mask & static_cast<std::uint8_t>(1U << k)) == 0U) {
-            continue;
+            return;
         }
-        const int kn = (k + 1) & 3;
         const Real qk = detail::edge_log_term(
             x_loc, y_loc, z_loc,
             poly.x_loc[k], poly.y_loc[k],
             poly.x_loc[kn], poly.y_loc[kn],
-            r[k], r[kn], poly.edge_len[k]);
+            ra, rb, poly.edge_len[k]);
         const Real pk = (x_loc - poly.x_loc[k]) * poly.edge_sin[k] -
                         (y_loc - poly.y_loc[k]) * poly.edge_cos[k];
         sum_edge += pk * qk;
         sum_vx += poly.edge_sin[k] * qk;
         sum_vy -= poly.edge_cos[k] * qk;
 
-        // Stokes' theorem equivalence: double-layer gradient equals closed boundary Biot-Savart loop.
         const SegmentSource<Real> edge_src{
             {poly.corners_proj[k].x, poly.corners_proj[k].y, poly.corners_proj[k].z, M::inv_4pi()},
             {poly.corners_proj[kn].x, poly.corners_proj[kn].y, poly.corners_proj[kn].z, rc2_eff},
@@ -663,7 +777,11 @@ TENUON_HD TENUON_FORCEINLINE void eval_laplace_polygon_all(
         } else {
             v_loop += eval_biot_savart_segment<Real, Regularization::FiniteScully>(xp, edge_src);
         }
-    }
+    };
+    accum_edge(0, 1, r0, r1);
+    accum_edge(1, 2, r1, r2);
+    accum_edge(2, 3, r2, r3);
+    accum_edge(3, 0, r3, r0);
 
     phi_s = M::inv_4pi() * (sum_edge + z_loc * omega_pos);
     const Real gx_loc = M::inv_4pi() * sum_vx;
@@ -673,146 +791,158 @@ TENUON_HD TENUON_FORCEINLINE void eval_laplace_polygon_all(
     grad_d = v_loop;
 }
 
-/// Fused dual-matrix functor assembling (Phi_D, Phi_S) in a single pass.
-template <typename Real>
+/// Fused dual-matrix functor assembling (Phi_D, Phi_S) in FP64 with cast to OutReal (float or double).
+template <typename OutReal>
 struct LaplaceDualMatrixFunctor {
-    using target_type = tenuon::core::Vec3<Real>;
-    using source_type = Polygon3DElement<Real>;
+    using target_type = tenuon::core::Vec3<double>;
+    using source_type = Polygon3DElement<double>;
 
     PlaneLimit plane_limit = PlaneLimit::MinusNormal;
-    Real far_field_ratio = Real(5);
+    double far_field_ratio = 5.0;
     FarFieldMode far_mode = FarFieldMode::Quadrupole;
 
     TENUON_HD TENUON_FORCEINLINE void entries(
-        const target_type& t, const source_type& s, Real& out_double, Real& out_single) const noexcept {
-        eval_laplace_polygon_potentials(t, s, plane_limit, far_field_ratio, far_mode, out_double, out_single);
+        const target_type& t,
+        const source_type& s,
+        OutReal& out_double,
+        OutReal& out_single) const noexcept {
+        double phi_d = 0.0;
+        double phi_s = 0.0;
+        eval_laplace_polygon_potentials<double>(t, s, plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
+        out_double = static_cast<OutReal>(phi_d);
+        out_single = static_cast<OutReal>(phi_s);
     }
 };
 
-/// Matrix-free reduction functor for total potential and gradient over weighted polygons.
-template <typename Real, typename AccReal = double>
+/// Matrix-free reduction functor for total potential and gradient over FP64 polygons.
 struct LaplaceEvalReduceFunctor {
-    using target_type = tenuon::core::Vec3<Real>;
-    using source_type = WeightedPolygon3D<Real>;
-    using acc_type = PotentialAndGrad<AccReal>;
-    using output_type = PotentialAndGrad<Real>;
+    using target_type = tenuon::core::Vec3<double>;
+    using source_type = WeightedPolygon3D<double>;
+    using acc_type = PotentialAndGrad<double>;
+    using output_type = PotentialAndGrad<double>;
 
-    Real reg_radius = Real(0);
+    double reg_radius = 0.0;
     PlaneLimit plane_limit = PlaneLimit::MinusNormal;
-    Real far_field_ratio = Real(5);
+    double far_field_ratio = 5.0;
     FarFieldMode far_mode = FarFieldMode::Quadrupole;
     bool compute_grad = true;
 
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE acc_type zero() const noexcept {
-        return {AccReal(0), tenuon::core::Vec3<AccReal>::zero()};
+        return {0.0, tenuon::core::Vec3<double>::zero()};
     }
 
     TENUON_HD TENUON_FORCEINLINE void accumulate(
         acc_type& acc, const target_type& t, const source_type& s) const noexcept {
         if (compute_grad) {
-            Real phi_d = Real(0);
-            Real phi_s = Real(0);
-            tenuon::core::Vec3<Real> grad_d{};
-            tenuon::core::Vec3<Real> grad_s{};
-            eval_laplace_polygon_all(
+            double phi_d = 0.0;
+            double phi_s = 0.0;
+            tenuon::core::Vec3<double> grad_d{};
+            tenuon::core::Vec3<double> grad_s{};
+            eval_laplace_polygon_all<double>(
                 t, s.poly, reg_radius, plane_limit, far_field_ratio, far_mode,
                 phi_d, phi_s, grad_d, grad_s);
-            const AccReal sd = static_cast<AccReal>(s.single_density);
-            const AccReal dd = static_cast<AccReal>(s.double_density);
-            acc.phi += sd * static_cast<AccReal>(phi_s) + dd * static_cast<AccReal>(phi_d);
-            acc.grad.x += sd * static_cast<AccReal>(grad_s.x) + dd * static_cast<AccReal>(grad_d.x);
-            acc.grad.y += sd * static_cast<AccReal>(grad_s.y) + dd * static_cast<AccReal>(grad_d.y);
-            acc.grad.z += sd * static_cast<AccReal>(grad_s.z) + dd * static_cast<AccReal>(grad_d.z);
+            acc.phi += s.single_density * phi_s + s.double_density * phi_d;
+            acc.grad.x += s.single_density * grad_s.x + s.double_density * grad_d.x;
+            acc.grad.y += s.single_density * grad_s.y + s.double_density * grad_d.y;
+            acc.grad.z += s.single_density * grad_s.z + s.double_density * grad_d.z;
         } else {
-            Real phi_d = Real(0);
-            Real phi_s = Real(0);
-            eval_laplace_polygon_potentials(
+            double phi_d = 0.0;
+            double phi_s = 0.0;
+            eval_laplace_polygon_potentials<double>(
                 t, s.poly, plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
-            acc.phi += static_cast<AccReal>(s.single_density) * static_cast<AccReal>(phi_s) +
-                       static_cast<AccReal>(s.double_density) * static_cast<AccReal>(phi_d);
+            acc.phi += s.single_density * phi_s + s.double_density * phi_d;
         }
     }
 
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE output_type finalize(
         const target_type& /*t*/, const acc_type& acc) const noexcept {
-        return {
-            static_cast<Real>(acc.phi),
-            {
-                static_cast<Real>(acc.grad.x),
-                static_cast<Real>(acc.grad.y),
-                static_cast<Real>(acc.grad.z),
-            },
-        };
+        return acc;
     }
 };
 
-/// Launch fused (double-layer, single-layer) matrix assembly over polygons.
-template <typename Real, int BLOCK_SIZE = 128>
+/// Launch fused (double-layer, single-layer) matrix assembly in FP64 with OutReal (float or double) storage.
+template <typename OutReal, int BLOCK_SIZE = 128>
 void laplace_polygon_matrices(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    tenuon::core::MatrixView<Real> out_double,
-    tenuon::core::MatrixView<Real> out_single,
+    tenuon::core::MatrixView<OutReal> out_double,
+    tenuon::core::MatrixView<OutReal> out_single,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream) {
-    LaplaceDualMatrixFunctor<Real> fn{plane_limit, far_field_ratio, far_mode};
-    tenuon::interact::tiled_assemble_dual<BLOCK_SIZE>(
+    validate_far_field_ratio(far_field_ratio);
+    LaplaceDualMatrixFunctor<OutReal> fn{plane_limit, far_field_ratio, far_mode};
+    tenuon::interact::tiled_assemble_dual<BLOCK_SIZE, kPolygonTileSize, /*GuidedOmp=*/true>(
         targets, polys, out_double, out_single, fn, backend, stream);
 }
 
-/// Launch matrix-free evaluation of total Laplace potential and/or gradient.
-template <typename Real, int BLOCK_SIZE = 128>
+/// Launch matrix-free FP64 evaluation of total Laplace potential and/or gradient.
+template <int BLOCK_SIZE = 128>
 void laplace_polygon_eval(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    WeightedPolygon3DView<Real> polys,
-    Real reg_radius,
+    tenuon::core::ConstVec3AoS<double> targets,
+    WeightedPolygon3DView<double> polys,
+    double reg_radius,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    PotentialAndGradOutputView<Real> out,
+    PotentialAndGradOutputView<double> out,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream) {
+    validate_far_field_ratio(far_field_ratio);
     const bool want_grad = (out.grad != nullptr);
-    LaplaceEvalReduceFunctor<Real, double> fn{
-        reg_radius, plane_limit, far_field_ratio, far_mode, want_grad};
-    tenuon::interact::tiled_reduce<BLOCK_SIZE, 1>(targets, polys, out, fn, backend, stream);
+    LaplaceEvalReduceFunctor fn{reg_radius, plane_limit, far_field_ratio, far_mode, want_grad};
+    tenuon::interact::tiled_reduce<BLOCK_SIZE, 1, kPolygonTileSize, /*GuidedOmp=*/true>(
+        targets, polys, out, fn, backend, stream);
 }
 
-/// Matrix-free single-layer multi-column product R = B @ sigma (shape N_t x K) without storing B.
-template <typename Real>
-void laplace_polygon_single_matvec_cpu(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
-    const Real* TENUON_RESTRICT sigma,
+/// Matrix-free single-layer multi-column product R = B @ sigma (shape N_t x K) on CPU.
+inline void laplace_polygon_single_matvec_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* TENUON_RESTRICT sigma,
     tenuon::core::Index n_cols,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    Real* TENUON_RESTRICT out) {
+    double* TENUON_RESTRICT out) {
+    validate_far_field_ratio(far_field_ratio);
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index np = polys.size;
     if (nt <= 0 || np <= 0 || n_cols <= 0) {
         return;
     }
 
-    #pragma omp parallel for schedule(static)
+    constexpr tenuon::core::Index kRegCols = 6;
+    #pragma omp parallel for schedule(guided)
     for (tenuon::core::Index i = 0; i < nt; ++i) {
         const auto xp = targets.load(i);
-        Real* row_out = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols);
-        for (tenuon::core::Index c = 0; c < n_cols; ++c) {
-            row_out[c] = Real(0);
-        }
-        for (tenuon::core::Index j = 0; j < np; ++j) {
-            Real phi_d = Real(0);
-            Real phi_s = Real(0);
-            eval_laplace_polygon_potentials(
-                xp, polys.load(j), plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
-            const Real* sig_j = sigma + static_cast<std::size_t>(j) * static_cast<std::size_t>(n_cols);
+        double* row_out = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols);
+        if (n_cols <= kRegCols) {
+            double acc[kRegCols] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for (tenuon::core::Index j = 0; j < np; ++j) {
+                const double phi_s = eval_laplace_polygon_single_potential<double>(
+                    xp, polys.at_ref(j), plane_limit, far_field_ratio, far_mode);
+                const double* sig_j = sigma + static_cast<std::size_t>(j) * static_cast<std::size_t>(n_cols);
+                for (tenuon::core::Index c = 0; c < n_cols; ++c) {
+                    acc[c] += phi_s * sig_j[c];
+                }
+            }
             for (tenuon::core::Index c = 0; c < n_cols; ++c) {
-                row_out[c] += phi_s * sig_j[c];
+                row_out[c] = acc[c];
+            }
+        } else {
+            for (tenuon::core::Index c = 0; c < n_cols; ++c) {
+                row_out[c] = 0.0;
+            }
+            for (tenuon::core::Index j = 0; j < np; ++j) {
+                const double phi_s = eval_laplace_polygon_single_potential<double>(
+                    xp, polys.at_ref(j), plane_limit, far_field_ratio, far_mode);
+                const double* sig_j = sigma + static_cast<std::size_t>(j) * static_cast<std::size_t>(n_cols);
+                for (tenuon::core::Index c = 0; c < n_cols; ++c) {
+                    row_out[c] += phi_s * sig_j[c];
+                }
             }
         }
     }
@@ -821,58 +951,102 @@ void laplace_polygon_single_matvec_cpu(
 #if TENUON_CUDA_ENABLED
 namespace detail {
 
-template <typename Real>
-__global__ void laplace_polygon_single_matvec_kernel(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
-    const Real* TENUON_RESTRICT sigma,
+/// Tiled single-layer multi-column matvec kernel (K <= 6 fast path in registers, zero global RMW).
+template <int BLOCK_SIZE, int TILE_SIZE, int MAX_REG_COLS>
+__global__ void laplace_polygon_single_matvec_tiled_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* TENUON_RESTRICT sigma,
     tenuon::core::Index n_cols,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    Real* TENUON_RESTRICT out) {
+    double* TENUON_RESTRICT out) {
+    __shared__ Polygon3DElement<double> sh_poly[TILE_SIZE];
+
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index np = polys.size;
     const tenuon::core::Index i =
-        static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= targets.size) {
-        return;
+        static_cast<tenuon::core::Index>(blockIdx.x * BLOCK_SIZE + threadIdx.x);
+    const bool valid_i = (i < nt);
+    tenuon::core::Vec3<double> xp = tenuon::core::Vec3<double>::zero();
+    if (valid_i) {
+        xp = targets.load(i);
     }
-    const auto xp = targets.load(i);
-    Real* row_out = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols);
-    for (tenuon::core::Index c = 0; c < n_cols; ++c) {
-        row_out[c] = Real(0);
-    }
-    for (tenuon::core::Index j = 0; j < polys.size; ++j) {
-        Real phi_d = Real(0);
-        Real phi_s = Real(0);
-        eval_laplace_polygon_potentials(
-            xp, polys.load(j), plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
-        const Real* sig_j = sigma + static_cast<std::size_t>(j) * static_cast<std::size_t>(n_cols);
-        for (tenuon::core::Index c = 0; c < n_cols; ++c) {
-            row_out[c] += phi_s * sig_j[c];
+
+    // Process columns in register-resident chunks of MAX_REG_COLS (zero per-polygon global RMW).
+    for (tenuon::core::Index col_base = 0; col_base < n_cols; col_base += MAX_REG_COLS) {
+        const tenuon::core::Index col_chunk =
+            (col_base + MAX_REG_COLS <= n_cols) ? MAX_REG_COLS : (n_cols - col_base);
+        double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0, acc4 = 0.0, acc5 = 0.0;
+
+        for (tenuon::core::Index tile = 0; tile < np; tile += TILE_SIZE) {
+            for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE; load_idx += BLOCK_SIZE) {
+                const tenuon::core::Index pj = tile + static_cast<tenuon::core::Index>(load_idx);
+                if (pj < np) {
+                    sh_poly[load_idx] = polys.elems[pj];
+                }
+            }
+            __syncthreads();
+
+            const tenuon::core::Index tile_len =
+                (tile + TILE_SIZE <= np) ? TILE_SIZE : (np - tile);
+            if (valid_i) {
+                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                    const Polygon3DElement<double>& poly = sh_poly[k];
+                    const double phi_s = eval_laplace_polygon_single_potential<double>(
+                        xp, poly, plane_limit, far_field_ratio, far_mode);
+                    const double* sig_j = sigma +
+                        static_cast<std::size_t>(tile + k) * static_cast<std::size_t>(n_cols) +
+                        static_cast<std::size_t>(col_base);
+                    if (col_chunk > 0) acc0 += phi_s * sig_j[0];
+                    if (col_chunk > 1) acc1 += phi_s * sig_j[1];
+                    if (col_chunk > 2) acc2 += phi_s * sig_j[2];
+                    if (col_chunk > 3) acc3 += phi_s * sig_j[3];
+                    if (col_chunk > 4) acc4 += phi_s * sig_j[4];
+                    if (col_chunk > 5) acc5 += phi_s * sig_j[5];
+                }
+            }
+            __syncthreads();
+        }
+
+        if (valid_i) {
+            double* row_out = out +
+                static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols) +
+                static_cast<std::size_t>(col_base);
+            if (col_chunk > 0) row_out[0] = acc0;
+            if (col_chunk > 1) row_out[1] = acc1;
+            if (col_chunk > 2) row_out[2] = acc2;
+            if (col_chunk > 3) row_out[3] = acc3;
+            if (col_chunk > 4) row_out[4] = acc4;
+            if (col_chunk > 5) row_out[5] = acc5;
         }
     }
 }
 
 }  // namespace detail
 
-template <typename Real>
-void laplace_polygon_single_matvec_cuda(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
-    const Real* TENUON_RESTRICT sigma,
+inline void laplace_polygon_single_matvec_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* TENUON_RESTRICT sigma,
     tenuon::core::Index n_cols,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    Real* TENUON_RESTRICT out,
+    double* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
+    validate_far_field_ratio(far_field_ratio);
+    tenuon::core::require_cuda_stream(stream, "laplace_polygon_single_matvec_cuda");
     if (targets.size <= 0 || polys.size <= 0 || n_cols <= 0) {
         return;
     }
     constexpr int kBlock = 128;
+    constexpr int kRegCols = 6;
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
-    detail::laplace_polygon_single_matvec_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(
-        targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out);
+    detail::laplace_polygon_single_matvec_tiled_kernel<kBlock, kPolygonTileSize, kRegCols>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(
+            targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out);
     TENUON_CUDA_CHECK(cudaGetLastError());
 }
 #endif

@@ -39,7 +39,7 @@ def test_segment_eval_and_matrix_consistency(dtype, reg):
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("reg", ["finite_scully", "algebraic"])
+@pytest.mark.parametrize("reg", ["finite_scully", "algebraic", "cutoff"])
 def test_ray_eval_and_matrix_consistency(dtype, reg):
     rng = np.random.default_rng(456)
     nt, ns = 40, 50
@@ -112,6 +112,23 @@ def test_biot_savart_non_contiguous_rejected():
     s = np.ones(10, dtype=np.float64)
     with pytest.raises(ValueError, match="C-contiguous"):
         ops.biot_savart_segment_eval(base[::2], base[:10], base[10:], s, 0.1)
+
+
+def test_accumulate_mode_and_aliased_axpby():
+    rng = np.random.default_rng(77)
+    targets = rng.uniform(-2.0, 2.0, size=(16, 3)).astype(np.float32)
+    seg_a = rng.uniform(-2.0, 2.0, size=(64, 3)).astype(np.float32)
+    seg_b = seg_a + rng.uniform(0.1, 0.5, size=(64, 3)).astype(np.float32)
+    strength = rng.uniform(-2.0, 2.0, size=(64,)).astype(np.float32)
+
+    u_comp = ops.biot_savart_segment_eval(targets, seg_a, seg_b, strength, 0.05, accumulate="auto")
+    u_fp64 = ops.biot_savart_segment_eval(targets, seg_a, seg_b, strength, 0.05, accumulate="float64")
+    assert np.allclose(u_comp, u_fp64, rtol=1e-5, atol=1e-6)
+
+    y = np.linspace(1.0, 10.0, 32, dtype=np.float64)
+    y_ref = 3.5 * y
+    ops.axpby(2.0, y, 1.5, y)
+    assert np.allclose(y, y_ref, rtol=1e-14)
 
 
 def test_biot_savart_parity_with_ventorum():

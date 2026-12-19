@@ -1,7 +1,55 @@
+import pathlib
+
 import numpy as np
 import pytest
 
+import tenuon
 from tenuon import ops
+
+
+def _build_unit_icosphere_triangles(subdivisions: int = 2) -> np.ndarray:
+    """Build closed triangulated unit sphere with outward CCW normals, shape (M, 4, 3)."""
+    phi = 0.5 * (1.0 + np.sqrt(5.0))
+    verts = [
+        np.array(v, dtype=np.float64)
+        for v in [
+            (-1, phi, 0), (1, phi, 0), (-1, -phi, 0), (1, -phi, 0),
+            (0, -1, phi), (0, 1, phi), (0, -1, -phi), (0, 1, -phi),
+            (phi, 0, -1), (phi, 0, 1), (-phi, 0, -1), (-phi, 0, 1),
+        ]
+    ]
+    verts = [v / np.linalg.norm(v) for v in verts]
+    tris = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+    ]
+    for _ in range(subdivisions):
+        next_tris = []
+        for a, b, c in tris:
+            ab = verts[a] + verts[b]
+            ab /= np.linalg.norm(ab)
+            bc = verts[b] + verts[c]
+            bc /= np.linalg.norm(bc)
+            ca = verts[c] + verts[a]
+            ca /= np.linalg.norm(ca)
+            iab = len(verts)
+            verts.append(ab)
+            ibc = len(verts)
+            verts.append(bc)
+            ica = len(verts)
+            verts.append(ca)
+            next_tris.extend([(a, iab, ica), (b, ibc, iab), (c, ica, ibc), (iab, ibc, ica)])
+        tris = next_tris
+
+    corners = np.empty((len(tris), 4, 3), dtype=np.float64)
+    for k, (a, b, c) in enumerate(tris):
+        p0, p1, p2 = verts[a], verts[b], verts[c]
+        if np.dot(np.cross(p1 - p0, p2 - p0), (p0 + p1 + p2) / 3.0) < 0.0:
+            p1, p2 = p2, p1
+        corners[k] = [p0, p1, p2, p2]
+    return corners
 
 
 def test_laplace_polygon_stokes_and_greens_identity():
@@ -38,8 +86,18 @@ def test_laplace_polygon_stokes_and_greens_identity():
     )
     assert np.allclose(grad_d, loop, rtol=1e-13, atol=1e-14)
 
+    # Closed-surface Green's identity on unit sphere: +1 interior, 0 exterior.
+    sphere_corners = _build_unit_icosphere_triangles(subdivisions=2)
+    sphere_geom = ops.precompute_polygons_3d(sphere_corners)
+    probe = np.array([[0.15, -0.2, 0.1], [2.5, -1.3, 0.9]], dtype=np.float64)
+    ones = np.ones(sphere_geom.count, dtype=np.float64)
+    phi_sphere, _ = ops.laplace_polygon_eval(
+        probe, sphere_geom, double_density=ones, far_field_ratio=np.inf
+    )
+    assert np.allclose(phi_sphere, [1.0, 0.0], atol=1e-12)
 
-def test_laplace_polygon_indexed_mesh_and_col_major():
+
+def test_laplace_polygon_indexed_mesh_col_major_and_validation():
     verts = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -63,16 +121,85 @@ def test_laplace_polygon_indexed_mesh_and_col_major():
     assert np.array_equal(d_row, d_col)
     assert np.array_equal(s_row, s_col)
 
+    # FP64 assembly cast directly to FP32 outputs.
+    d_f32, s_f32 = ops.laplace_polygon_matrices(targets, geom, out_dtype="float32")
+    assert d_f32.dtype == np.float32
+    assert s_f32.dtype == np.float32
+    assert np.allclose(d_f32, d_row.astype(np.float32), rtol=1e-6, atol=1e-7)
+    assert np.allclose(s_f32, s_row.astype(np.float32), rtol=1e-6, atol=1e-7)
+
+    # Float32 geometry corners must be rejected per precision contract.
+    with pytest.raises(ValueError, match="float64"):
+        ops.precompute_polygons_3d(verts.astype(np.float32), indices, n_verts)
+
+    # Non-positive far_field_ratio values must be rejected.
+    with pytest.raises(ValueError, match="strictly positive"):
+        ops.laplace_polygon_matrices(targets, geom, far_field_ratio=0.0)
+    with pytest.raises(ValueError, match="strictly positive"):
+        ops.laplace_polygon_matrices(targets, geom, far_field_ratio=-2.0)
+
+    # Negative indices, out-of-bounds indices, and invalid vertex counts must be rejected.
+    with pytest.raises(ValueError, match="lie in"):
+        ops.precompute_polygons_3d(verts, np.array([[0, -1, 2, 3]], dtype=np.int32))
+    with pytest.raises(ValueError, match="lie in"):
+        ops.precompute_polygons_3d(verts, np.array([[0, 1, 2, 99]], dtype=np.int32))
+    with pytest.raises(ValueError, match="3 or 4"):
+        ops.precompute_polygons_3d(verts, indices, np.array([4, 5], dtype=np.int32))
+
     sigma = np.array([[1.0, -0.5, 2.0], [0.3, 1.2, -0.7]], dtype=np.float64)
     rhs = ops.laplace_polygon_single_matvec(targets, geom, sigma)
     assert np.allclose(rhs, s_row @ sigma, rtol=1e-14, atol=1e-14)
+
+
+def test_dense_lu_available_or_clean_stub():
+    lu = ops.DenseLU("float64")
+    assert lu.dtype == "float64"
+    assert not lu.is_factorized
+    if not tenuon.cusolver_compiled():
+        mat = np.eye(4, dtype=np.float64, order="F")
+        with pytest.raises(ValueError, match="CUDA"):
+            lu.factorize(mat)
+
+
+def test_laplace_polygon_static_reference_fixture():
+    fixture_path = (
+        pathlib.Path(__file__).resolve().parent / "fixtures" / "laplace_polygon_reference.npz"
+    )
+    data = np.load(fixture_path)
+    geom = ops.precompute_polygons_3d(data["corners"])
+
+    d_ff, s_ff = ops.laplace_polygon_matrices(
+        data["targets"], geom, plane_limit="minus_normal", far_field_ratio=5.0
+    )
+    assert np.allclose(d_ff, data["ref_double_ff"], rtol=1e-13, atol=1e-14)
+    assert np.allclose(s_ff, data["ref_single_ff"], rtol=1e-13, atol=1e-14)
+
+    d_ex, s_ex = ops.laplace_polygon_matrices(
+        data["targets"], geom, plane_limit="minus_normal", far_field_ratio=np.inf
+    )
+    assert np.allclose(d_ex, data["ref_double_exact"], rtol=1e-13, atol=1e-14)
+    assert np.allclose(s_ex, data["ref_single_exact"], rtol=1e-13, atol=1e-14)
+
+    rhs = ops.laplace_polygon_single_matvec(
+        data["targets"], geom, data["sigma_3"], far_field_ratio=5.0
+    )
+    assert np.allclose(rhs, data["ref_rhs"], rtol=1e-13, atol=1e-14)
+
+    phi, grad = ops.laplace_polygon_eval(
+        data["eval_pts"],
+        geom,
+        single_density=data["sigma_1"],
+        double_density=data["mu_1"],
+        far_field_ratio=5.0,
+    )
+    assert np.allclose(phi, data["ref_phi"], rtol=1e-13, atol=1e-14)
+    assert np.allclose(grad, data["ref_grad"], rtol=1e-12, atol=1e-13)
 
 
 def test_operator_parity_with_ventorum_panel3d():
     p3d = pytest.importorskip("ventorum.panel3d.kernels")
 
     rng = np.random.default_rng(777)
-    # Mix of axis-aligned quads, tilted non-planar quads, and triangles (p4 == p3).
     n_quads = 16
     n_tris = 8
     panels = np.empty((n_quads + n_tris, 4, 3), dtype=np.float64)
@@ -103,7 +230,6 @@ def test_operator_parity_with_ventorum_panel3d():
         p2 = c + rng.uniform(0.2, 0.6) * e2
         panels[n_quads + k] = [p0, p1, p2, p2]
 
-    # Targets: panel collocation points (on-plane self terms), near-field, and far-field!
     geom_ref = p3d._precompute_geometry(panels)
     targets = np.vstack(
         [
@@ -128,13 +254,11 @@ def test_operator_parity_with_ventorum_panel3d():
         assert np.allclose(mat_d, ref_c, rtol=1e-13, atol=1e-14)
         assert np.allclose(mat_s, ref_b, rtol=1e-13, atol=1e-14)
 
-    # Matrix-free single-layer multi-column RHS parity with Ventorum source_rhs.
     sigma_6 = rng.normal(size=(panels.shape[0], 6))
     ref_rhs = p3d.source_rhs(targets, panels, sigma_6, far_ratio=5.0)
     tenuon_rhs = ops.laplace_polygon_single_matvec(targets, geom, sigma_6, far_field_ratio=5.0)
     assert np.allclose(tenuon_rhs, ref_rhs, rtol=1e-13, atol=1e-14)
 
-    # Matrix-free combined potential and gradient parity with Ventorum source_velocity + doublet_velocity.
     sigma_1 = rng.normal(size=(panels.shape[0],))
     mu_1 = rng.normal(size=(panels.shape[0],))
     eval_pts = np.vstack(
@@ -156,3 +280,33 @@ def test_operator_parity_with_ventorum_panel3d():
     )
     assert np.allclose(tenuon_phi, ref_phi, rtol=1e-13, atol=1e-14)
     assert np.allclose(tenuon_grad, ref_grad, rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.cuda
+def test_laplace_cuda_parity_torch():
+    if "cuda" not in tenuon.available_backends():
+        pytest.skip("CUDA backend not enabled in this build")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("No CUDA GPU available")
+
+    corners_np = _build_unit_icosphere_triangles(subdivisions=1)
+    targets_np = np.array([[0.1, -0.2, 0.05], [3.0, -1.5, 0.8]], dtype=np.float64)
+    sigma_np = np.linspace(-1.0, 1.0, corners_np.shape[0] * 6, dtype=np.float64).reshape(-1, 6)
+
+    geom_cpu = ops.precompute_polygons_3d(corners_np)
+    d_cpu, s_cpu = ops.laplace_polygon_matrices(targets_np, geom_cpu)
+    rhs_cpu = ops.laplace_polygon_single_matvec(targets_np, geom_cpu, sigma_np)
+
+    corners_gpu = torch.as_tensor(corners_np, device="cuda")
+    targets_gpu = torch.as_tensor(targets_np, device="cuda")
+    sigma_gpu = torch.as_tensor(sigma_np, device="cuda")
+
+    geom_gpu = ops.precompute_polygons_3d(corners_gpu)
+    d_gpu, s_gpu = ops.laplace_polygon_matrices(targets_gpu, geom_gpu)
+    rhs_gpu = ops.laplace_polygon_single_matvec(targets_gpu, geom_gpu, sigma_gpu)
+    torch.cuda.synchronize()
+
+    assert np.allclose(d_gpu.cpu().numpy(), d_cpu, rtol=1e-12, atol=1e-13)
+    assert np.allclose(s_gpu.cpu().numpy(), s_cpu, rtol=1e-12, atol=1e-13)
+    assert np.allclose(rhs_gpu.cpu().numpy(), rhs_cpu, rtol=1e-12, atol=1e-13)

@@ -10,12 +10,17 @@
 // Regularization Policies:
 //   - FiniteScully (default): exact Biot-Savart multiplied by D^2 / (D^2 + r_c^2),
 //     where D is the distance from x_p to the finite segment or ray (Scully 1975;
-//     Vatistas et al. 1991, n = 1). Both value and first derivative are continuous
-//     across endpoints.
+//     Vatistas et al. 1991, n = 1). Both interior and exterior branches use
+//     cancellation-free algebraic forms.
 //   - Algebraic: branchless global algebraic core with 0.5 * r_c^2 * |r_0|^2 (segment)
 //     and R_sigma = sqrt(|r|^2 + r_c^2) (ray).
 //   - Cutoff: cancellation-free exact kernel with singular core cutoff (returns zero
-//     within tolerance tau of the segment or its endpoints).
+//     within tolerance tol = sqrt(r_c^2) of the filament or its endpoints).
+//
+// Accumulation Policy:
+//   - Auto (default): compensated Neumaier FP32 sum for float (avoids 1/64 GeForce FP64
+//     throughput penalty), native FP64 sum for double.
+//   - Float64: explicit FP64 accumulator for both float and double storage.
 
 #include <cstdint>
 
@@ -33,6 +38,45 @@ enum class Regularization : std::uint8_t {
     FiniteScully = 0,
     Algebraic = 1,
     Cutoff = 2,
+};
+
+/// Reduction accumulation precision mode.
+enum class AccumulateMode : std::uint8_t {
+    Auto = 0,     // Compensated FP32 (Neumaier) for float, native FP64 for double
+    Float64 = 1,  // Explicit FP64 accumulator
+};
+
+/// Compensated Neumaier 3-vector accumulator (A. Neumaier, 1974).
+/// Avoids FP64 instructions on consumer GPUs while eliminating summation drift.
+template <typename Real>
+struct NeumaierVec3 {
+    tenuon::core::Vec3<Real> sum;
+    tenuon::core::Vec3<Real> comp;
+
+    [[nodiscard]] static TENUON_HD TENUON_FORCEINLINE NeumaierVec3 zero() noexcept {
+        return {tenuon::core::Vec3<Real>::zero(), tenuon::core::Vec3<Real>::zero()};
+    }
+
+    static TENUON_HD TENUON_FORCEINLINE void add_scalar(Real& s, Real& c, Real v) noexcept {
+        using M = tenuon::core::Math<Real>;
+        const Real t = s + v;
+        if (M::abs(s) >= M::abs(v)) {
+            c += (s - t) + v;
+        } else {
+            c += (v - t) + s;
+        }
+        s = t;
+    }
+
+    TENUON_HD TENUON_FORCEINLINE void add(const tenuon::core::Vec3<Real>& v) noexcept {
+        add_scalar(sum.x, comp.x, v.x);
+        add_scalar(sum.y, comp.y, v.y);
+        add_scalar(sum.z, comp.z, v.z);
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> result() const noexcept {
+        return {sum.x + comp.x, sum.y + comp.y, sum.z + comp.z};
+    }
 };
 
 /// Packed finite-segment source with zero wasted lanes:
@@ -63,9 +107,9 @@ struct OrientedTarget {
 /// View adapting separate contiguous arrays into SegmentSource<Real> on the fly.
 template <typename Real>
 struct SegmentSourceView {
-    const Real* TENUON_RESTRICT seg_a = nullptr;   // (N_s, 3)
-    const Real* TENUON_RESTRICT seg_b = nullptr;   // (N_s, 3)
-    const Real* TENUON_RESTRICT strength = nullptr;  // (N_s,) or nullptr for unit strength
+    const Real* TENUON_RESTRICT seg_a = nullptr;       // (N_s, 3)
+    const Real* TENUON_RESTRICT seg_b = nullptr;       // (N_s, 3)
+    const Real* TENUON_RESTRICT strength = nullptr;    // (N_s,) or nullptr for unit strength
     const Real* TENUON_RESTRICT reg_radius = nullptr;  // (N_s,) or nullptr for scalar rc_sq
     Real scalar_rc_sq = Real(0);
     tenuon::core::Index size = 0;
@@ -154,28 +198,26 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
         const Real d2 = tenuon::core::dot(r2, r2) + eps;
         const Real n1 = M::sqrt(d1);
         const Real n2 = M::sqrt(d2);
+        const Real nn = n1 * n2;
+        const Real dt = tenuon::core::dot(r1, r2);
         const Real d01 = tenuon::core::dot(r0, r1);
         const Real d02 = tenuon::core::dot(r0, r2);
 
         Real k = Real(0);
         if (d01 < Real(0) || d02 > Real(0)) {
-            const Real e = n1 * n2 + tenuon::core::dot(r1, r2);
+            const Real e = nn + dt;
             if (e > eps) {
                 const Real big_d2 = (d01 < Real(0)) ? d1 : d2;
                 const Real scully = big_d2 / (big_d2 + rc2);
-                k = w * ((n1 + n2) / (n1 * n2 * e)) * scully;
+                k = w * ((n1 + n2) / (nn * e)) * scully;
             }
         } else {
-            const Real inv1 = Real(1) / n1;
-            const Real inv2 = Real(1) / n2;
-            const V3 diff{
-                r1.x * inv1 - r2.x * inv2,
-                r1.y * inv1 - r2.y * inv2,
-                r1.z * inv1 - r2.z * inv2,
-            };
-            const Real proj = tenuon::core::dot(r0, diff);
+            // Cancellation-free form of r0 . (r1/n1 - r2/n2) = (n1 + n2) * (nn - dt) / nn.
             const Real denom = cr2 + rc2 * r0_sq;
-            if (denom > eps) {
+            if (denom > eps && nn > eps) {
+                const Real proj = (dt >= Real(0))
+                    ? ((n1 + n2) * cr2 / (nn * M::max(nn + dt, eps)))
+                    : ((n1 + n2) * (nn - dt) / nn);
                 k = w * (proj / denom);
             }
         }
@@ -246,8 +288,33 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
             k = w / (r_sig * (r_sig - a + eps));
         }
         return c * k;
+    } else if constexpr (Reg == Regularization::Cutoff) {
+        // True singular cutoff consistent with segment Cutoff:
+        // drop targets within tol = sqrt(rc2) of the ray origin or the ray line (a >= 0).
+        const Real eps = M::eps_floor();
+        const Real r2 = tenuon::core::dot(r, r);
+        const Real rn = M::sqrt(r2);
+        const Real tol = M::sqrt(rc2);
+        if (rn <= tol || (a >= Real(0) && cr2 <= rc2)) {
+            return V3::zero();
+        }
+        Real k = Real(0);
+        if (a >= Real(0)) {
+            if (cr2 > eps && rn > eps) {
+                k = w * (Real(1) + a / rn) / cr2;
+            }
+        } else {
+            const Real e = rn * (rn - a);
+            if (e > eps) {
+                k = w / e;
+            }
+        }
+        if (!M::isfinite(k)) {
+            return V3::zero();
+        }
+        return c * k;
     } else {
-        // FiniteScully (also used for Cutoff when rc2 == 0).
+        // Regularization::FiniteScully
         const Real eps = M::eps_floor();
         const Real d2 = tenuon::core::dot(r, r) + eps;
         const Real rn = M::sqrt(d2);
@@ -267,12 +334,14 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     }
 }
 
-/// Pairwise reduction functor for finite-segment Biot-Savart evaluation.
-template <typename Real, Regularization Reg = Regularization::FiniteScully, typename AccReal = double>
+/// Pairwise reduction functor for finite-segment Biot-Savart evaluation (native FP64 or FP32 acc).
+template <typename Real, Regularization Reg = Regularization::FiniteScully,
+          bool UseCompensated = std::is_same_v<Real, float>,
+          typename AccReal = double>
 struct SegmentReduceFunctor {
     using target_type = tenuon::core::Vec3<Real>;
     using source_type = SegmentSource<Real>;
-    using acc_type = tenuon::core::Vec3<AccReal>;
+    using acc_type = std::conditional_t<UseCompensated, NeumaierVec3<Real>, tenuon::core::Vec3<AccReal>>;
     using output_type = tenuon::core::Vec3<Real>;
 
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE acc_type zero() const noexcept {
@@ -282,18 +351,26 @@ struct SegmentReduceFunctor {
     TENUON_HD TENUON_FORCEINLINE void accumulate(
         acc_type& acc, const target_type& t, const source_type& s) const noexcept {
         const auto v = eval_biot_savart_segment<Real, Reg>(t, s);
-        acc.x += static_cast<AccReal>(v.x);
-        acc.y += static_cast<AccReal>(v.y);
-        acc.z += static_cast<AccReal>(v.z);
+        if constexpr (UseCompensated) {
+            acc.add(v);
+        } else {
+            acc.x += static_cast<AccReal>(v.x);
+            acc.y += static_cast<AccReal>(v.y);
+            acc.z += static_cast<AccReal>(v.z);
+        }
     }
 
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE output_type finalize(
         const target_type& /*t*/, const acc_type& acc) const noexcept {
-        return {
-            static_cast<Real>(acc.x),
-            static_cast<Real>(acc.y),
-            static_cast<Real>(acc.z),
-        };
+        if constexpr (UseCompensated) {
+            return acc.result();
+        } else {
+            return {
+                static_cast<Real>(acc.x),
+                static_cast<Real>(acc.y),
+                static_cast<Real>(acc.z),
+            };
+        }
     }
 };
 
@@ -311,11 +388,13 @@ struct SegmentMatrixFunctor {
 };
 
 /// Pairwise reduction functor for semi-infinite ray Biot-Savart evaluation.
-template <typename Real, Regularization Reg = Regularization::FiniteScully, typename AccReal = double>
+template <typename Real, Regularization Reg = Regularization::FiniteScully,
+          bool UseCompensated = std::is_same_v<Real, float>,
+          typename AccReal = double>
 struct RayReduceFunctor {
     using target_type = tenuon::core::Vec3<Real>;
     using source_type = RaySource<Real>;
-    using acc_type = tenuon::core::Vec3<AccReal>;
+    using acc_type = std::conditional_t<UseCompensated, NeumaierVec3<Real>, tenuon::core::Vec3<AccReal>>;
     using output_type = tenuon::core::Vec3<Real>;
 
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE acc_type zero() const noexcept {
@@ -325,18 +404,26 @@ struct RayReduceFunctor {
     TENUON_HD TENUON_FORCEINLINE void accumulate(
         acc_type& acc, const target_type& t, const source_type& s) const noexcept {
         const auto v = eval_biot_savart_ray<Real, Reg>(t, s);
-        acc.x += static_cast<AccReal>(v.x);
-        acc.y += static_cast<AccReal>(v.y);
-        acc.z += static_cast<AccReal>(v.z);
+        if constexpr (UseCompensated) {
+            acc.add(v);
+        } else {
+            acc.x += static_cast<AccReal>(v.x);
+            acc.y += static_cast<AccReal>(v.y);
+            acc.z += static_cast<AccReal>(v.z);
+        }
     }
 
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE output_type finalize(
         const target_type& /*t*/, const acc_type& acc) const noexcept {
-        return {
-            static_cast<Real>(acc.x),
-            static_cast<Real>(acc.y),
-            static_cast<Real>(acc.z),
-        };
+        if constexpr (UseCompensated) {
+            return acc.result();
+        } else {
+            return {
+                static_cast<Real>(acc.x),
+                static_cast<Real>(acc.y),
+                static_cast<Real>(acc.z),
+            };
+        }
     }
 };
 
@@ -353,7 +440,7 @@ struct RayMatrixFunctor {
     }
 };
 
-/// Dispatch finite-segment Biot-Savart reduction over arbitrary Regularization enum.
+/// Dispatch finite-segment Biot-Savart reduction over Regularization and AccumulateMode.
 template <typename Real, int BLOCK_SIZE = 128, int TARGETS_PER_THREAD = 1>
 void biot_savart_segment_eval(
     tenuon::core::ConstVec3AoS<Real> targets,
@@ -361,25 +448,32 @@ void biot_savart_segment_eval(
     tenuon::core::Vec3AoS<Real> out,
     Regularization reg,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode = AccumulateMode::Auto) {
+    const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
+    auto run = [&](auto reg_tag) {
+        constexpr Regularization R = decltype(reg_tag)::value;
+        if (use_fp64) {
+            tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
+                targets, sources, out,
+                SegmentReduceFunctor<Real, R, false, double>{},
+                backend, stream);
+        } else {
+            tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
+                targets, sources, out,
+                SegmentReduceFunctor<Real, R, true, float>{},
+                backend, stream);
+        }
+    };
     switch (reg) {
         case Regularization::FiniteScully:
-            tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
-                targets, sources, out,
-                SegmentReduceFunctor<Real, Regularization::FiniteScully, double>{},
-                backend, stream);
+            run(std::integral_constant<Regularization, Regularization::FiniteScully>{});
             return;
         case Regularization::Algebraic:
-            tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
-                targets, sources, out,
-                SegmentReduceFunctor<Real, Regularization::Algebraic, double>{},
-                backend, stream);
+            run(std::integral_constant<Regularization, Regularization::Algebraic>{});
             return;
         case Regularization::Cutoff:
-            tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
-                targets, sources, out,
-                SegmentReduceFunctor<Real, Regularization::Cutoff, double>{},
-                backend, stream);
+            run(std::integral_constant<Regularization, Regularization::Cutoff>{});
             return;
     }
 }
@@ -423,17 +517,33 @@ void biot_savart_ray_eval(
     tenuon::core::Vec3AoS<Real> out,
     Regularization reg,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
-    if (reg == Regularization::Algebraic) {
-        tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
-            targets, sources, out,
-            RayReduceFunctor<Real, Regularization::Algebraic, double>{},
-            backend, stream);
-    } else {
-        tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
-            targets, sources, out,
-            RayReduceFunctor<Real, Regularization::FiniteScully, double>{},
-            backend, stream);
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode = AccumulateMode::Auto) {
+    const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
+    auto run = [&](auto reg_tag) {
+        constexpr Regularization R = decltype(reg_tag)::value;
+        if (use_fp64) {
+            tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
+                targets, sources, out,
+                RayReduceFunctor<Real, R, false, double>{},
+                backend, stream);
+        } else {
+            tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
+                targets, sources, out,
+                RayReduceFunctor<Real, R, true, float>{},
+                backend, stream);
+        }
+    };
+    switch (reg) {
+        case Regularization::FiniteScully:
+            run(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+            return;
+        case Regularization::Algebraic:
+            run(std::integral_constant<Regularization, Regularization::Algebraic>{});
+            return;
+        case Regularization::Cutoff:
+            run(std::integral_constant<Regularization, Regularization::Cutoff>{});
+            return;
     }
 }
 
@@ -446,16 +556,25 @@ void biot_savart_ray_matrix(
     Regularization reg,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream) {
-    if (reg == Regularization::Algebraic) {
-        tenuon::interact::tiled_assemble<BLOCK_SIZE>(
-            targets, sources, out,
-            RayMatrixFunctor<Real, Regularization::Algebraic>{},
-            backend, stream);
-    } else {
-        tenuon::interact::tiled_assemble<BLOCK_SIZE>(
-            targets, sources, out,
-            RayMatrixFunctor<Real, Regularization::FiniteScully>{},
-            backend, stream);
+    switch (reg) {
+        case Regularization::FiniteScully:
+            tenuon::interact::tiled_assemble<BLOCK_SIZE>(
+                targets, sources, out,
+                RayMatrixFunctor<Real, Regularization::FiniteScully>{},
+                backend, stream);
+            return;
+        case Regularization::Algebraic:
+            tenuon::interact::tiled_assemble<BLOCK_SIZE>(
+                targets, sources, out,
+                RayMatrixFunctor<Real, Regularization::Algebraic>{},
+                backend, stream);
+            return;
+        case Regularization::Cutoff:
+            tenuon::interact::tiled_assemble<BLOCK_SIZE>(
+                targets, sources, out,
+                RayMatrixFunctor<Real, Regularization::Cutoff>{},
+                backend, stream);
+            return;
     }
 }
 

@@ -27,6 +27,15 @@ __global__ void axpby_kernel(
 }
 
 template <typename Real>
+__global__ void scale_inplace_kernel(Real factor, tenuon::core::Span<Real> y) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < y.size) {
+        y[i] *= factor;
+    }
+}
+
+template <typename Real>
 __global__ void axpbypcz_kernel(
     Real alpha,
     tenuon::core::Span<const Real> x,
@@ -71,6 +80,7 @@ __global__ void fused_update_vec3_kernel(
 #endif
 
 /// Compute y[i] <- alpha * x[i] + beta * y[i] in place with zero allocations.
+/// Safely handles exact aliasing (x.ptr == y.ptr) without __restrict__ UB.
 template <FloatingReal Real>
 void axpby(
     Real alpha,
@@ -79,6 +89,7 @@ void axpby(
     tenuon::core::Span<Real> y,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_concrete_backend(backend, "axpby");
     if (x.size != y.size) {
         throw std::invalid_argument("axpby: x and y must have identical lengths");
     }
@@ -86,19 +97,33 @@ void axpby(
         return;
     }
 
-    const tenuon::core::Backend resolved = tenuon::core::resolve_backend(backend);
-    if (resolved == tenuon::core::Backend::Cpu) {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index i = 0; i < y.size; ++i) {
-            y[i] = tenuon::core::Math<Real>::fma(alpha, x[i], beta * y[i]);
+    const bool aliased = (x.ptr == y.ptr);
+
+    if (backend == tenuon::core::Backend::Cpu) {
+        if (aliased) {
+            const Real factor = alpha + beta;
+            #pragma omp parallel for schedule(static)
+            for (tenuon::core::Index i = 0; i < y.size; ++i) {
+                y[i] *= factor;
+            }
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (tenuon::core::Index i = 0; i < y.size; ++i) {
+                y[i] = tenuon::core::Math<Real>::fma(alpha, x[i], beta * y[i]);
+            }
         }
         return;
     }
 
 #if TENUON_CUDA_ENABLED
+    tenuon::core::require_cuda_stream(stream, "axpby");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((y.size + kBlock - 1) / kBlock);
-    detail::axpby_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(alpha, x, beta, y);
+    if (aliased) {
+        detail::scale_inplace_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(alpha + beta, y);
+    } else {
+        detail::axpby_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(alpha, x, beta, y);
+    }
     TENUON_CUDA_CHECK(cudaGetLastError());
 #else
     (void)stream;
@@ -107,6 +132,7 @@ void axpby(
 }
 
 /// Compute w[i] <- alpha * x[i] + beta * y[i] + gamma * z[i] + delta with zero allocations.
+/// Inputs must not partially overlap w.
 template <FloatingReal Real>
 void axpbypcz(
     Real alpha,
@@ -119,6 +145,7 @@ void axpbypcz(
     tenuon::core::Span<Real> w,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_concrete_backend(backend, "axpbypcz");
     if (x.size != w.size || y.size != w.size || z.size != w.size) {
         throw std::invalid_argument("axpbypcz: all spans must have identical lengths");
     }
@@ -126,8 +153,7 @@ void axpbypcz(
         return;
     }
 
-    const tenuon::core::Backend resolved = tenuon::core::resolve_backend(backend);
-    if (resolved == tenuon::core::Backend::Cpu) {
+    if (backend == tenuon::core::Backend::Cpu) {
         #pragma omp parallel for schedule(static)
         for (tenuon::core::Index i = 0; i < w.size; ++i) {
             Real acc = tenuon::core::Math<Real>::fma(alpha, x[i], delta);
@@ -138,6 +164,7 @@ void axpbypcz(
     }
 
 #if TENUON_CUDA_ENABLED
+    tenuon::core::require_cuda_stream(stream, "axpbypcz");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((w.size + kBlock - 1) / kBlock);
     detail::axpbypcz_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(
@@ -162,6 +189,7 @@ void fused_update_vec3(
     tenuon::core::Vec3<Real> c0,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_concrete_backend(backend, "fused_update_vec3");
     if (v1.size != x.size || v2.size != x.size) {
         throw std::invalid_argument("fused_update_vec3: all vector views must have identical lengths");
     }
@@ -169,8 +197,7 @@ void fused_update_vec3(
         return;
     }
 
-    const tenuon::core::Backend resolved = tenuon::core::resolve_backend(backend);
-    if (resolved == tenuon::core::Backend::Cpu) {
+    if (backend == tenuon::core::Backend::Cpu) {
         #pragma omp parallel for schedule(static)
         for (tenuon::core::Index i = 0; i < x.size; ++i) {
             const auto xi = x.load(i);
@@ -189,6 +216,7 @@ void fused_update_vec3(
     }
 
 #if TENUON_CUDA_ENABLED
+    tenuon::core::require_cuda_stream(stream, "fused_update_vec3");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((x.size + kBlock - 1) / kBlock);
     detail::fused_update_vec3_kernel<Real, XView, V1View, V2View>

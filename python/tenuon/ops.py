@@ -5,9 +5,10 @@ from __future__ import annotations
 import numpy as np
 
 from tenuon import _tenuon
-from tenuon._tenuon import Polygon3DGeom
+from tenuon._tenuon import DenseLU, Polygon3DGeom
 
 __all__ = [
+    "DenseLU",
     "Polygon3DGeom",
     "axpby",
     "axpbypcz",
@@ -23,25 +24,65 @@ __all__ = [
 ]
 
 
-def _alloc_like(ref, shape: tuple[int, ...], *, order: str = "C"):
-    """Allocate an uninitialized array matching the device and dtype of *ref*."""
+def _coerce_stream(stream):
+    """Wrap external PyTorch or CuPy CUDA stream objects into a non-owning tenuon.Stream."""
+    if stream is None or isinstance(stream, _tenuon.Stream):
+        return stream
+    if hasattr(stream, "cuda_stream"):
+        raw = int(stream.cuda_stream)
+        return None if raw == 0 else _tenuon.Stream.from_raw_handle(raw, "cuda")
+    if hasattr(stream, "ptr"):
+        raw = int(stream.ptr)
+        return None if raw == 0 else _tenuon.Stream.from_raw_handle(raw, "cuda")
+    raise TypeError(f"Unsupported stream object of type {type(stream).__name__}.")
+
+
+def _resolve_dtype_name(dtype) -> str:
+    """Normalize a dtype specifier to 'float64' or 'float32'."""
+    if dtype is None:
+        return "float64"
+    key = str(dtype).replace("torch.", "").strip().lower()
+    if key in ("float64", "f64", "<class 'numpy.float64'>"):
+        return "float64"
+    if key in ("float32", "f32", "<class 'numpy.float32'>"):
+        return "float32"
+    try:
+        dt = np.dtype(dtype)
+        if dt == np.float64:
+            return "float64"
+        if dt == np.float32:
+            return "float32"
+    except TypeError:
+        pass
+    raise ValueError(f"Unsupported dtype {dtype!r}; expected 'float64' or 'float32'.")
+
+
+def _alloc_like(ref, shape: tuple[int, ...], *, order: str = "C", dtype=None):
+    """Allocate an uninitialized array matching the device of *ref* and optional *dtype*."""
     if isinstance(ref, np.ndarray):
-        return np.empty(shape, dtype=ref.dtype, order=order)
+        np_dt = ref.dtype if dtype is None else np.dtype(_resolve_dtype_name(dtype))
+        return np.empty(shape, dtype=np_dt, order=order)
     if isinstance(ref, _tenuon.DeviceBuffer):
         if order != "C":
             raise ValueError("DeviceBuffer output allocation currently supports C order only.")
-        return _tenuon.DeviceBuffer(list(shape), dtype=ref.dtype, backend=ref.backend)
+        dt_name = ref.dtype if dtype is None else _resolve_dtype_name(dtype)
+        return _tenuon.DeviceBuffer(list(shape), dtype=dt_name, backend=ref.backend)
     if hasattr(ref, "new_empty"):
-        # PyTorch tensor (CPU or CUDA)
+        import torch
+
+        t_dt = ref.dtype if dtype is None else (
+            torch.float32 if _resolve_dtype_name(dtype) == "float32" else torch.float64
+        )
         if order == "F" and len(shape) == 2:
-            return ref.new_empty((shape[1], shape[0])).transpose(0, 1)
-        return ref.new_empty(shape)
+            return ref.new_empty((shape[1], shape[0]), dtype=t_dt).transpose(0, 1)
+        return ref.new_empty(shape, dtype=t_dt)
     if hasattr(ref, "__cuda_array_interface__"):
-        # CuPy or compatible CUDA array
         import cupy as cp
 
-        return cp.empty(shape, dtype=ref.dtype, order=order)
-    return np.empty(shape, dtype=np.asarray(ref).dtype, order=order)
+        cp_dt = ref.dtype if dtype is None else cp.dtype(_resolve_dtype_name(dtype))
+        return cp.empty(shape, dtype=cp_dt, order=order)
+    np_dt = np.asarray(ref).dtype if dtype is None else np.dtype(_resolve_dtype_name(dtype))
+    return np.empty(shape, dtype=np_dt, order=order)
 
 
 def _split_reg_radius(reg_radius):
@@ -59,6 +100,7 @@ def biot_savart_segment_eval(
     reg_radius=0.0,
     *,
     regularization: str = "finite_scully",
+    accumulate: str = "auto",
     out=None,
     stream=None,
 ):
@@ -76,9 +118,12 @@ def biot_savart_segment_eval(
         Smoothing core radius (scalar or shape ``(N_s,)``).
     regularization : str, default="finite_scully"
         Regularization model: ``"finite_scully"``, ``"algebraic"``, or ``"cutoff"``.
+    accumulate : str, default="auto"
+        Accumulation mode: ``"auto"`` (compensated FP32 for float32, FP64 for float64)
+        or ``"float64"``.
     out : array_like or None, optional
         Preallocated output array of shape ``(N_t, 3)``.
-    stream : Stream or None, optional
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -90,7 +135,8 @@ def biot_savart_segment_eval(
         out = _alloc_like(targets, (int(targets.shape[0]), 3))
     reg_arr, reg_scalar = _split_reg_radius(reg_radius)
     _tenuon.biot_savart_segment_eval_into(
-        targets, seg_a, seg_b, strength, reg_arr, reg_scalar, out, regularization, stream
+        targets, seg_a, seg_b, strength, reg_arr, reg_scalar, out,
+        regularization, accumulate, _coerce_stream(stream),
     )
     return out
 
@@ -123,7 +169,7 @@ def biot_savart_segment_matrix(
         Output matrix layout when *out* is None: ``"row_major"`` or ``"col_major"``.
     out : array_like or None, optional
         Preallocated output matrix of shape ``(N_t, N_s)``.
-    stream : Stream or None, optional
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -138,7 +184,8 @@ def biot_savart_segment_matrix(
         out = _alloc_like(targets, (int(targets.shape[0]), int(seg_a.shape[0])), order=order)
     reg_arr, reg_scalar = _split_reg_radius(reg_radius)
     _tenuon.biot_savart_segment_matrix_into(
-        targets, normals, seg_a, seg_b, reg_arr, reg_scalar, out, regularization, stream
+        targets, normals, seg_a, seg_b, reg_arr, reg_scalar, out,
+        regularization, _coerce_stream(stream),
     )
     return out
 
@@ -151,6 +198,7 @@ def biot_savart_ray_eval(
     reg_radius=0.0,
     *,
     regularization: str = "finite_scully",
+    accumulate: str = "auto",
     out=None,
     stream=None,
 ):
@@ -167,10 +215,12 @@ def biot_savart_ray_eval(
     reg_radius : float or array_like, default=0.0
         Smoothing core radius (scalar or shape ``(N_s,)``).
     regularization : str, default="finite_scully"
-        Regularization model: ``"finite_scully"`` or ``"algebraic"``.
+        Regularization model: ``"finite_scully"``, ``"algebraic"``, or ``"cutoff"``.
+    accumulate : str, default="auto"
+        Accumulation mode: ``"auto"`` or ``"float64"``.
     out : array_like or None, optional
         Preallocated output array of shape ``(N_t, 3)``.
-    stream : Stream or None, optional
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -182,7 +232,8 @@ def biot_savart_ray_eval(
         out = _alloc_like(targets, (int(targets.shape[0]), 3))
     reg_arr, reg_scalar = _split_reg_radius(reg_radius)
     _tenuon.biot_savart_ray_eval_into(
-        targets, origin, direction, strength, reg_arr, reg_scalar, out, regularization, stream
+        targets, origin, direction, strength, reg_arr, reg_scalar, out,
+        regularization, accumulate, _coerce_stream(stream),
     )
     return out
 
@@ -210,12 +261,12 @@ def biot_savart_ray_matrix(
     reg_radius : float or array_like, default=0.0
         Smoothing core radius (scalar or shape ``(N_s,)``).
     regularization : str, default="finite_scully"
-        Regularization model: ``"finite_scully"`` or ``"algebraic"``.
+        Regularization model: ``"finite_scully"``, ``"algebraic"``, or ``"cutoff"``.
     layout : str, default="row_major"
         Output matrix layout when *out* is None: ``"row_major"`` or ``"col_major"``.
     out : array_like or None, optional
         Preallocated output matrix of shape ``(N_t, N_s)``.
-    stream : Stream or None, optional
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -230,7 +281,8 @@ def biot_savart_ray_matrix(
         out = _alloc_like(targets, (int(targets.shape[0]), int(origin.shape[0])), order=order)
     reg_arr, reg_scalar = _split_reg_radius(reg_radius)
     _tenuon.biot_savart_ray_matrix_into(
-        targets, normals, origin, direction, reg_arr, reg_scalar, out, regularization, stream
+        targets, normals, origin, direction, reg_arr, reg_scalar, out,
+        regularization, _coerce_stream(stream),
     )
     return out
 
@@ -244,7 +296,7 @@ def axpby(alpha: float, x, beta: float, y, *, stream=None):
         Scalar multipliers.
     x, y : array_like
         Contiguous arrays of identical size and dtype.
-    stream : Stream or None, optional
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -252,7 +304,7 @@ def axpby(alpha: float, x, beta: float, y, *, stream=None):
     array_like
         The updated *y* array.
     """
-    _tenuon.axpby(float(alpha), x, float(beta), y, stream)
+    _tenuon.axpby(float(alpha), x, float(beta), y, _coerce_stream(stream))
     return y
 
 
@@ -278,7 +330,7 @@ def axpbypcz(
         Contiguous input arrays of identical shape and dtype.
     out : array_like or None, optional
         Preallocated output array.
-    stream : Stream or None, optional
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -288,7 +340,9 @@ def axpbypcz(
     """
     if out is None:
         out = _alloc_like(x, tuple(x.shape))
-    _tenuon.axpbypcz(float(alpha), x, float(beta), y, float(gamma), z, float(delta), out, stream)
+    _tenuon.axpbypcz(
+        float(alpha), x, float(beta), y, float(gamma), z, float(delta), out, _coerce_stream(stream)
+    )
     return out
 
 
@@ -312,7 +366,7 @@ def fused_update_vec3(
         Scalar weights for *v1* and *v2*.
     c0 : tuple of 3 floats, default=(0.0, 0.0, 0.0)
         Constant 3-vector offset.
-    stream : Stream or None, optional
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -327,9 +381,102 @@ def fused_update_vec3(
         float(c2),
         v2,
         (float(c0[0]), float(c0[1]), float(c0[2])),
-        stream,
+        _coerce_stream(stream),
     )
     return x
+
+
+def _gather_indexed_corners(vertices, indices, n_verts):
+    """Validate indexed mesh inputs and gather contiguous (M, 4, 3) corners on CPU or CUDA."""
+    is_torch = hasattr(vertices, "is_cuda") and hasattr(vertices, "new_empty")
+    is_cupy = hasattr(vertices, "__cuda_array_interface__") and not is_torch
+
+    if is_torch:
+        import torch
+
+        if vertices.ndim != 2 or vertices.shape[1] != 3:
+            raise ValueError(f"Expected vertices of shape (V, 3), got {tuple(vertices.shape)}.")
+        idx = indices if isinstance(indices, torch.Tensor) else torch.as_tensor(indices, device=vertices.device)
+        if idx.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"Expected integer indices, got {idx.dtype}.")
+        if idx.ndim != 2 or idx.shape[1] not in (3, 4):
+            raise ValueError(f"Expected indices of shape (M, 3) or (M, 4), got {tuple(idx.shape)}.")
+        n_v = int(vertices.shape[0])
+        if idx.numel() > 0:
+            if bool((idx < 0).any()) or bool((idx >= n_v).any()):
+                raise ValueError(f"Vertex indices must lie in [0, {n_v}).")
+        idx_long = idx.to(dtype=torch.int64, device=vertices.device)
+        if idx_long.shape[1] == 3:
+            idx4 = torch.cat([idx_long, idx_long[:, 2:3]], dim=1)
+        else:
+            idx4 = idx_long.clone()
+            if n_verts is not None:
+                nv = n_verts if isinstance(n_verts, torch.Tensor) else torch.as_tensor(n_verts, device=vertices.device)
+                if tuple(nv.shape) != (idx4.shape[0],):
+                    raise ValueError(f"Expected n_verts of shape ({idx4.shape[0]},), got {tuple(nv.shape)}.")
+                if nv.numel() > 0 and bool(((nv != 3) & (nv != 4)).any()):
+                    raise ValueError("All n_verts entries must be 3 or 4.")
+                tri = nv == 3
+                idx4[tri, 3] = idx4[tri, 2]
+        return vertices[idx4].contiguous()
+
+    if is_cupy:
+        import cupy as cp
+
+        verts = vertices
+        if verts.ndim != 2 or verts.shape[1] != 3:
+            raise ValueError(f"Expected vertices of shape (V, 3), got {verts.shape}.")
+        idx = cp.asarray(indices)
+        if not cp.issubdtype(idx.dtype, cp.integer):
+            raise ValueError(f"Expected integer indices, got {idx.dtype}.")
+        if idx.ndim != 2 or idx.shape[1] not in (3, 4):
+            raise ValueError(f"Expected indices of shape (M, 3) or (M, 4), got {idx.shape}.")
+        n_v = int(verts.shape[0])
+        if idx.size > 0 and (bool((idx < 0).any()) or bool((idx >= n_v).any())):
+            raise ValueError(f"Vertex indices must lie in [0, {n_v}).")
+        if idx.shape[1] == 3:
+            idx4 = cp.concatenate([idx, idx[:, 2:3]], axis=1)
+        else:
+            idx4 = idx.copy()
+            if n_verts is not None:
+                nv = cp.asarray(n_verts)
+                if nv.shape != (idx4.shape[0],):
+                    raise ValueError(f"Expected n_verts of shape ({idx4.shape[0]},), got {nv.shape}.")
+                if nv.size > 0 and bool(((nv != 3) & (nv != 4)).any()):
+                    raise ValueError("All n_verts entries must be 3 or 4.")
+                tri = nv == 3
+                idx4[tri, 3] = idx4[tri, 2]
+        return cp.ascontiguousarray(verts[idx4])
+
+    verts = np.asarray(vertices)
+    idx = np.asarray(indices)
+    if verts.ndim != 2 or verts.shape[1] != 3:
+        raise ValueError(f"Expected vertices of shape (V, 3), got {verts.shape}.")
+    if not np.issubdtype(idx.dtype, np.integer):
+        raise ValueError(f"Expected integer indices, got {idx.dtype}.")
+    if idx.ndim != 2 or idx.shape[1] not in (3, 4):
+        raise ValueError(f"Expected indices of shape (M, 3) or (M, 4), got {idx.shape}.")
+    n_v = int(verts.shape[0])
+    if idx.size > 0:
+        if int(idx.min()) < 0 or int(idx.max()) >= n_v:
+            raise ValueError(f"Vertex indices must lie in [0, {n_v}).")
+
+    if idx.shape[1] == 3:
+        idx4 = np.empty((idx.shape[0], 4), dtype=np.int64)
+        idx4[:, :3] = idx
+        idx4[:, 3] = idx[:, 2]
+    else:
+        idx4 = idx.astype(np.int64, copy=True)
+        if n_verts is not None:
+            nv = np.asarray(n_verts)
+            if nv.shape != (idx.shape[0],):
+                raise ValueError(f"Expected n_verts of shape ({idx.shape[0]},), got {nv.shape}.")
+            if not np.issubdtype(nv.dtype, np.integer) or (nv.size > 0 and bool(np.any((nv != 3) & (nv != 4)))):
+                raise ValueError("All n_verts entries must be 3 or 4.")
+            tri = nv == 3
+            idx4[tri, 3] = idx4[tri, 2]
+
+    return np.ascontiguousarray(verts[idx4])
 
 
 def precompute_polygons_3d(
@@ -339,55 +486,36 @@ def precompute_polygons_3d(
     *,
     stream=None,
 ) -> Polygon3DGeom:
-    """Precompute planar 3D polygon geometry for Laplace layer-potential operators.
+    """Precompute planar 3D polygon geometry in float64 for Laplace layer operators.
 
-    Accepts either direct corner coordinates of shape ``(M, 4, 3)`` (triangles
-    with corner 3 equal to corner 2), or indexed vertex coordinates ``(V, 3)``
-    with polygon vertex indices ``(M, 3)`` or ``(M, 4)``.
+    Accepts either direct float64 corner coordinates of shape ``(M, 4, 3)``
+    (triangles with corner 3 equal to corner 2), or indexed float64 vertex
+    coordinates ``(V, 3)`` with integer polygon vertex indices ``(M, 3)`` or
+    ``(M, 4)``.
 
     Parameters
     ----------
     vertices : array_like
         Either direct polygon corners of shape ``(M, 4, 3)`` when *indices* is
-        None, or shared vertex coordinates of shape ``(V, 3)``.
+        None, or shared vertex coordinates of shape ``(V, 3)`` (float64).
     indices : array_like or None, optional
         Integer polygon vertex indices of shape ``(M, 3)`` or ``(M, 4)``.
     n_verts : array_like or None, optional
         Optional per-polygon vertex count (3 or 4) of shape ``(M,)`` when
         *indices* has shape ``(M, 4)`` with mixed triangles and quads.
-    stream : Stream or None, optional
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
     -------
     Polygon3DGeom
-        Precomputed geometry handle on the same backend and dtype as *vertices*.
+        Precomputed float64 geometry handle on the same backend as *vertices*.
     """
+    st = _coerce_stream(stream)
     if indices is None:
-        return _tenuon.precompute_polygons_3d_corners(vertices, stream)
-
-    verts = np.asarray(vertices)
-    idx = np.asarray(indices, dtype=np.int64)
-    if verts.ndim != 2 or verts.shape[1] != 3:
-        raise ValueError(f"Expected vertices of shape (V, 3), got {verts.shape}.")
-    if idx.ndim != 2 or idx.shape[1] not in (3, 4):
-        raise ValueError(f"Expected indices of shape (M, 3) or (M, 4), got {idx.shape}.")
-
-    if idx.shape[1] == 3:
-        idx4 = np.empty((idx.shape[0], 4), dtype=np.int64)
-        idx4[:, :3] = idx
-        idx4[:, 3] = idx[:, 2]
-    else:
-        idx4 = idx.copy()
-        if n_verts is not None:
-            nv = np.asarray(n_verts)
-            if nv.shape != (idx.shape[0],):
-                raise ValueError(f"Expected n_verts of shape ({idx.shape[0]},), got {nv.shape}.")
-            tri = nv == 3
-            idx4[tri, 3] = idx4[tri, 2]
-
-    corners = np.ascontiguousarray(verts[idx4])
-    return _tenuon.precompute_polygons_3d_corners(corners, stream)
+        return _tenuon.precompute_polygons_3d_corners(vertices, st)
+    corners = _gather_indexed_corners(vertices, indices, n_verts)
+    return _tenuon.precompute_polygons_3d_corners(corners, st)
 
 
 def laplace_polygon_matrices(
@@ -398,33 +526,43 @@ def laplace_polygon_matrices(
     far_field_ratio: float = 5.0,
     far_field_mode: str = "quadrupole",
     layout: str = "row_major",
+    out_dtype=None,
     out_double=None,
     out_single=None,
     stream=None,
 ):
-    """Assemble double-layer and single-layer Laplace matrices in a fused pass.
+    """Assemble double-layer and single-layer Laplace matrices in a fused FP64 pass.
+
+    Assembly arithmetic always runs in float64. Set ``out_dtype="float32"`` (or
+    pass float32 preallocated outputs) to store the assembled matrices in
+    float32 and halve VRAM usage.
 
     Parameters
     ----------
     targets : array_like
-        Target point coordinates, shape ``(N_t, 3)``.
+        Target point coordinates, shape ``(N_t, 3)``, float64.
     poly_geom : Polygon3DGeom
-        Precomputed polygon geometry from :func:`precompute_polygons_3d`.
+        Precomputed float64 polygon geometry from :func:`precompute_polygons_3d`.
     plane_limit : str, default="minus_normal"
         On-plane jump limit: ``"minus_normal"``, ``"plus_normal"``, or
         ``"principal_value"``.
     far_field_ratio : float, default=5.0
-        Distance-to-diameter threshold for far-field multipole evaluation.
-        Pass ``float("inf")`` to force exact near-field integration everywhere.
+        Strictly positive distance-to-diameter threshold for far-field multipole
+        evaluation (note: switching at finite ratio produces an O((D/r)^3)
+        discontinuity of roughly 1e-4 at r = 5*D; pass ``float("inf")`` for
+        smooth exact integration everywhere).
     far_field_mode : str, default="quadrupole"
         Multipole order: ``"quadrupole"`` or ``"monopole"``.
     layout : str, default="row_major"
         Output matrix layout when allocating outputs: ``"row_major"`` or
         ``"col_major"``.
+    out_dtype : str or dtype or None, optional
+        Output matrix dtype (``"float64"`` or ``"float32"``) when allocating
+        outputs. Defaults to ``"float64"``.
     out_double, out_single : array_like or None, optional
-        Preallocated output matrices of shape ``(N_t, N_p)``. When both are
-        None, both matrices are allocated and returned as ``(double, single)``.
-    stream : Stream or None, optional
+        Preallocated output matrices of shape ``(N_t, N_p)`` (float64 or
+        float32). When both are None, both matrices are allocated and returned.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -437,8 +575,8 @@ def laplace_polygon_matrices(
             raise ValueError(f"Unknown layout {layout!r}; expected 'row_major' or 'col_major'.")
         order = "C" if layout == "row_major" else "F"
         shp = (int(targets.shape[0]), int(poly_geom.count))
-        out_double = _alloc_like(targets, shp, order=order)
-        out_single = _alloc_like(targets, shp, order=order)
+        out_double = _alloc_like(targets, shp, order=order, dtype=out_dtype)
+        out_single = _alloc_like(targets, shp, order=order, dtype=out_dtype)
 
     _tenuon.laplace_polygon_matrices_into(
         targets,
@@ -448,7 +586,7 @@ def laplace_polygon_matrices(
         far_field_mode,
         out_double,
         out_single,
-        stream,
+        _coerce_stream(stream),
     )
     return out_double, out_single
 
@@ -467,30 +605,31 @@ def laplace_polygon_eval(
     out_grad=None,
     stream=None,
 ):
-    """Evaluate matrix-free Laplace layer potential and gradient over polygons.
+    """Evaluate matrix-free Laplace layer potential and gradient in float64.
 
     Parameters
     ----------
     targets : array_like
-        Target coordinates, shape ``(N_t, 3)``.
+        Target coordinates, shape ``(N_t, 3)``, float64.
     poly_geom : Polygon3DGeom
-        Precomputed polygon geometry.
+        Precomputed float64 polygon geometry.
     single_density, double_density : array_like or None, optional
-        Per-polygon single-layer and double-layer densities, shape ``(N_p,)``.
+        Per-polygon single-layer and double-layer densities, shape ``(N_p,)``,
+        float64.
     reg_radius : float, default=0.0
         Regularization radius for near-field double-layer boundary gradients.
         Zero uses exact singular cutoff matching Stokes' theorem finite part.
     plane_limit : str, default="minus_normal"
         On-plane jump limit flag.
     far_field_ratio : float, default=5.0
-        Far-field distance-to-diameter ratio threshold.
+        Strictly positive far-field distance-to-diameter ratio threshold.
     far_field_mode : str, default="quadrupole"
         Multipole order: ``"quadrupole"`` or ``"monopole"``.
     out_phi : array_like or None, optional
-        Preallocated scalar potential output, shape ``(N_t,)``.
+        Preallocated scalar potential output, shape ``(N_t,)``, float64.
     out_grad : array_like or None, optional
-        Preallocated gradient vector output, shape ``(N_t, 3)``.
-    stream : Stream or None, optional
+        Preallocated gradient vector output, shape ``(N_t, 3)``, float64.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -514,7 +653,7 @@ def laplace_polygon_eval(
         far_field_mode,
         out_phi,
         out_grad,
-        stream,
+        _coerce_stream(stream),
     )
     return out_phi, out_grad
 
@@ -530,25 +669,25 @@ def laplace_polygon_single_matvec(
     out=None,
     stream=None,
 ):
-    """Compute matrix-free single-layer product ``B @ density`` without storing ``B``.
+    """Compute matrix-free single-layer product ``B @ density`` in float64.
 
     Parameters
     ----------
     targets : array_like
-        Target coordinates, shape ``(N_t, 3)``.
+        Target coordinates, shape ``(N_t, 3)``, float64.
     poly_geom : Polygon3DGeom
-        Precomputed polygon geometry.
+        Precomputed float64 polygon geometry.
     density : array_like
-        Single-layer densities of shape ``(N_p,)`` or ``(N_p, K)``.
+        Single-layer densities of shape ``(N_p,)`` or ``(N_p, K)``, float64.
     plane_limit : str, default="minus_normal"
         On-plane jump limit flag.
     far_field_ratio : float, default=5.0
-        Far-field distance-to-diameter threshold.
+        Strictly positive far-field distance-to-diameter threshold.
     far_field_mode : str, default="quadrupole"
         Multipole order: ``"quadrupole"`` or ``"monopole"``.
     out : array_like or None, optional
-        Preallocated output of shape ``(N_t,)`` or ``(N_t, K)``.
-    stream : Stream or None, optional
+        Preallocated output of shape ``(N_t,)`` or ``(N_t, K)``, float64.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
     Returns
@@ -573,9 +712,8 @@ def laplace_polygon_single_matvec(
         float(far_field_ratio),
         far_field_mode,
         out_2d,
-        stream,
+        _coerce_stream(stream),
     )
     if out is not None:
         return out
     return out_2d.reshape((nt,)) if is_1d else out_2d
-

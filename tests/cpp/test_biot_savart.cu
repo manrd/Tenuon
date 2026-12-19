@@ -100,10 +100,37 @@ void test_midpoint_and_ray_limits() {
     };
     const Vec3<Real> pm{Real(0.5), Real(1.0), Real(0)};
     const auto um = eval_biot_savart_segment<Real, Regularization::FiniteScully>(pm, unit_seg);
-    // Exact: (1 / (4*pi*h)) * (cos(theta1) - cos(theta2)) = (1/(4*pi)) * 2 * (0.5 / sqrt(1.25))
     const double exact_z = (1.0 / (4.0 * Math<double>::pi())) * (1.0 / std::sqrt(1.25));
     const double tol = std::is_same_v<Real, float> ? 1e-5 : 1e-14;
     TENUON_TEST_CHECK(std::abs(static_cast<double>(um.z) - exact_z) < tol);
+
+    // Far-field short segment (dt > 0, nearly equal unit vectors r1/n1 and r2/n2).
+    const SegmentSource<double> short_seg{
+        {-1.0e-3, 0.0, 0.0, Math<double>::inv_4pi()},
+        {1.0e-3, 0.0, 0.0, 0.0},
+    };
+    const Vec3<double> far_pt{0.0, 1.0e3, 0.0};
+    const auto u_far = eval_biot_savart_segment<double, Regularization::FiniteScully>(far_pt, short_seg);
+    // Exact dipole limit: (Gamma / 4*pi) * L / h^2 = (1/(4*pi)) * 2e-3 / 1e6 = 2e-9 / (4*pi)
+    const double exact_far = Math<double>::inv_4pi() * (2.0e-3 / (1.0e6 * std::sqrt(1.0 + 1.0e-12)));
+    TENUON_TEST_CHECK(std::abs(u_far.z - exact_far) / exact_far < 1e-12);
+
+    // Ray Cutoff returns zero inside tol and exact law outside.
+    const RaySource<double> cut_ray{
+        {0.0, 0.0, 0.0, Math<double>::inv_4pi()},
+        {1.0, 0.0, 0.0, 0.05 * 0.05},
+    };
+    const auto u_in = eval_biot_savart_ray<double, Regularization::Cutoff>({2.0, 0.02, 0.0}, cut_ray);
+    TENUON_TEST_CHECK(norm(u_in) == 0.0);
+    const auto u_origin = eval_biot_savart_ray<double, Regularization::Cutoff>({-0.02, 0.01, 0.0}, cut_ray);
+    TENUON_TEST_CHECK(norm(u_origin) == 0.0);
+    const auto u_out_cut = eval_biot_savart_ray<double, Regularization::Cutoff>({1.5, 0.5, 0.0}, cut_ray);
+    const RaySource<double> zero_ray{
+        {0.0, 0.0, 0.0, Math<double>::inv_4pi()},
+        {1.0, 0.0, 0.0, 0.0},
+    };
+    const auto u_out_exact = eval_biot_savart_ray<double, Regularization::FiniteScully>({1.5, 0.5, 0.0}, zero_ray);
+    TENUON_TEST_CHECK(norm(u_out_cut - u_out_exact) / norm(u_out_exact) < 1e-14);
 }
 
 template <typename Real>

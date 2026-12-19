@@ -13,14 +13,15 @@ namespace tenuon::interact {
 namespace detail {
 
 /// ColMajor coalesced kernel: threadIdx.x maps to target row i, sources j are tiled in shared memory.
-template <typename TargetView, typename SourceView, typename Real, typename Functor, int BLOCK_SIZE>
+template <typename TargetView, typename SourceView, typename OutReal, typename Functor,
+          int BLOCK_SIZE, int TILE_SIZE>
 __global__ void tiled_assemble_colmajor_kernel(
     TargetView targets,
     SourceView sources,
-    tenuon::core::MatrixView<Real> out,
+    tenuon::core::MatrixView<OutReal> out,
     Functor functor) {
     using SourceT = typename Functor::source_type;
-    __shared__ SourceT sh_src[BLOCK_SIZE];
+    __shared__ SourceT sh_src[TILE_SIZE];
 
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
@@ -32,18 +33,21 @@ __global__ void tiled_assemble_colmajor_kernel(
         t = targets.load(i);
     }
 
-    for (tenuon::core::Index tile = 0; tile < ns; tile += BLOCK_SIZE) {
-        const tenuon::core::Index sj = tile + static_cast<tenuon::core::Index>(threadIdx.x);
-        if (sj < ns) {
-            sh_src[threadIdx.x] = sources.load(sj);
+    for (tenuon::core::Index tile = 0; tile < ns; tile += TILE_SIZE) {
+        for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE; load_idx += BLOCK_SIZE) {
+            const tenuon::core::Index sj = tile + static_cast<tenuon::core::Index>(load_idx);
+            if (sj < ns) {
+                sh_src[load_idx] = sources.load(sj);
+            }
         }
         __syncthreads();
 
         const tenuon::core::Index tile_len =
-            (tile + BLOCK_SIZE <= ns) ? BLOCK_SIZE : (ns - tile);
+            (tile + TILE_SIZE <= ns) ? TILE_SIZE : (ns - tile);
         if (valid_i) {
             for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-                out.at(i, tile + k) = static_cast<Real>(functor.entry(t, sh_src[k]));
+                const SourceT& s = sh_src[k];
+                out.at(i, tile + k) = static_cast<OutReal>(functor.entry(t, s));
             }
         }
         __syncthreads();
@@ -51,53 +55,54 @@ __global__ void tiled_assemble_colmajor_kernel(
 }
 
 /// RowMajor coalesced kernel: threadIdx.x maps to source col j, targets i are tiled in shared memory.
-template <typename TargetView, typename SourceView, typename Real, typename Functor, int BLOCK_SIZE>
+template <typename TargetView, typename SourceView, typename OutReal, typename Functor,
+          int BLOCK_SIZE, int TILE_SIZE>
 __global__ void tiled_assemble_rowmajor_kernel(
     TargetView targets,
     SourceView sources,
-    tenuon::core::MatrixView<Real> out,
+    tenuon::core::MatrixView<OutReal> out,
     Functor functor) {
     using TargetT = typename Functor::target_type;
-    __shared__ TargetT sh_tgt[BLOCK_SIZE];
+    __shared__ TargetT sh_tgt[TILE_SIZE];
 
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
     const tenuon::core::Index j =
         static_cast<tenuon::core::Index>(blockIdx.x * BLOCK_SIZE + threadIdx.x);
     const bool valid_j = (j < ns);
-    typename Functor::source_type s{};
-    if (valid_j) {
-        s = sources.load(j);
-    }
 
-    for (tenuon::core::Index tile = 0; tile < nt; tile += BLOCK_SIZE) {
-        const tenuon::core::Index ti = tile + static_cast<tenuon::core::Index>(threadIdx.x);
-        if (ti < nt) {
-            sh_tgt[threadIdx.x] = targets.load(ti);
+    for (tenuon::core::Index tile = 0; tile < nt; tile += TILE_SIZE) {
+        for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE; load_idx += BLOCK_SIZE) {
+            const tenuon::core::Index ti = tile + static_cast<tenuon::core::Index>(load_idx);
+            if (ti < nt) {
+                sh_tgt[load_idx] = targets.load(ti);
+            }
         }
         __syncthreads();
 
         const tenuon::core::Index tile_len =
-            (tile + BLOCK_SIZE <= nt) ? BLOCK_SIZE : (nt - tile);
+            (tile + TILE_SIZE <= nt) ? TILE_SIZE : (nt - tile);
         if (valid_j) {
             for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-                out.at(tile + k, j) = static_cast<Real>(functor.entry(sh_tgt[k], s));
+                const TargetT& t = sh_tgt[k];
+                out.at(tile + k, j) = static_cast<OutReal>(functor.entry(t, sources.load(j)));
             }
         }
         __syncthreads();
     }
 }
 
-/// Fused dual-matrix ColMajor coalesced kernel.
-template <typename TargetView, typename SourceView, typename Real, typename Functor, int BLOCK_SIZE>
+/// Fused dual-matrix ColMajor coalesced kernel (reads shared SourceT by const reference).
+template <typename TargetView, typename SourceView, typename OutReal, typename Functor,
+          int BLOCK_SIZE, int TILE_SIZE>
 __global__ void tiled_assemble_dual_colmajor_kernel(
     TargetView targets,
     SourceView sources,
-    tenuon::core::MatrixView<Real> out_a,
-    tenuon::core::MatrixView<Real> out_b,
+    tenuon::core::MatrixView<OutReal> out_a,
+    tenuon::core::MatrixView<OutReal> out_b,
     Functor functor) {
     using SourceT = typename Functor::source_type;
-    __shared__ SourceT sh_src[BLOCK_SIZE];
+    __shared__ SourceT sh_src[TILE_SIZE];
 
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
@@ -109,20 +114,23 @@ __global__ void tiled_assemble_dual_colmajor_kernel(
         t = targets.load(i);
     }
 
-    for (tenuon::core::Index tile = 0; tile < ns; tile += BLOCK_SIZE) {
-        const tenuon::core::Index sj = tile + static_cast<tenuon::core::Index>(threadIdx.x);
-        if (sj < ns) {
-            sh_src[threadIdx.x] = sources.load(sj);
+    for (tenuon::core::Index tile = 0; tile < ns; tile += TILE_SIZE) {
+        for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE; load_idx += BLOCK_SIZE) {
+            const tenuon::core::Index sj = tile + static_cast<tenuon::core::Index>(load_idx);
+            if (sj < ns) {
+                sh_src[load_idx] = sources.load(sj);
+            }
         }
         __syncthreads();
 
         const tenuon::core::Index tile_len =
-            (tile + BLOCK_SIZE <= ns) ? BLOCK_SIZE : (ns - tile);
+            (tile + TILE_SIZE <= ns) ? TILE_SIZE : (ns - tile);
         if (valid_i) {
             for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-                Real val_a = Real(0);
-                Real val_b = Real(0);
-                functor.entries(t, sh_src[k], val_a, val_b);
+                const SourceT& s = sh_src[k];
+                OutReal val_a = OutReal(0);
+                OutReal val_b = OutReal(0);
+                functor.entries(t, s, val_a, val_b);
                 const tenuon::core::Index col = tile + k;
                 if (out_a.ptr != nullptr) {
                     out_a.at(i, col) = val_a;
@@ -136,41 +144,42 @@ __global__ void tiled_assemble_dual_colmajor_kernel(
     }
 }
 
-/// Fused dual-matrix RowMajor coalesced kernel.
-template <typename TargetView, typename SourceView, typename Real, typename Functor, int BLOCK_SIZE>
+/// Fused dual-matrix RowMajor coalesced kernel (reads source element by const pointer to avoid
+/// copying large source structs into registers; tiles targets in shared memory).
+template <typename TargetView, typename SourceView, typename OutReal, typename Functor,
+          int BLOCK_SIZE, int TILE_SIZE>
 __global__ void tiled_assemble_dual_rowmajor_kernel(
     TargetView targets,
     SourceView sources,
-    tenuon::core::MatrixView<Real> out_a,
-    tenuon::core::MatrixView<Real> out_b,
+    tenuon::core::MatrixView<OutReal> out_a,
+    tenuon::core::MatrixView<OutReal> out_b,
     Functor functor) {
     using TargetT = typename Functor::target_type;
-    __shared__ TargetT sh_tgt[BLOCK_SIZE];
+    __shared__ TargetT sh_tgt[TILE_SIZE];
 
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
     const tenuon::core::Index j =
         static_cast<tenuon::core::Index>(blockIdx.x * BLOCK_SIZE + threadIdx.x);
     const bool valid_j = (j < ns);
-    typename Functor::source_type s{};
-    if (valid_j) {
-        s = sources.load(j);
-    }
 
-    for (tenuon::core::Index tile = 0; tile < nt; tile += BLOCK_SIZE) {
-        const tenuon::core::Index ti = tile + static_cast<tenuon::core::Index>(threadIdx.x);
-        if (ti < nt) {
-            sh_tgt[threadIdx.x] = targets.load(ti);
+    for (tenuon::core::Index tile = 0; tile < nt; tile += TILE_SIZE) {
+        for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE; load_idx += BLOCK_SIZE) {
+            const tenuon::core::Index ti = tile + static_cast<tenuon::core::Index>(load_idx);
+            if (ti < nt) {
+                sh_tgt[load_idx] = targets.load(ti);
+            }
         }
         __syncthreads();
 
         const tenuon::core::Index tile_len =
-            (tile + BLOCK_SIZE <= nt) ? BLOCK_SIZE : (nt - tile);
+            (tile + TILE_SIZE <= nt) ? TILE_SIZE : (nt - tile);
         if (valid_j) {
             for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-                Real val_a = Real(0);
-                Real val_b = Real(0);
-                functor.entries(sh_tgt[k], s, val_a, val_b);
+                const TargetT& t = sh_tgt[k];
+                OutReal val_a = OutReal(0);
+                OutReal val_b = OutReal(0);
+                functor.entries(t, sources.at_ref(j), val_a, val_b);
                 const tenuon::core::Index row = tile + k;
                 if (out_a.ptr != nullptr) {
                     out_a.at(row, j) = val_a;
@@ -188,13 +197,14 @@ __global__ void tiled_assemble_dual_rowmajor_kernel(
 #endif
 
 /// Single-matrix OpenMP CPU assembly mirror (cache-line contiguous in both layouts).
-template <typename TargetView, typename SourceView, typename Real, typename Functor>
+template <bool GuidedOmp = false,
+          typename TargetView, typename SourceView, typename OutReal, typename Functor>
     requires ReadableView<TargetView> && ReadableView<SourceView> &&
-             PairwiseAssembleFunctor<Functor, Real>
+             PairwiseAssembleFunctor<Functor, OutReal>
 void tiled_assemble_cpu(
     TargetView targets,
     SourceView sources,
-    tenuon::core::MatrixView<Real> out,
+    tenuon::core::MatrixView<OutReal> out,
     Functor functor) {
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
@@ -203,57 +213,81 @@ void tiled_assemble_cpu(
     }
 
     if (out.layout == tenuon::core::Layout::RowMajor) {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index i = 0; i < nt; ++i) {
-            const auto t = targets.load(i);
-            for (tenuon::core::Index j = 0; j < ns; ++j) {
-                out.at(i, j) = static_cast<Real>(functor.entry(t, sources.load(j)));
+        if constexpr (GuidedOmp) {
+            #pragma omp parallel for schedule(guided)
+            for (tenuon::core::Index i = 0; i < nt; ++i) {
+                const auto t = targets.load(i);
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    out.at(i, j) = static_cast<OutReal>(functor.entry(t, sources.load(j)));
+                }
+            }
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (tenuon::core::Index i = 0; i < nt; ++i) {
+                const auto t = targets.load(i);
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    out.at(i, j) = static_cast<OutReal>(functor.entry(t, sources.load(j)));
+                }
             }
         }
     } else {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index j = 0; j < ns; ++j) {
-            const auto s = sources.load(j);
-            for (tenuon::core::Index i = 0; i < nt; ++i) {
-                out.at(i, j) = static_cast<Real>(functor.entry(targets.load(i), s));
+        if constexpr (GuidedOmp) {
+            #pragma omp parallel for schedule(guided)
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const auto s = sources.load(j);
+                for (tenuon::core::Index i = 0; i < nt; ++i) {
+                    out.at(i, j) = static_cast<OutReal>(functor.entry(targets.load(i), s));
+                }
+            }
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const auto s = sources.load(j);
+                for (tenuon::core::Index i = 0; i < nt; ++i) {
+                    out.at(i, j) = static_cast<OutReal>(functor.entry(targets.load(i), s));
+                }
             }
         }
     }
 }
 
 /// Generic coalesced single-matrix assembly engine (CPU + CUDA).
-template <int BLOCK_SIZE = 128,
-          typename TargetView, typename SourceView, typename Real, typename Functor>
+template <int BLOCK_SIZE = 128, int TILE_SIZE = BLOCK_SIZE, bool GuidedOmp = false,
+          typename TargetView, typename SourceView, typename OutReal, typename Functor>
     requires ReadableView<TargetView> && ReadableView<SourceView> &&
-             PairwiseAssembleFunctor<Functor, Real>
+             PairwiseAssembleFunctor<Functor, OutReal>
 void tiled_assemble(
     TargetView targets,
     SourceView sources,
-    tenuon::core::MatrixView<Real> out,
+    tenuon::core::MatrixView<OutReal> out,
     Functor functor,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream) {
     static_assert(BLOCK_SIZE > 0 && (BLOCK_SIZE % 32 == 0),
                   "BLOCK_SIZE must be a positive multiple of warp size 32");
+    static_assert(TILE_SIZE > 0, "TILE_SIZE must be positive");
 
+    tenuon::core::require_concrete_backend(backend, "tiled_assemble");
     if (targets.size <= 0 || sources.size <= 0) {
         return;
     }
 
-    const tenuon::core::Backend resolved = tenuon::core::resolve_backend(backend);
-    if (resolved == tenuon::core::Backend::Cpu) {
-        tiled_assemble_cpu(targets, sources, out, functor);
+    if (backend == tenuon::core::Backend::Cpu) {
+        tiled_assemble_cpu<GuidedOmp>(targets, sources, out, functor);
         return;
     }
 
 #if TENUON_CUDA_ENABLED
+    tenuon::core::require_cuda_stream(stream, "tiled_assemble");
     if (out.layout == tenuon::core::Layout::ColMajor) {
         const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        detail::tiled_assemble_colmajor_kernel<TargetView, SourceView, Real, Functor, BLOCK_SIZE>
+        detail::tiled_assemble_colmajor_kernel<
+            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
             <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
     } else {
         const int grid = static_cast<int>((sources.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        detail::tiled_assemble_rowmajor_kernel<TargetView, SourceView, Real, Functor, BLOCK_SIZE>
+        detail::tiled_assemble_rowmajor_kernel<
+            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
             <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
     }
     TENUON_CUDA_CHECK(cudaGetLastError());
@@ -264,14 +298,15 @@ void tiled_assemble(
 }
 
 /// Fused dual-matrix OpenMP CPU assembly mirror.
-template <typename TargetView, typename SourceView, typename Real, typename Functor>
+template <bool GuidedOmp = false,
+          typename TargetView, typename SourceView, typename OutReal, typename Functor>
     requires ReadableView<TargetView> && ReadableView<SourceView> &&
-             DualAssembleFunctor<Functor, Real>
+             DualAssembleFunctor<Functor, OutReal>
 void tiled_assemble_dual_cpu(
     TargetView targets,
     SourceView sources,
-    tenuon::core::MatrixView<Real> out_a,
-    tenuon::core::MatrixView<Real> out_b,
+    tenuon::core::MatrixView<OutReal> out_a,
+    tenuon::core::MatrixView<OutReal> out_b,
     Functor functor) {
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
@@ -283,34 +318,70 @@ void tiled_assemble_dual_cpu(
         (out_a.ptr != nullptr) ? out_a.layout : out_b.layout;
 
     if (layout == tenuon::core::Layout::RowMajor) {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index i = 0; i < nt; ++i) {
-            const auto t = targets.load(i);
-            for (tenuon::core::Index j = 0; j < ns; ++j) {
-                Real val_a = Real(0);
-                Real val_b = Real(0);
-                functor.entries(t, sources.load(j), val_a, val_b);
-                if (out_a.ptr != nullptr) {
-                    out_a.at(i, j) = val_a;
+        if constexpr (GuidedOmp) {
+            #pragma omp parallel for schedule(guided)
+            for (tenuon::core::Index i = 0; i < nt; ++i) {
+                const auto t = targets.load(i);
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    OutReal val_a = OutReal(0);
+                    OutReal val_b = OutReal(0);
+                    functor.entries(t, sources.at_ref(j), val_a, val_b);
+                    if (out_a.ptr != nullptr) {
+                        out_a.at(i, j) = val_a;
+                    }
+                    if (out_b.ptr != nullptr) {
+                        out_b.at(i, j) = val_b;
+                    }
                 }
-                if (out_b.ptr != nullptr) {
-                    out_b.at(i, j) = val_b;
+            }
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (tenuon::core::Index i = 0; i < nt; ++i) {
+                const auto t = targets.load(i);
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    OutReal val_a = OutReal(0);
+                    OutReal val_b = OutReal(0);
+                    functor.entries(t, sources.at_ref(j), val_a, val_b);
+                    if (out_a.ptr != nullptr) {
+                        out_a.at(i, j) = val_a;
+                    }
+                    if (out_b.ptr != nullptr) {
+                        out_b.at(i, j) = val_b;
+                    }
                 }
             }
         }
     } else {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index j = 0; j < ns; ++j) {
-            const auto s = sources.load(j);
-            for (tenuon::core::Index i = 0; i < nt; ++i) {
-                Real val_a = Real(0);
-                Real val_b = Real(0);
-                functor.entries(targets.load(i), s, val_a, val_b);
-                if (out_a.ptr != nullptr) {
-                    out_a.at(i, j) = val_a;
+        if constexpr (GuidedOmp) {
+            #pragma omp parallel for schedule(guided)
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const auto& s = sources.at_ref(j);
+                for (tenuon::core::Index i = 0; i < nt; ++i) {
+                    OutReal val_a = OutReal(0);
+                    OutReal val_b = OutReal(0);
+                    functor.entries(targets.load(i), s, val_a, val_b);
+                    if (out_a.ptr != nullptr) {
+                        out_a.at(i, j) = val_a;
+                    }
+                    if (out_b.ptr != nullptr) {
+                        out_b.at(i, j) = val_b;
+                    }
                 }
-                if (out_b.ptr != nullptr) {
-                    out_b.at(i, j) = val_b;
+            }
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const auto& s = sources.at_ref(j);
+                for (tenuon::core::Index i = 0; i < nt; ++i) {
+                    OutReal val_a = OutReal(0);
+                    OutReal val_b = OutReal(0);
+                    functor.entries(targets.load(i), s, val_a, val_b);
+                    if (out_a.ptr != nullptr) {
+                        out_a.at(i, j) = val_a;
+                    }
+                    if (out_b.ptr != nullptr) {
+                        out_b.at(i, j) = val_b;
+                    }
                 }
             }
         }
@@ -318,41 +389,45 @@ void tiled_assemble_dual_cpu(
 }
 
 /// Fused dual-matrix coalesced assembly engine (CPU + CUDA).
-template <int BLOCK_SIZE = 128,
-          typename TargetView, typename SourceView, typename Real, typename Functor>
+template <int BLOCK_SIZE = 128, int TILE_SIZE = BLOCK_SIZE, bool GuidedOmp = false,
+          typename TargetView, typename SourceView, typename OutReal, typename Functor>
     requires ReadableView<TargetView> && ReadableView<SourceView> &&
-             DualAssembleFunctor<Functor, Real>
+             DualAssembleFunctor<Functor, OutReal>
 void tiled_assemble_dual(
     TargetView targets,
     SourceView sources,
-    tenuon::core::MatrixView<Real> out_a,
-    tenuon::core::MatrixView<Real> out_b,
+    tenuon::core::MatrixView<OutReal> out_a,
+    tenuon::core::MatrixView<OutReal> out_b,
     Functor functor,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream) {
     static_assert(BLOCK_SIZE > 0 && (BLOCK_SIZE % 32 == 0),
                   "BLOCK_SIZE must be a positive multiple of warp size 32");
+    static_assert(TILE_SIZE > 0, "TILE_SIZE must be positive");
 
+    tenuon::core::require_concrete_backend(backend, "tiled_assemble_dual");
     if (targets.size <= 0 || sources.size <= 0) {
         return;
     }
 
-    const tenuon::core::Backend resolved = tenuon::core::resolve_backend(backend);
-    if (resolved == tenuon::core::Backend::Cpu) {
-        tiled_assemble_dual_cpu(targets, sources, out_a, out_b, functor);
+    if (backend == tenuon::core::Backend::Cpu) {
+        tiled_assemble_dual_cpu<GuidedOmp>(targets, sources, out_a, out_b, functor);
         return;
     }
 
 #if TENUON_CUDA_ENABLED
+    tenuon::core::require_cuda_stream(stream, "tiled_assemble_dual");
     const tenuon::core::Layout layout =
         (out_a.ptr != nullptr) ? out_a.layout : out_b.layout;
     if (layout == tenuon::core::Layout::ColMajor) {
         const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        detail::tiled_assemble_dual_colmajor_kernel<TargetView, SourceView, Real, Functor, BLOCK_SIZE>
+        detail::tiled_assemble_dual_colmajor_kernel<
+            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
             <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out_a, out_b, functor);
     } else {
         const int grid = static_cast<int>((sources.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        detail::tiled_assemble_dual_rowmajor_kernel<TargetView, SourceView, Real, Functor, BLOCK_SIZE>
+        detail::tiled_assemble_dual_rowmajor_kernel<
+            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
             <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out_a, out_b, functor);
     }
     TENUON_CUDA_CHECK(cudaGetLastError());

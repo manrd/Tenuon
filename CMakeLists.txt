@@ -6,11 +6,15 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
 # Build options
 option(TENUON_ENABLE_CUDA "Enable NVIDIA CUDA backend" OFF)
 option(TENUON_ENABLE_CUSOLVER "Enable optional cuSOLVER dense LU wrapper" OFF)
 option(TENUON_INTERACT_FAST_MATH "Enable --use_fast_math strictly on interact/ops CUDA targets" OFF)
 option(TENUON_PTXAS_VERBOSE "Pass --ptxas-options=-v to nvcc for register/spill auditing" OFF)
+option(TENUON_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Tenuon targets" OFF)
 option(TENUON_BUILD_PYTHON "Build nanobind Python extension (_tenuon)" ON)
 option(TENUON_BUILD_TESTS "Build C++ unit tests" ON)
 option(TENUON_BUILD_BENCHMARKS "Build C++/CUDA microbenchmarks" ON)
@@ -55,7 +59,7 @@ add_library(tenuon::core ALIAS tenuon_core)
 
 target_include_directories(tenuon_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 target_compile_definitions(tenuon_core PUBLIC
@@ -78,9 +82,17 @@ set_target_properties(tenuon_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # ---------------------------------------------------------------------------
 # tenuon_ops library (CPU + optional CUDA target with per-target fast math)
 # ---------------------------------------------------------------------------
-add_library(tenuon_ops_cpu STATIC
+set(TENUON_DENSE_LU_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dense_lu.cu")
+
+set(TENUON_OPS_CPU_SOURCES
     src/ops/dispatch_cpu.cpp
 )
+if(NOT TENUON_CUDA_ACTIVE)
+    tenuon_configure_cu_source("${TENUON_DENSE_LU_SRC}")
+    list(APPEND TENUON_OPS_CPU_SOURCES src/ops/dense_lu.cu)
+endif()
+
+add_library(tenuon_ops_cpu STATIC ${TENUON_OPS_CPU_SOURCES})
 target_link_libraries(tenuon_ops_cpu PUBLIC tenuon_core)
 tenuon_apply_cxx_flags(tenuon_ops_cpu)
 set_target_properties(tenuon_ops_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -89,19 +101,52 @@ add_library(tenuon_ops INTERFACE)
 add_library(tenuon::ops ALIAS tenuon_ops)
 target_link_libraries(tenuon_ops INTERFACE tenuon_ops_cpu)
 
+set(TENUON_EXPORT_TARGETS tenuon_core tenuon_ops_cpu tenuon_ops)
+
 if(TENUON_CUDA_ACTIVE)
-    set(TENUON_OPS_CUDA_SOURCES
+    add_library(tenuon_ops_cuda STATIC
         src/ops/dispatch_cuda.cu
+        src/ops/dense_lu.cu
     )
-    if(TENUON_ENABLE_CUSOLVER)
-        list(APPEND TENUON_OPS_CUDA_SOURCES src/ops/dense_lu.cu)
-    endif()
-    add_library(tenuon_ops_cuda STATIC ${TENUON_OPS_CUDA_SOURCES})
     target_link_libraries(tenuon_ops_cuda PUBLIC tenuon_core)
     tenuon_apply_cxx_flags(tenuon_ops_cuda)
     tenuon_apply_cuda_flags(tenuon_ops_cuda ON)
     set_target_properties(tenuon_ops_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(tenuon_ops INTERFACE tenuon_ops_cuda)
+    list(APPEND TENUON_EXPORT_TARGETS tenuon_ops_cuda)
+endif()
+
+# ---------------------------------------------------------------------------
+# C++ package installation and find_package(Tenuon) support
+# ---------------------------------------------------------------------------
+if(NOT SKBUILD)
+    install(TARGETS ${TENUON_EXPORT_TARGETS}
+        EXPORT TenuonTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(EXPORT TenuonTargets
+        FILE TenuonTargets.cmake
+        NAMESPACE tenuon::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tenuon
+    )
+    configure_package_config_file(
+        cmake/TenuonConfig.cmake.in
+        "${CMAKE_CURRENT_BINARY_DIR}/TenuonConfig.cmake"
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tenuon
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/TenuonConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/TenuonConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/TenuonConfigVersion.cmake"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tenuon
+    )
 endif()
 
 # ---------------------------------------------------------------------------

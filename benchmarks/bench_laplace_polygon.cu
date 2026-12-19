@@ -12,7 +12,7 @@
 
 namespace {
 
-template <typename Real>
+template <typename OutReal>
 void bench_laplace(
     tenuon::core::Index n,
     int iters,
@@ -24,13 +24,13 @@ void bench_laplace(
     std::mt19937 rng(99);
     std::uniform_real_distribution<double> dist(-4.0, 4.0);
 
-    std::vector<Real> h_corners(static_cast<std::size_t>(n) * 12U);
-    std::vector<Real> h_targets(static_cast<std::size_t>(n) * 3U);
+    std::vector<double> h_corners(static_cast<std::size_t>(n) * 12U);
+    std::vector<double> h_targets(static_cast<std::size_t>(n) * 3U);
     for (Index k = 0; k < n; ++k) {
-        const Real cx = static_cast<Real>(dist(rng));
-        const Real cy = static_cast<Real>(dist(rng));
-        const Real cz = static_cast<Real>(dist(rng));
-        const Real s = Real(0.05);
+        const double cx = dist(rng);
+        const double cy = dist(rng);
+        const double cz = dist(rng);
+        const double s = 0.05;
         const std::size_t b = static_cast<std::size_t>(k) * 12U;
         h_corners[b + 0] = cx - s; h_corners[b + 1] = cy - s; h_corners[b + 2] = cz;
         h_corners[b + 3] = cx + s; h_corners[b + 4] = cy - s; h_corners[b + 5] = cz;
@@ -42,37 +42,37 @@ void bench_laplace(
     }
 
     Stream st(backend);
-    DeviceBuffer<Real> d_corners(h_corners.size(), st, backend);
-    DeviceBuffer<Real> d_targets(h_targets.size(), st, backend);
-    DeviceBuffer<Polygon3DElement<Real>> d_elems(static_cast<std::size_t>(n), st, backend);
-    DeviceBuffer<Real> d_double(static_cast<std::size_t>(n) * static_cast<std::size_t>(n), st, backend);
-    DeviceBuffer<Real> d_single(static_cast<std::size_t>(n) * static_cast<std::size_t>(n), st, backend);
+    DeviceBuffer<double> d_corners(h_corners.size(), st, backend);
+    DeviceBuffer<double> d_targets(h_targets.size(), st, backend);
+    DeviceBuffer<Polygon3DElement<double>> d_elems(static_cast<std::size_t>(n), st, backend);
+    DeviceBuffer<OutReal> d_double(static_cast<std::size_t>(n) * static_cast<std::size_t>(n), st, backend);
+    DeviceBuffer<OutReal> d_single(static_cast<std::size_t>(n) * static_cast<std::size_t>(n), st, backend);
 
     d_corners.copy_from_host(h_corners.data(), h_corners.size(), st);
     d_targets.copy_from_host(h_targets.data(), h_targets.size(), st);
     if (backend == Backend::Cpu) {
-        precompute_polygons_3d_from_corners_cpu<Real>(d_corners.data(), n, d_elems.data());
+        precompute_polygons_3d_from_corners_cpu<double>(d_corners.data(), n, d_elems.data());
     } else {
 #if TENUON_CUDA_ENABLED
-        precompute_polygons_3d_from_corners_cuda<Real>(d_corners.data(), n, d_elems.data(), st);
+        precompute_polygons_3d_from_corners_cuda<double>(d_corners.data(), n, d_elems.data(), st);
 #endif
     }
     st.synchronize();
 
-    const ConstVec3AoS<Real> t_view{d_targets.data(), n};
-    const Polygon3DView<Real> p_view{d_elems.data(), n};
-    const auto m_d = MatrixView<Real>::make(d_double.data(), n, n, Layout::RowMajor);
-    const auto m_s = MatrixView<Real>::make(d_single.data(), n, n, Layout::RowMajor);
+    const ConstVec3AoS<double> t_view{d_targets.data(), n};
+    const Polygon3DView<double> p_view{d_elems.data(), n};
+    const auto m_d = MatrixView<OutReal>::make(d_double.data(), n, n, Layout::RowMajor);
+    const auto m_s = MatrixView<OutReal>::make(d_single.data(), n, n, Layout::RowMajor);
 
-    laplace_polygon_matrices<Real>(
-        t_view, p_view, PlaneLimit::MinusNormal, Real(5.0), FarFieldMode::Quadrupole,
+    laplace_polygon_matrices<OutReal>(
+        t_view, p_view, PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
         m_d, m_s, backend, st);
     st.synchronize();
 
     const auto t0 = std::chrono::steady_clock::now();
     for (int it = 0; it < iters; ++it) {
-        laplace_polygon_matrices<Real>(
-            t_view, p_view, PlaneLimit::MinusNormal, Real(5.0), FarFieldMode::Quadrupole,
+        laplace_polygon_matrices<OutReal>(
+            t_view, p_view, PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
             m_d, m_s, backend, st);
     }
     st.synchronize();
@@ -91,10 +91,11 @@ void bench_laplace(
 }  // namespace
 
 int main() {
-    bench_laplace<double>(1024, 3, tenuon::core::Backend::Cpu, "CPU FP64");
+    bench_laplace<double>(1024, 3, tenuon::core::Backend::Cpu, "CPU FP64->FP64");
+    bench_laplace<float>(1024, 3, tenuon::core::Backend::Cpu, "CPU FP64->FP32");
     if (tenuon::core::has_cuda_backend()) {
-        bench_laplace<double>(8192, 3, tenuon::core::Backend::Cuda, "CUDA FP64");
-        bench_laplace<float>(16384, 3, tenuon::core::Backend::Cuda, "CUDA FP32");
+        bench_laplace<double>(8192, 3, tenuon::core::Backend::Cuda, "CUDA FP64->FP64");
+        bench_laplace<float>(16384, 3, tenuon::core::Backend::Cuda, "CUDA FP64->FP32");
     }
     return 0;
 }

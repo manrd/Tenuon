@@ -36,6 +36,17 @@ tenuon::ops::Regularization parse_regularization(const std::string& name) {
             .c_str());
 }
 
+tenuon::ops::AccumulateMode parse_accumulate_mode(const std::string& name) {
+    if (name == "auto") {
+        return tenuon::ops::AccumulateMode::Auto;
+    }
+    if (name == "float64") {
+        return tenuon::ops::AccumulateMode::Float64;
+    }
+    throw nb::value_error(
+        ("Unknown accumulate mode '" + name + "'; expected 'auto' or 'float64'").c_str());
+}
+
 void require_vec3_array(const nb::ndarray<>& arr, const char* name) {
     require_c_contiguous(arr, name);
     if (arr.ndim() != 2U || arr.shape(1) != 3U) {
@@ -75,10 +86,11 @@ void dispatch_segment_eval_impl(
     double reg_scalar,
     const nb::ndarray<>& out,
     tenuon::ops::Regularization reg,
+    tenuon::ops::AccumulateMode acc_mode,
     tenuon::core::Backend backend,
     const tenuon::core::Stream* stream_ptr) {
-    const auto nt = static_cast<tenuon::core::Index>(targets.shape(0));
-    const auto ns = static_cast<tenuon::core::Index>(seg_a.shape(0));
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+    const auto ns = tenuon::core::checked_index(seg_a.shape(0), "seg_a");
 
     tenuon::core::ConstVec3AoS<Real> t_view{static_cast<const Real*>(targets.data()), nt};
     tenuon::ops::SegmentSourceView<Real> s_view{
@@ -92,15 +104,11 @@ void dispatch_segment_eval_impl(
     tenuon::core::Vec3AoS<Real> o_view{static_cast<Real*>(out.data()), nt};
 
     if (backend == tenuon::core::Backend::Cpu) {
-        tenuon::ops::launch_biot_savart_segment_eval_cpu<Real>(t_view, s_view, o_view, reg);
+        tenuon::ops::launch_biot_savart_segment_eval_cpu<Real>(t_view, s_view, o_view, reg, acc_mode);
     } else {
 #if TENUON_CUDA_ENABLED
-        tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-        const auto& st = (stream_ptr != nullptr) ? *stream_ptr : fallback;
-        tenuon::ops::launch_biot_savart_segment_eval_cuda<Real>(t_view, s_view, o_view, reg, st);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_segment_eval");
+        tenuon::ops::launch_biot_savart_segment_eval_cuda<Real>(t_view, s_view, o_view, reg, st, acc_mode);
 #else
         (void)stream_ptr;
         throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -121,8 +129,8 @@ void dispatch_segment_matrix_impl(
     tenuon::ops::Regularization reg,
     tenuon::core::Backend backend,
     const tenuon::core::Stream* stream_ptr) {
-    const auto nt = static_cast<tenuon::core::Index>(targets.shape(0));
-    const auto ns = static_cast<tenuon::core::Index>(seg_a.shape(0));
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+    const auto ns = tenuon::core::checked_index(seg_a.shape(0), "seg_a");
 
     tenuon::ops::OrientedTargetView<Real> t_view{
         static_cast<const Real*>(targets.data()),
@@ -144,12 +152,8 @@ void dispatch_segment_matrix_impl(
         tenuon::ops::launch_biot_savart_segment_matrix_cpu<Real>(t_view, s_view, m_view, reg);
     } else {
 #if TENUON_CUDA_ENABLED
-        tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-        const auto& st = (stream_ptr != nullptr) ? *stream_ptr : fallback;
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_segment_matrix");
         tenuon::ops::launch_biot_savart_segment_matrix_cuda<Real>(t_view, s_view, m_view, reg, st);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
 #else
         (void)stream_ptr;
         throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -167,10 +171,11 @@ void dispatch_ray_eval_impl(
     double reg_scalar,
     const nb::ndarray<>& out,
     tenuon::ops::Regularization reg,
+    tenuon::ops::AccumulateMode acc_mode,
     tenuon::core::Backend backend,
     const tenuon::core::Stream* stream_ptr) {
-    const auto nt = static_cast<tenuon::core::Index>(targets.shape(0));
-    const auto ns = static_cast<tenuon::core::Index>(origin.shape(0));
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+    const auto ns = tenuon::core::checked_index(origin.shape(0), "origin");
 
     tenuon::core::ConstVec3AoS<Real> t_view{static_cast<const Real*>(targets.data()), nt};
     tenuon::ops::RaySourceView<Real> s_view{
@@ -184,15 +189,11 @@ void dispatch_ray_eval_impl(
     tenuon::core::Vec3AoS<Real> o_view{static_cast<Real*>(out.data()), nt};
 
     if (backend == tenuon::core::Backend::Cpu) {
-        tenuon::ops::launch_biot_savart_ray_eval_cpu<Real>(t_view, s_view, o_view, reg);
+        tenuon::ops::launch_biot_savart_ray_eval_cpu<Real>(t_view, s_view, o_view, reg, acc_mode);
     } else {
 #if TENUON_CUDA_ENABLED
-        tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-        const auto& st = (stream_ptr != nullptr) ? *stream_ptr : fallback;
-        tenuon::ops::launch_biot_savart_ray_eval_cuda<Real>(t_view, s_view, o_view, reg, st);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_ray_eval");
+        tenuon::ops::launch_biot_savart_ray_eval_cuda<Real>(t_view, s_view, o_view, reg, st, acc_mode);
 #else
         (void)stream_ptr;
         throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -213,8 +214,8 @@ void dispatch_ray_matrix_impl(
     tenuon::ops::Regularization reg,
     tenuon::core::Backend backend,
     const tenuon::core::Stream* stream_ptr) {
-    const auto nt = static_cast<tenuon::core::Index>(targets.shape(0));
-    const auto ns = static_cast<tenuon::core::Index>(origin.shape(0));
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+    const auto ns = tenuon::core::checked_index(origin.shape(0), "origin");
 
     tenuon::ops::OrientedTargetView<Real> t_view{
         static_cast<const Real*>(targets.data()),
@@ -236,12 +237,8 @@ void dispatch_ray_matrix_impl(
         tenuon::ops::launch_biot_savart_ray_matrix_cpu<Real>(t_view, s_view, m_view, reg);
     } else {
 #if TENUON_CUDA_ENABLED
-        tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-        const auto& st = (stream_ptr != nullptr) ? *stream_ptr : fallback;
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_ray_matrix");
         tenuon::ops::launch_biot_savart_ray_matrix_cuda<Real>(t_view, s_view, m_view, reg, st);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
 #else
         (void)stream_ptr;
         throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -262,6 +259,7 @@ void bind_ops(nb::module_& m) {
            double reg_radius_scalar,
            const nb::ndarray<>& out,
            const std::string& regularization,
+           const std::string& accumulate,
            const tenuon::core::Stream* stream) {
             require_vec3_array(targets, "targets");
             require_vec3_array(seg_a, "seg_a");
@@ -294,14 +292,17 @@ void bind_ops(nb::module_& m) {
                 reg_ptr = &(*reg_radius_arr);
             }
             const auto reg = parse_regularization(regularization);
+            const auto acc_mode = parse_accumulate_mode(accumulate);
 
             nb::gil_scoped_release release;
             if (is_float64(dt)) {
                 dispatch_segment_eval_impl<double>(
-                    targets, seg_a, seg_b, strength, reg_ptr, reg_radius_scalar, out, reg, backend, stream);
+                    targets, seg_a, seg_b, strength, reg_ptr, reg_radius_scalar, out,
+                    reg, acc_mode, backend, stream);
             } else if (is_float32(dt)) {
                 dispatch_segment_eval_impl<float>(
-                    targets, seg_a, seg_b, strength, reg_ptr, reg_radius_scalar, out, reg, backend, stream);
+                    targets, seg_a, seg_b, strength, reg_ptr, reg_radius_scalar, out,
+                    reg, acc_mode, backend, stream);
             } else {
                 throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
             }
@@ -314,6 +315,7 @@ void bind_ops(nb::module_& m) {
         nb::arg("reg_radius_scalar") = 0.0,
         nb::arg("out"),
         nb::arg("regularization") = "finite_scully",
+        nb::arg("accumulate") = "auto",
         nb::arg("stream") = nullptr);
 
     m.def(
@@ -365,10 +367,12 @@ void bind_ops(nb::module_& m) {
             nb::gil_scoped_release release;
             if (is_float64(dt)) {
                 dispatch_segment_matrix_impl<double>(
-                    targets, normals, seg_a, seg_b, reg_ptr, reg_radius_scalar, out, out_layout, reg, backend, stream);
+                    targets, normals, seg_a, seg_b, reg_ptr, reg_radius_scalar, out, out_layout,
+                    reg, backend, stream);
             } else if (is_float32(dt)) {
                 dispatch_segment_matrix_impl<float>(
-                    targets, normals, seg_a, seg_b, reg_ptr, reg_radius_scalar, out, out_layout, reg, backend, stream);
+                    targets, normals, seg_a, seg_b, reg_ptr, reg_radius_scalar, out, out_layout,
+                    reg, backend, stream);
             } else {
                 throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
             }
@@ -393,6 +397,7 @@ void bind_ops(nb::module_& m) {
            double reg_radius_scalar,
            const nb::ndarray<>& out,
            const std::string& regularization,
+           const std::string& accumulate,
            const tenuon::core::Stream* stream) {
             require_vec3_array(targets, "targets");
             require_vec3_array(origin, "origin");
@@ -425,14 +430,17 @@ void bind_ops(nb::module_& m) {
                 reg_ptr = &(*reg_radius_arr);
             }
             const auto reg = parse_regularization(regularization);
+            const auto acc_mode = parse_accumulate_mode(accumulate);
 
             nb::gil_scoped_release release;
             if (is_float64(dt)) {
                 dispatch_ray_eval_impl<double>(
-                    targets, origin, direction, strength, reg_ptr, reg_radius_scalar, out, reg, backend, stream);
+                    targets, origin, direction, strength, reg_ptr, reg_radius_scalar, out,
+                    reg, acc_mode, backend, stream);
             } else if (is_float32(dt)) {
                 dispatch_ray_eval_impl<float>(
-                    targets, origin, direction, strength, reg_ptr, reg_radius_scalar, out, reg, backend, stream);
+                    targets, origin, direction, strength, reg_ptr, reg_radius_scalar, out,
+                    reg, acc_mode, backend, stream);
             } else {
                 throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
             }
@@ -445,6 +453,7 @@ void bind_ops(nb::module_& m) {
         nb::arg("reg_radius_scalar") = 0.0,
         nb::arg("out"),
         nb::arg("regularization") = "finite_scully",
+        nb::arg("accumulate") = "auto",
         nb::arg("stream") = nullptr);
 
     m.def(
@@ -496,10 +505,12 @@ void bind_ops(nb::module_& m) {
             nb::gil_scoped_release release;
             if (is_float64(dt)) {
                 dispatch_ray_matrix_impl<double>(
-                    targets, normals, origin, direction, reg_ptr, reg_radius_scalar, out, out_layout, reg, backend, stream);
+                    targets, normals, origin, direction, reg_ptr, reg_radius_scalar, out, out_layout,
+                    reg, backend, stream);
             } else if (is_float32(dt)) {
                 dispatch_ray_matrix_impl<float>(
-                    targets, normals, origin, direction, reg_ptr, reg_radius_scalar, out, out_layout, reg, backend, stream);
+                    targets, normals, origin, direction, reg_ptr, reg_radius_scalar, out, out_layout,
+                    reg, backend, stream);
             } else {
                 throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
             }
@@ -530,7 +541,7 @@ void bind_ops(nb::module_& m) {
             const auto dt = x.dtype();
             require_matching_backend(backend, y, "y");
             require_matching_dtype(dt, y, "y");
-            const auto n = static_cast<tenuon::core::Index>(x.size());
+            const auto n = tenuon::core::checked_index(x.size(), "x");
 
             nb::gil_scoped_release release;
             if (is_float64(dt)) {
@@ -540,12 +551,8 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_axpby_cpu<double>(alpha, sx, beta, sy);
                 } else {
 #if TENUON_CUDA_ENABLED
-                    tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-                    const auto& st = (stream != nullptr) ? *stream : fallback;
+                    const auto& st = resolve_cuda_stream_for_py(stream, "axpby");
                     tenuon::ops::launch_axpby_cuda<double>(alpha, sx, beta, sy, st);
-                    if (stream == nullptr) {
-                        st.synchronize();
-                    }
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -559,13 +566,9 @@ void bind_ops(nb::module_& m) {
                         static_cast<float>(alpha), sx, static_cast<float>(beta), sy);
                 } else {
 #if TENUON_CUDA_ENABLED
-                    tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-                    const auto& st = (stream != nullptr) ? *stream : fallback;
+                    const auto& st = resolve_cuda_stream_for_py(stream, "axpby");
                     tenuon::ops::launch_axpby_cuda<float>(
                         static_cast<float>(alpha), sx, static_cast<float>(beta), sy, st);
-                    if (stream == nullptr) {
-                        st.synchronize();
-                    }
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -607,7 +610,7 @@ void bind_ops(nb::module_& m) {
             require_matching_dtype(dt, y, "y");
             require_matching_dtype(dt, z, "z");
             require_matching_dtype(dt, w, "w");
-            const auto n = static_cast<tenuon::core::Index>(w.size());
+            const auto n = tenuon::core::checked_index(w.size(), "w");
 
             nb::gil_scoped_release release;
             if (is_float64(dt)) {
@@ -619,13 +622,9 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_axpbypcz_cpu<double>(alpha, sx, beta, sy, gamma, sz, delta, sw);
                 } else {
 #if TENUON_CUDA_ENABLED
-                    tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-                    const auto& st = (stream != nullptr) ? *stream : fallback;
+                    const auto& st = resolve_cuda_stream_for_py(stream, "axpbypcz");
                     tenuon::ops::launch_axpbypcz_cuda<double>(
                         alpha, sx, beta, sy, gamma, sz, delta, sw, st);
-                    if (stream == nullptr) {
-                        st.synchronize();
-                    }
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -642,14 +641,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<float>(gamma), sz, static_cast<float>(delta), sw);
                 } else {
 #if TENUON_CUDA_ENABLED
-                    tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-                    const auto& st = (stream != nullptr) ? *stream : fallback;
+                    const auto& st = resolve_cuda_stream_for_py(stream, "axpbypcz");
                     tenuon::ops::launch_axpbypcz_cuda<float>(
                         static_cast<float>(alpha), sx, static_cast<float>(beta), sy,
                         static_cast<float>(gamma), sz, static_cast<float>(delta), sw, st);
-                    if (stream == nullptr) {
-                        st.synchronize();
-                    }
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -690,7 +685,7 @@ void bind_ops(nb::module_& m) {
             require_matching_backend(backend, v2, "v2");
             require_matching_dtype(dt, v1, "v1");
             require_matching_dtype(dt, v2, "v2");
-            const auto n = static_cast<tenuon::core::Index>(x.shape(0));
+            const auto n = tenuon::core::checked_index(x.shape(0), "x");
 
             nb::gil_scoped_release release;
             if (is_float64(dt)) {
@@ -702,12 +697,8 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_fused_update_vec3_cpu<double>(sx, c1, sv1, c2, sv2, sc0);
                 } else {
 #if TENUON_CUDA_ENABLED
-                    tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-                    const auto& st = (stream != nullptr) ? *stream : fallback;
+                    const auto& st = resolve_cuda_stream_for_py(stream, "fused_update_vec3");
                     tenuon::ops::launch_fused_update_vec3_cuda<double>(sx, c1, sv1, c2, sv2, sc0, st);
-                    if (stream == nullptr) {
-                        st.synchronize();
-                    }
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -727,13 +718,9 @@ void bind_ops(nb::module_& m) {
                         sx, static_cast<float>(c1), sv1, static_cast<float>(c2), sv2, sc0);
                 } else {
 #if TENUON_CUDA_ENABLED
-                    tenuon::core::Stream fallback(tenuon::core::Backend::Cuda);
-                    const auto& st = (stream != nullptr) ? *stream : fallback;
+                    const auto& st = resolve_cuda_stream_for_py(stream, "fused_update_vec3");
                     tenuon::ops::launch_fused_update_vec3_cuda<float>(
                         sx, static_cast<float>(c1), sv1, static_cast<float>(c2), sv2, sc0, st);
-                    if (stream == nullptr) {
-                        st.synchronize();
-                    }
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");

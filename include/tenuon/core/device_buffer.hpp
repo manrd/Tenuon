@@ -48,6 +48,19 @@ inline void aligned_host_free(void* ptr) noexcept {
 #endif
 }
 
+[[nodiscard]] inline int current_device_id(Backend backend) {
+    if (backend == Backend::Cpu) {
+        return 0;
+    }
+#if TENUON_CUDA_ENABLED
+    int dev = 0;
+    TENUON_CUDA_CHECK(cudaGetDevice(&dev));
+    return dev;
+#else
+    return 0;
+#endif
+}
+
 }  // namespace detail
 
 /// Move-only RAII 128-byte-aligned buffer supporting CPU and CUDA backends.
@@ -59,11 +72,13 @@ class DeviceBuffer {
 public:
     using value_type = T;
 
-    explicit DeviceBuffer(Backend backend = Backend::Auto) noexcept
-        : backend_(resolve_backend(backend)) {}
+    explicit DeviceBuffer(Backend backend = Backend::Auto)
+        : backend_(resolve_backend(backend)),
+          device_id_(detail::current_device_id(backend_)) {}
 
     DeviceBuffer(std::size_t count, const Stream& stream, Backend backend = Backend::Auto)
-        : backend_(resolve_backend(backend)) {
+        : backend_(resolve_backend(backend)),
+          device_id_(detail::current_device_id(backend_)) {
         resize(count, stream);
     }
 
@@ -78,7 +93,8 @@ public:
         : ptr_(std::exchange(other.ptr_, nullptr)),
           size_(std::exchange(other.size_, 0U)),
           capacity_(std::exchange(other.capacity_, 0U)),
-          backend_(other.backend_) {}
+          backend_(other.backend_),
+          device_id_(other.device_id_) {}
 
     DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
         if (this != &other) {
@@ -87,6 +103,7 @@ public:
             size_ = std::exchange(other.size_, 0U);
             capacity_ = std::exchange(other.capacity_, 0U);
             backend_ = other.backend_;
+            device_id_ = other.device_id_;
         }
         return *this;
     }
@@ -130,14 +147,17 @@ public:
         if (src == nullptr) {
             throw std::invalid_argument("DeviceBuffer::copy_from_host received null source pointer");
         }
+        const std::size_t bytes = checked_byte_size(count, sizeof(T));
         resize(count, stream);
         if (backend_ == Backend::Cpu) {
-            std::memcpy(ptr_, src, count * sizeof(T));
+            std::memcpy(ptr_, src, bytes);
         } else {
 #if TENUON_CUDA_ENABLED
+            require_cuda_stream(stream, "DeviceBuffer::copy_from_host");
             TENUON_CUDA_CHECK(cudaMemcpyAsync(
-                ptr_, src, count * sizeof(T), cudaMemcpyHostToDevice, stream.native_handle()));
+                ptr_, src, bytes, cudaMemcpyHostToDevice, stream.native_handle()));
 #else
+            (void)stream;
             throw std::runtime_error("CUDA backend is not enabled in this build");
 #endif
         }
@@ -154,12 +174,14 @@ public:
         if (dst == nullptr) {
             throw std::invalid_argument("DeviceBuffer::copy_to_host received null destination pointer");
         }
+        const std::size_t bytes = checked_byte_size(count, sizeof(T));
         if (backend_ == Backend::Cpu) {
-            std::memcpy(dst, ptr_, count * sizeof(T));
+            std::memcpy(dst, ptr_, bytes);
         } else {
 #if TENUON_CUDA_ENABLED
+            require_cuda_stream(stream, "DeviceBuffer::copy_to_host");
             TENUON_CUDA_CHECK(cudaMemcpyAsync(
-                dst, ptr_, count * sizeof(T), cudaMemcpyDeviceToHost, stream.native_handle()));
+                dst, ptr_, bytes, cudaMemcpyDeviceToHost, stream.native_handle()));
 #else
             (void)stream;
             throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -172,11 +194,13 @@ public:
         if (size_ == 0U || ptr_ == nullptr) {
             return;
         }
+        const std::size_t bytes = checked_byte_size(size_, sizeof(T));
         if (backend_ == Backend::Cpu) {
-            std::memset(ptr_, 0, size_ * sizeof(T));
+            std::memset(ptr_, 0, bytes);
         } else {
 #if TENUON_CUDA_ENABLED
-            TENUON_CUDA_CHECK(cudaMemsetAsync(ptr_, 0, size_ * sizeof(T), stream.native_handle()));
+            require_cuda_stream(stream, "DeviceBuffer::zero");
+            TENUON_CUDA_CHECK(cudaMemsetAsync(ptr_, 0, bytes, stream.native_handle()));
 #else
             (void)stream;
             throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -191,17 +215,18 @@ public:
     [[nodiscard]] std::size_t nbytes() const noexcept { return size_ * sizeof(T); }
     [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
     [[nodiscard]] Backend backend() const noexcept { return backend_; }
+    [[nodiscard]] int device_id() const noexcept { return device_id_; }
 
-    [[nodiscard]] Span<T> view() noexcept {
-        return {ptr_, static_cast<Index>(size_)};
+    [[nodiscard]] Span<T> view() {
+        return {ptr_, checked_index(size_, "DeviceBuffer::view")};
     }
 
-    [[nodiscard]] Span<const T> view() const noexcept {
-        return {ptr_, static_cast<Index>(size_)};
+    [[nodiscard]] Span<const T> view() const {
+        return {ptr_, checked_index(size_, "DeviceBuffer::view")};
     }
 
-    [[nodiscard]] Span<const T> cview() const noexcept {
-        return {ptr_, static_cast<Index>(size_)};
+    [[nodiscard]] Span<const T> cview() const {
+        return {ptr_, checked_index(size_, "DeviceBuffer::cview")};
     }
 
 private:
@@ -209,11 +234,13 @@ private:
         if (count == 0U) {
             return nullptr;
         }
-        const std::size_t bytes = align_up(count * sizeof(T), kAlignmentBytes);
+        const std::size_t raw_bytes = checked_byte_size(count, sizeof(T));
+        const std::size_t bytes = align_up(raw_bytes, kAlignmentBytes);
         if (backend_ == Backend::Cpu) {
             return static_cast<T*>(detail::aligned_host_alloc(bytes, kAlignmentBytes));
         }
 #if TENUON_CUDA_ENABLED
+        require_cuda_stream(stream, "DeviceBuffer::allocate");
         void* raw = nullptr;
         TENUON_CUDA_CHECK(cudaMallocAsync(&raw, bytes, stream.native_handle()));
         return static_cast<T*>(raw);
@@ -224,16 +251,17 @@ private:
     }
 
     void copy_internal(T* dst, const T* src, std::size_t count, const Stream& stream) const {
+        const std::size_t bytes = checked_byte_size(count, sizeof(T));
         if (backend_ == Backend::Cpu) {
-            std::memcpy(dst, src, count * sizeof(T));
+            std::memcpy(dst, src, bytes);
         } else {
 #if TENUON_CUDA_ENABLED
+            require_cuda_stream(stream, "DeviceBuffer::copy_internal");
             TENUON_CUDA_CHECK(cudaMemcpyAsync(
-                dst, src, count * sizeof(T), cudaMemcpyDeviceToDevice, stream.native_handle()));
+                dst, src, bytes, cudaMemcpyDeviceToDevice, stream.native_handle()));
 #else
             (void)dst;
             (void)src;
-            (void)count;
             (void)stream;
 #endif
         }
@@ -247,7 +275,7 @@ private:
             detail::aligned_host_free(ptr_);
         } else {
 #if TENUON_CUDA_ENABLED
-            if (stream != nullptr && stream->is_cuda()) {
+            if (stream != nullptr && stream->is_valid_cuda()) {
                 (void)cudaFreeAsync(ptr_, stream->native_handle());
             } else {
                 (void)cudaFree(ptr_);
@@ -263,6 +291,7 @@ private:
     std::size_t size_ = 0U;
     std::size_t capacity_ = 0U;
     Backend backend_ = Backend::Cpu;
+    int device_id_ = 0;
 };
 
 }  // namespace tenuon::core

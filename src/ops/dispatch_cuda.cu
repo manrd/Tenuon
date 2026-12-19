@@ -12,8 +12,9 @@ void launch_biot_savart_segment_eval_cuda(
     SegmentSourceView<Real> sources,
     tenuon::core::Vec3AoS<Real> out,
     Regularization reg,
-    const tenuon::core::Stream& stream) {
-    biot_savart_segment_eval<Real>(targets, sources, out, reg, tenuon::core::Backend::Cuda, stream);
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode) {
+    biot_savart_segment_eval<Real>(targets, sources, out, reg, tenuon::core::Backend::Cuda, stream, acc_mode);
 }
 
 template <typename Real>
@@ -32,8 +33,9 @@ void launch_biot_savart_ray_eval_cuda(
     RaySourceView<Real> sources,
     tenuon::core::Vec3AoS<Real> out,
     Regularization reg,
-    const tenuon::core::Stream& stream) {
-    biot_savart_ray_eval<Real>(targets, sources, out, reg, tenuon::core::Backend::Cuda, stream);
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode) {
+    biot_savart_ray_eval<Real>(targets, sources, out, reg, tenuon::core::Backend::Cuda, stream, acc_mode);
 }
 
 template <typename Real>
@@ -84,57 +86,64 @@ void launch_fused_update_vec3_cuda(
         x, c1, v1, c2, v2, c0, tenuon::core::Backend::Cuda, stream);
 }
 
-template <typename Real>
-void launch_laplace_polygon_matrices_cuda(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
-    PlaneLimit plane_limit,
-    Real far_field_ratio,
-    FarFieldMode far_mode,
-    tenuon::core::MatrixView<Real> out_double,
-    tenuon::core::MatrixView<Real> out_single,
+void launch_precompute_polygons_3d_cuda(
+    const double* corners,
+    tenuon::core::Index n_polys,
+    Polygon3DElement<double>* out,
     const tenuon::core::Stream& stream) {
-    laplace_polygon_matrices<Real>(
+    precompute_polygons_3d_from_corners_cuda<double>(corners, n_polys, out, stream);
+}
+
+template <typename OutReal>
+void launch_laplace_polygon_matrices_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    tenuon::core::MatrixView<OutReal> out_single,
+    const tenuon::core::Stream& stream) {
+    laplace_polygon_matrices<OutReal>(
         targets, polys, plane_limit, far_field_ratio, far_mode,
         out_double, out_single, tenuon::core::Backend::Cuda, stream);
 }
 
-template <typename Real>
 void launch_laplace_polygon_eval_cuda(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    WeightedPolygon3DView<Real> polys,
-    Real reg_radius,
+    tenuon::core::ConstVec3AoS<double> targets,
+    WeightedPolygon3DView<double> polys,
+    double reg_radius,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    PotentialAndGradOutputView<Real> out,
+    PotentialAndGradOutputView<double> out,
     const tenuon::core::Stream& stream) {
-    laplace_polygon_eval<Real>(
+    laplace_polygon_eval(
         targets, polys, reg_radius, plane_limit, far_field_ratio, far_mode,
         out, tenuon::core::Backend::Cuda, stream);
 }
 
-template <typename Real>
 void launch_laplace_polygon_single_matvec_cuda(
-    tenuon::core::ConstVec3AoS<Real> targets,
-    Polygon3DView<Real> polys,
-    const Real* sigma,
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* sigma,
     tenuon::core::Index n_cols,
     PlaneLimit plane_limit,
-    Real far_field_ratio,
+    double far_field_ratio,
     FarFieldMode far_mode,
-    Real* out,
+    double* out,
     const tenuon::core::Stream& stream) {
-    laplace_polygon_single_matvec_cuda<Real>(
+    laplace_polygon_single_matvec_cuda(
         targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out, stream);
 }
 
+// Explicit instantiations.
 template void launch_biot_savart_segment_eval_cuda<float>(
     tenuon::core::ConstVec3AoS<float>, SegmentSourceView<float>, tenuon::core::Vec3AoS<float>,
-    Regularization, const tenuon::core::Stream&);
+    Regularization, const tenuon::core::Stream&, AccumulateMode);
 template void launch_biot_savart_segment_eval_cuda<double>(
     tenuon::core::ConstVec3AoS<double>, SegmentSourceView<double>, tenuon::core::Vec3AoS<double>,
-    Regularization, const tenuon::core::Stream&);
+    Regularization, const tenuon::core::Stream&, AccumulateMode);
 
 template void launch_biot_savart_segment_matrix_cuda<float>(
     OrientedTargetView<float>, SegmentSourceView<float>, tenuon::core::MatrixView<float>,
@@ -145,10 +154,10 @@ template void launch_biot_savart_segment_matrix_cuda<double>(
 
 template void launch_biot_savart_ray_eval_cuda<float>(
     tenuon::core::ConstVec3AoS<float>, RaySourceView<float>, tenuon::core::Vec3AoS<float>,
-    Regularization, const tenuon::core::Stream&);
+    Regularization, const tenuon::core::Stream&, AccumulateMode);
 template void launch_biot_savart_ray_eval_cuda<double>(
     tenuon::core::ConstVec3AoS<double>, RaySourceView<double>, tenuon::core::Vec3AoS<double>,
-    Regularization, const tenuon::core::Stream&);
+    Regularization, const tenuon::core::Stream&, AccumulateMode);
 
 template void launch_biot_savart_ray_matrix_cuda<float>(
     OrientedTargetView<float>, RaySourceView<float>, tenuon::core::MatrixView<float>,
@@ -183,27 +192,13 @@ template void launch_fused_update_vec3_cuda<double>(
     const tenuon::core::Stream&);
 
 template void launch_laplace_polygon_matrices_cuda<float>(
-    tenuon::core::ConstVec3AoS<float>, Polygon3DView<float>, PlaneLimit, float, FarFieldMode,
+    tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, PlaneLimit, double, FarFieldMode,
     tenuon::core::MatrixView<float>, tenuon::core::MatrixView<float>,
     const tenuon::core::Stream&);
 template void launch_laplace_polygon_matrices_cuda<double>(
     tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, PlaneLimit, double, FarFieldMode,
     tenuon::core::MatrixView<double>, tenuon::core::MatrixView<double>,
     const tenuon::core::Stream&);
-
-template void launch_laplace_polygon_eval_cuda<float>(
-    tenuon::core::ConstVec3AoS<float>, WeightedPolygon3DView<float>, float, PlaneLimit, float,
-    FarFieldMode, PotentialAndGradOutputView<float>, const tenuon::core::Stream&);
-template void launch_laplace_polygon_eval_cuda<double>(
-    tenuon::core::ConstVec3AoS<double>, WeightedPolygon3DView<double>, double, PlaneLimit, double,
-    FarFieldMode, PotentialAndGradOutputView<double>, const tenuon::core::Stream&);
-
-template void launch_laplace_polygon_single_matvec_cuda<float>(
-    tenuon::core::ConstVec3AoS<float>, Polygon3DView<float>, const float*, tenuon::core::Index,
-    PlaneLimit, float, FarFieldMode, float*, const tenuon::core::Stream&);
-template void launch_laplace_polygon_single_matvec_cuda<double>(
-    tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, const double*, tenuon::core::Index,
-    PlaneLimit, double, FarFieldMode, double*, const tenuon::core::Stream&);
 
 #endif
 

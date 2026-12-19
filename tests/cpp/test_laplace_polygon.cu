@@ -264,7 +264,7 @@ void test_closed_sphere_greens_identity() {
     std::vector<double> out_phi(2U, 0.0);
 
     Stream cpu_st(Backend::Cpu);
-    laplace_polygon_eval<double>(
+    laplace_polygon_eval(
         {targets, 2},
         {elems.data(), nullptr, ones.data(), n_polys},
         0.0,
@@ -297,7 +297,7 @@ void test_closed_sphere_greens_identity() {
         sigma[i] = std::sin(0.1 * static_cast<double>(i));
     }
     std::vector<double> rhs_mf(2U * 3U, 0.0);
-    laplace_polygon_single_matvec_cpu<double>(
+    laplace_polygon_single_matvec_cpu(
         {targets, 2}, {elems.data(), n_polys}, sigma.data(), 3,
         PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole, rhs_mf.data());
 
@@ -309,6 +309,94 @@ void test_closed_sphere_greens_identity() {
                        sigma[static_cast<std::size_t>(j) * 3U + c];
             }
             TENUON_TEST_CHECK(std::abs(rhs_mf[static_cast<std::size_t>(i) * 3U + c] - ref) < 1e-13);
+        }
+    }
+
+    // FP64 assembly cast directly to FP32 matrix outputs.
+    std::vector<float> mat_d32(static_cast<std::size_t>(2 * n_polys), 0.0f);
+    std::vector<float> mat_s32(static_cast<std::size_t>(2 * n_polys), 0.0f);
+    laplace_polygon_matrices<float>(
+        {targets, 2},
+        {elems.data(), n_polys},
+        PlaneLimit::MinusNormal,
+        5.0,
+        FarFieldMode::Quadrupole,
+        MatrixView<float>::make(mat_d32.data(), 2, n_polys, Layout::RowMajor),
+        MatrixView<float>::make(mat_s32.data(), 2, n_polys, Layout::RowMajor),
+        Backend::Cpu,
+        cpu_st);
+    for (std::size_t k = 0; k < mat_d.size(); ++k) {
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(mat_d32[k]) - mat_d[k]) < 1e-6 * (1.0 + std::abs(mat_d[k])));
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(mat_s32[k]) - mat_s[k]) < 1e-6 * (1.0 + std::abs(mat_s[k])));
+    }
+
+    // Full CUDA vs CPU parity for matrices, eval, and tiled single_matvec.
+    if (has_cuda_backend()) {
+        Stream gpu_st(Backend::Cuda);
+        DeviceBuffer<double> d_corners(corners.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_targets(6U, gpu_st, Backend::Cuda);
+        DeviceBuffer<Polygon3DElement<double>> d_elems(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_ones(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_phi(2U, gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_mat_d(mat_d.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_mat_s(mat_s.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_sigma(sigma.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_rhs(rhs_mf.size(), gpu_st, Backend::Cuda);
+
+        d_corners.copy_from_host(corners.data(), corners.size(), gpu_st);
+        d_targets.copy_from_host(targets, 6U, gpu_st);
+        d_ones.copy_from_host(ones.data(), ones.size(), gpu_st);
+        d_sigma.copy_from_host(sigma.data(), sigma.size(), gpu_st);
+
+#if TENUON_CUDA_ENABLED
+        precompute_polygons_3d_from_corners_cuda<double>(d_corners.data(), n_polys, d_elems.data(), gpu_st);
+        laplace_polygon_eval(
+            {d_targets.data(), 2},
+            {d_elems.data(), nullptr, d_ones.data(), n_polys},
+            0.0,
+            PlaneLimit::MinusNormal,
+            std::numeric_limits<double>::infinity(),
+            FarFieldMode::Quadrupole,
+            {d_phi.data(), nullptr, 2},
+            Backend::Cuda,
+            gpu_st);
+        laplace_polygon_matrices<double>(
+            {d_targets.data(), 2},
+            {d_elems.data(), n_polys},
+            PlaneLimit::MinusNormal,
+            5.0,
+            FarFieldMode::Quadrupole,
+            MatrixView<double>::make(d_mat_d.data(), 2, n_polys, Layout::RowMajor),
+            MatrixView<double>::make(d_mat_s.data(), 2, n_polys, Layout::RowMajor),
+            Backend::Cuda,
+            gpu_st);
+        laplace_polygon_single_matvec_cuda(
+            {d_targets.data(), 2},
+            {d_elems.data(), n_polys},
+            d_sigma.data(),
+            3,
+            PlaneLimit::MinusNormal,
+            5.0,
+            FarFieldMode::Quadrupole,
+            d_rhs.data(),
+            gpu_st);
+#endif
+
+        std::vector<double> g_phi(2U), g_mat_d(mat_d.size()), g_mat_s(mat_s.size()), g_rhs(rhs_mf.size());
+        d_phi.copy_to_host(g_phi.data(), 2U, gpu_st);
+        d_mat_d.copy_to_host(g_mat_d.data(), g_mat_d.size(), gpu_st);
+        d_mat_s.copy_to_host(g_mat_s.data(), g_mat_s.size(), gpu_st);
+        d_rhs.copy_to_host(g_rhs.data(), g_rhs.size(), gpu_st);
+        gpu_st.synchronize();
+
+        TENUON_TEST_CHECK(std::abs(g_phi[0] - out_phi[0]) < 1e-12);
+        TENUON_TEST_CHECK(std::abs(g_phi[1] - out_phi[1]) < 1e-12);
+        for (std::size_t k = 0; k < mat_d.size(); ++k) {
+            TENUON_TEST_CHECK(std::abs(g_mat_d[k] - mat_d[k]) < 1e-12);
+            TENUON_TEST_CHECK(std::abs(g_mat_s[k] - mat_s[k]) < 1e-12);
+        }
+        for (std::size_t k = 0; k < rhs_mf.size(); ++k) {
+            TENUON_TEST_CHECK(std::abs(g_rhs[k] - rhs_mf[k]) < 1e-12);
         }
     }
 }

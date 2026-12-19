@@ -93,7 +93,11 @@ public:
         if (count == 0U) {
             return {};
         }
-        const std::size_t bytes = align_up(count * sizeof(T), kAlignmentBytes);
+        if (backend_ == Backend::Cuda) {
+            require_cuda_stream(stream, "ScratchArena::allocate");
+        }
+        const std::size_t raw_bytes = checked_byte_size(count, sizeof(T));
+        const std::size_t bytes = align_up(raw_bytes, kAlignmentBytes);
         void* raw = allocate_raw(bytes, backend_, stream.native_handle());
         return ScratchAllocation<T>(raw, count, backend_, stream.native_handle());
     }

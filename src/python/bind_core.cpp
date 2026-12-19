@@ -35,6 +35,7 @@ struct PyDeviceBuffer {
     std::vector<std::size_t> shape;
     std::string dtype_name;
     tenuon::core::Backend backend;
+    int device_id = 0;
 
     static std::size_t compute_numel(const std::vector<std::size_t>& shp) {
         if (shp.empty()) {
@@ -42,6 +43,9 @@ struct PyDeviceBuffer {
         }
         std::size_t n = 1U;
         for (std::size_t d : shp) {
+            if (d != 0U && n > (std::numeric_limits<std::size_t>::max() / d)) {
+                throw std::overflow_error("DeviceBuffer shape product overflows size_t");
+            }
             n *= d;
         }
         return n;
@@ -59,12 +63,15 @@ struct PyDeviceBuffer {
         const std::size_t numel = compute_numel(shape);
         const std::size_t cap = (init_capacity > numel) ? init_capacity : numel;
 
-        tenuon::core::Stream fallback_stream(backend);
-        const tenuon::core::Stream& st = (stream_ptr != nullptr) ? *stream_ptr : fallback_stream;
+        tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
+        const tenuon::core::Stream& st = (backend == tenuon::core::Backend::Cuda)
+            ? resolve_cuda_stream_for_py(stream_ptr, "DeviceBuffer::__init__")
+            : cpu_st;
 
         if (dtype == "float32" || dtype == "f32") {
             dtype_name = "float32";
             auto buf = tenuon::core::DeviceBuffer<float>(backend);
+            device_id = buf.device_id();
             if (cap > 0U) {
                 buf.reserve(cap, st);
             }
@@ -74,6 +81,7 @@ struct PyDeviceBuffer {
         } else if (dtype == "float64" || dtype == "f64") {
             dtype_name = "float64";
             auto buf = tenuon::core::DeviceBuffer<double>(backend);
+            device_id = buf.device_id();
             if (cap > 0U) {
                 buf.reserve(cap, st);
             }
@@ -83,6 +91,7 @@ struct PyDeviceBuffer {
         } else if (dtype == "int32" || dtype == "i32") {
             dtype_name = "int32";
             auto buf = tenuon::core::DeviceBuffer<std::int32_t>(backend);
+            device_id = buf.device_id();
             if (cap > 0U) {
                 buf.reserve(cap, st);
             }
@@ -92,9 +101,6 @@ struct PyDeviceBuffer {
         } else {
             throw nb::value_error(
                 ("Unsupported dtype '" + dtype + "'; expected 'float32', 'float64', or 'int32'").c_str());
-        }
-        if (stream_ptr == nullptr) {
-            st.synchronize();
         }
     }
 
@@ -135,23 +141,21 @@ struct PyDeviceBuffer {
     }
 
     void reserve(std::size_t new_cap, const tenuon::core::Stream* stream_ptr) {
-        tenuon::core::Stream fallback_stream(backend);
-        const tenuon::core::Stream& st = (stream_ptr != nullptr) ? *stream_ptr : fallback_stream;
+        tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
+        const tenuon::core::Stream& st = (backend == tenuon::core::Backend::Cuda)
+            ? resolve_cuda_stream_for_py(stream_ptr, "DeviceBuffer::reserve")
+            : cpu_st;
         std::visit([&](auto& buf) { buf.reserve(new_cap, st); }, *storage);
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
     }
 
     void resize(const std::vector<std::size_t>& new_shape, const tenuon::core::Stream* stream_ptr) {
         const std::size_t new_numel = compute_numel(new_shape);
-        tenuon::core::Stream fallback_stream(backend);
-        const tenuon::core::Stream& st = (stream_ptr != nullptr) ? *stream_ptr : fallback_stream;
+        tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
+        const tenuon::core::Stream& st = (backend == tenuon::core::Backend::Cuda)
+            ? resolve_cuda_stream_for_py(stream_ptr, "DeviceBuffer::resize")
+            : cpu_st;
         std::visit([&](auto& buf) { buf.resize(new_numel, st); }, *storage);
         shape = new_shape;
-        if (stream_ptr == nullptr) {
-            st.synchronize();
-        }
     }
 
     void copy_from(const nb::ndarray<>& src, const tenuon::core::Stream* stream_ptr) {
@@ -166,8 +170,12 @@ struct PyDeviceBuffer {
         }
         const std::size_t numel = src.size();
 
-        tenuon::core::Stream fallback_stream(backend);
-        const tenuon::core::Stream& st = (stream_ptr != nullptr) ? *stream_ptr : fallback_stream;
+        const bool involves_cuda =
+            (backend == tenuon::core::Backend::Cuda) || (src_backend == tenuon::core::Backend::Cuda);
+        tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
+        const tenuon::core::Stream& st = involves_cuda
+            ? resolve_cuda_stream_for_py(stream_ptr, "DeviceBuffer::copy_from")
+            : cpu_st;
 
         if (src_backend == tenuon::core::Backend::Cpu) {
             std::visit([&](auto& buf) {
@@ -175,7 +183,6 @@ struct PyDeviceBuffer {
                 buf.copy_from_host(static_cast<const T*>(src.data()), numel, st);
             }, *storage);
         } else {
-            // CUDA source -> CPU or CUDA destination
             std::visit([&](auto& buf) {
                 using T = typename std::decay_t<decltype(buf)>::value_type;
                 buf.resize(numel, st);
@@ -184,8 +191,9 @@ struct PyDeviceBuffer {
                     ? cudaMemcpyDeviceToDevice
                     : cudaMemcpyDeviceToHost;
                 if (numel > 0U) {
+                    const std::size_t bytes = tenuon::core::checked_byte_size(numel, sizeof(T));
                     TENUON_CUDA_CHECK(cudaMemcpyAsync(
-                        buf.data(), src.data(), numel * sizeof(T), kind, st.native_handle()));
+                        buf.data(), src.data(), bytes, kind, st.native_handle()));
                 }
 #else
                 throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -193,9 +201,47 @@ struct PyDeviceBuffer {
             }, *storage);
         }
         shape = std::move(new_shape);
-        if (stream_ptr == nullptr) {
+        // When copying into a CPU buffer from CUDA without an explicit stream, synchronize so host
+        // reads observe completed transfer data.
+        if (backend == tenuon::core::Backend::Cpu && src_backend == tenuon::core::Backend::Cuda &&
+            stream_ptr == nullptr) {
             st.synchronize();
         }
+    }
+
+    void sync_for_dlpack_consumer(nb::object stream_obj) const {
+#if TENUON_CUDA_ENABLED
+        if (backend != tenuon::core::Backend::Cuda || stream_obj.is_none()) {
+            return;
+        }
+        const std::int64_t raw_val = nb::cast<std::int64_t>(stream_obj);
+        if (raw_val == -1) {
+            // DLPack sentinel: no synchronization requested.
+            return;
+        }
+        const auto& prod_stream = tenuon::core::Stream::thread_blocking_cuda();
+        cudaStream_t consumer_stream = nullptr;
+        if (raw_val == 1) {
+            consumer_stream = cudaStreamLegacy;
+        } else if (raw_val == 2) {
+            consumer_stream = cudaStreamPerThread;
+        } else if (raw_val > 2) {
+            consumer_stream = reinterpret_cast<cudaStream_t>(static_cast<std::uintptr_t>(raw_val));
+        } else {
+            return;
+        }
+        if (consumer_stream != prod_stream.native_handle()) {
+            cudaEvent_t ev = nullptr;
+            TENUON_CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            const cudaError_t rec_err = cudaEventRecord(ev, prod_stream.native_handle());
+            const cudaError_t wait_err =
+                (rec_err == cudaSuccess) ? cudaStreamWaitEvent(consumer_stream, ev, 0) : rec_err;
+            (void)cudaEventDestroy(ev);
+            TENUON_CUDA_CHECK(wait_err);
+        }
+#else
+        (void)stream_obj;
+#endif
     }
 
     nb::ndarray<> dlpack_view() const {
@@ -211,7 +257,7 @@ struct PyDeviceBuffer {
             nullptr,
             dlpack_dtype(),
             dlpack_device_type(),
-            0,
+            device_id,
             'C');
     }
 };
@@ -241,9 +287,9 @@ void bind_core(nb::module_& m) {
     }, "Return True if Tenuon was compiled with cuSOLVER support.");
 
     nb::class_<tenuon::core::Stream>(m, "Stream")
-        .def("__init__", [](tenuon::core::Stream* self, const std::string& backend) {
-            new (self) tenuon::core::Stream(parse_backend_name(backend));
-        }, nb::arg("backend") = "auto")
+        .def("__init__", [](tenuon::core::Stream* self, const std::string& backend, bool blocking) {
+            new (self) tenuon::core::Stream(parse_backend_name(backend), blocking);
+        }, nb::arg("backend") = "auto", nb::arg("blocking") = false)
         .def_static("from_raw_handle", [](std::uintptr_t ptr, const std::string& backend) {
             auto handle = reinterpret_cast<tenuon::core::Stream::NativeHandle>(ptr);
             return tenuon::core::Stream::from_external(handle, parse_backend_name(backend));
@@ -276,6 +322,7 @@ void bind_core(nb::module_& m) {
         })
         .def_prop_ro("dtype", [](const PyDeviceBuffer& b) { return b.dtype_name; })
         .def_prop_ro("backend", [](const PyDeviceBuffer& b) { return backend_name(b.backend); })
+        .def_prop_ro("device_id", [](const PyDeviceBuffer& b) { return b.device_id; })
         .def_prop_ro("size", &PyDeviceBuffer::size)
         .def_prop_ro("capacity", &PyDeviceBuffer::capacity)
         .def_prop_ro("nbytes", &PyDeviceBuffer::nbytes)
@@ -290,13 +337,14 @@ void bind_core(nb::module_& m) {
              nb::arg("array"), nb::arg("stream") = nullptr)
         .def("_dlpack_view", &PyDeviceBuffer::dlpack_view)
         .def("__dlpack_device__", [](const PyDeviceBuffer& b) {
-            return std::make_tuple(b.dlpack_device_type(), 0);
+            return std::make_tuple(b.dlpack_device_type(), b.device_id);
         })
         .def("__dlpack__", [](const PyDeviceBuffer& b,
-                              nb::object /*stream*/,
+                              nb::object stream,
                               nb::object /*max_version*/,
                               nb::object /*dl_device*/,
                               nb::object /*copy*/) {
+            b.sync_for_dlpack_consumer(stream);
             return b.dlpack_view();
         }, nb::arg("stream") = nb::none(),
            nb::arg("max_version") = nb::none(),

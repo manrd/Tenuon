@@ -13,7 +13,7 @@ namespace tenuon::interact {
 namespace detail {
 
 template <typename TargetView, typename SourceView, typename OutputView,
-          typename Functor, int BLOCK_SIZE, int TARGETS_PER_THREAD>
+          typename Functor, int BLOCK_SIZE, int TARGETS_PER_THREAD, int TILE_SIZE>
 __global__ void tiled_reduce_kernel(
     TargetView targets,
     SourceView sources,
@@ -23,7 +23,7 @@ __global__ void tiled_reduce_kernel(
     using SourceT = typename Functor::source_type;
     using AccT = typename Functor::acc_type;
 
-    __shared__ SourceT sh_src[BLOCK_SIZE];
+    __shared__ SourceT sh_src[TILE_SIZE];
 
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
@@ -34,7 +34,7 @@ __global__ void tiled_reduce_kernel(
     AccT reg_acc[TARGETS_PER_THREAD];
     bool valid[TARGETS_PER_THREAD];
 
-    #pragma unroll
+    TENUON_UNROLL
     for (int k = 0; k < TARGETS_PER_THREAD; ++k) {
         const tenuon::core::Index idx = base_i + k * BLOCK_SIZE;
         valid[k] = (idx < nt);
@@ -44,19 +44,21 @@ __global__ void tiled_reduce_kernel(
         reg_acc[k] = functor.zero();
     }
 
-    for (tenuon::core::Index tile = 0; tile < ns; tile += BLOCK_SIZE) {
-        const tenuon::core::Index sj = tile + static_cast<tenuon::core::Index>(threadIdx.x);
-        if (sj < ns) {
-            sh_src[threadIdx.x] = sources.load(sj);
+    for (tenuon::core::Index tile = 0; tile < ns; tile += TILE_SIZE) {
+        for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE; load_idx += BLOCK_SIZE) {
+            const tenuon::core::Index sj = tile + static_cast<tenuon::core::Index>(load_idx);
+            if (sj < ns) {
+                sh_src[load_idx] = sources.load(sj);
+            }
         }
         __syncthreads();
 
         const tenuon::core::Index tile_len =
-            (tile + BLOCK_SIZE <= ns) ? BLOCK_SIZE : (ns - tile);
+            (tile + TILE_SIZE <= ns) ? TILE_SIZE : (ns - tile);
 
         for (tenuon::core::Index j = 0; j < tile_len; ++j) {
-            const SourceT s = sh_src[j];
-            #pragma unroll
+            const SourceT& s = sh_src[j];
+            TENUON_UNROLL
             for (int k = 0; k < TARGETS_PER_THREAD; ++k) {
                 if (valid[k]) {
                     functor.accumulate(reg_acc[k], reg_t[k], s);
@@ -66,7 +68,7 @@ __global__ void tiled_reduce_kernel(
         __syncthreads();
     }
 
-    #pragma unroll
+    TENUON_UNROLL
     for (int k = 0; k < TARGETS_PER_THREAD; ++k) {
         if (valid[k]) {
             const tenuon::core::Index idx = base_i + k * BLOCK_SIZE;
@@ -79,7 +81,8 @@ __global__ void tiled_reduce_kernel(
 #endif
 
 /// Multi-threaded OpenMP CPU pairwise reduction mirror.
-template <typename TargetView, typename SourceView, typename OutputView, typename Functor>
+template <bool GuidedOmp = false,
+          typename TargetView, typename SourceView, typename OutputView, typename Functor>
     requires ReadableView<TargetView> && ReadableView<SourceView> &&
              PairwiseReduceFunctor<Functor> &&
              WritableView<OutputView, typename Functor::output_type>
@@ -94,19 +97,33 @@ void tiled_reduce_cpu(
         return;
     }
 
-    #pragma omp parallel for schedule(static)
-    for (tenuon::core::Index i = 0; i < nt; ++i) {
-        const auto t = targets.load(i);
-        auto acc = functor.zero();
-        for (tenuon::core::Index j = 0; j < ns; ++j) {
-            functor.accumulate(acc, t, sources.load(j));
+    if constexpr (GuidedOmp) {
+        #pragma omp parallel for schedule(guided)
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            const auto t = targets.load(i);
+            auto acc = functor.zero();
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                functor.accumulate(acc, t, sources.load(j));
+            }
+            out.store(i, functor.finalize(t, acc));
         }
-        out.store(i, functor.finalize(t, acc));
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            const auto t = targets.load(i);
+            auto acc = functor.zero();
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                functor.accumulate(acc, t, sources.load(j));
+            }
+            out.store(i, functor.finalize(t, acc));
+        }
     }
 }
 
-/// Generic pairwise reduction engine with compile-time tile and register-blocking parameters.
-template <int BLOCK_SIZE = 128, int TARGETS_PER_THREAD = 1,
+/// Generic pairwise reduction engine with decoupled BLOCK_SIZE and shared-memory TILE_SIZE.
+/// Requires a concrete Backend (Cpu or Cuda) matching the pointers held in the views.
+template <int BLOCK_SIZE = 128, int TARGETS_PER_THREAD = 1, int TILE_SIZE = BLOCK_SIZE,
+          bool GuidedOmp = false,
           typename TargetView, typename SourceView, typename OutputView, typename Functor>
     requires ReadableView<TargetView> && ReadableView<SourceView> &&
              PairwiseReduceFunctor<Functor> &&
@@ -120,23 +137,26 @@ void tiled_reduce(
     const tenuon::core::Stream& stream) {
     static_assert(BLOCK_SIZE > 0 && (BLOCK_SIZE % 32 == 0),
                   "BLOCK_SIZE must be a positive multiple of warp size 32");
+    static_assert(TILE_SIZE > 0, "TILE_SIZE must be positive");
     static_assert(TARGETS_PER_THREAD == 1 || TARGETS_PER_THREAD == 2 || TARGETS_PER_THREAD == 4,
                   "TARGETS_PER_THREAD must be 1, 2, or 4");
 
-    const tenuon::core::Backend resolved = tenuon::core::resolve_backend(backend);
+    tenuon::core::require_concrete_backend(backend, "tiled_reduce");
     if (targets.size <= 0) {
         return;
     }
 
-    if (resolved == tenuon::core::Backend::Cpu) {
-        tiled_reduce_cpu(targets, sources, out, functor);
+    if (backend == tenuon::core::Backend::Cpu) {
+        tiled_reduce_cpu<GuidedOmp>(targets, sources, out, functor);
         return;
     }
 
 #if TENUON_CUDA_ENABLED
+    tenuon::core::require_cuda_stream(stream, "tiled_reduce");
     const int targets_per_block = BLOCK_SIZE * TARGETS_PER_THREAD;
     const int grid = static_cast<int>((targets.size + targets_per_block - 1) / targets_per_block);
-    detail::tiled_reduce_kernel<TargetView, SourceView, OutputView, Functor, BLOCK_SIZE, TARGETS_PER_THREAD>
+    detail::tiled_reduce_kernel<
+        TargetView, SourceView, OutputView, Functor, BLOCK_SIZE, TARGETS_PER_THREAD, TILE_SIZE>
         <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
     TENUON_CUDA_CHECK(cudaGetLastError());
 #else

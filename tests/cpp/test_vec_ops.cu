@@ -75,6 +75,16 @@ void test_vec_ops_on_backend(tenuon::core::Backend backend) {
         TENUON_TEST_CHECK(std::abs(static_cast<double>(hw_out[i]) - exp_w) <= tol * (1.0 + std::abs(exp_w)));
     }
 
+    // Aliased axpby(alpha, y, beta, y) -> y <- (alpha + beta) * y.
+    axpby<Real>(Real(1.5), by.cview(), Real(0.5), by.view(), backend, st);
+    std::vector<Real> hy_alias(kN, Real(0));
+    by.copy_to_host(hy_alias.data(), kN, st);
+    st.synchronize();
+    for (std::size_t i = 0; i < kN; ++i) {
+        const double exp_a = 2.0 * static_cast<double>(hy_out[i]);
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(hy_alias[i]) - exp_a) <= tol * (1.0 + std::abs(exp_a)));
+    }
+
     // Zero reallocation across 100 consecutive resize + fused_update_vec3 steps.
     constexpr std::size_t kVecCap = 600U;
     DeviceBuffer<Real> pos(backend);
