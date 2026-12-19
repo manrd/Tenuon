@@ -1,0 +1,186 @@
+#include "tenuon/ops/dense_lu.hpp"
+
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace tenuon::ops {
+
+#if defined(TENUON_ENABLE_CUSOLVER) && (TENUON_ENABLE_CUSOLVER != 0)
+
+namespace {
+
+inline void check_cusolver(cusolverStatus_t status, const char* call) {
+    if (status != CUSOLVER_STATUS_SUCCESS) {
+        throw std::runtime_error(
+            std::string("cuSOLVER error (") + call + "): code " + std::to_string(static_cast<int>(status)));
+    }
+}
+
+template <typename Real>
+constexpr cudaDataType cuda_data_type() noexcept {
+    if constexpr (std::is_same_v<Real, float>) {
+        return CUDA_R_32F;
+    } else {
+        return CUDA_R_64F;
+    }
+}
+
+}  // namespace
+
+template <typename Real>
+DenseLU<Real>::DenseLU()
+    : ipiv_(tenuon::core::Backend::Cuda),
+      dev_workspace_(tenuon::core::Backend::Cuda),
+      dev_info_(tenuon::core::Backend::Cuda) {
+    check_cusolver(cusolverDnCreate(&handle_), "cusolverDnCreate");
+    check_cusolver(cusolverDnCreateParams(&params_), "cusolverDnCreateParams");
+}
+
+template <typename Real>
+DenseLU<Real>::~DenseLU() noexcept {
+    release();
+}
+
+template <typename Real>
+DenseLU<Real>::DenseLU(DenseLU&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)),
+      params_(std::exchange(other.params_, nullptr)),
+      lu_view_(other.lu_view_),
+      ipiv_(std::move(other.ipiv_)),
+      dev_workspace_(std::move(other.dev_workspace_)),
+      dev_info_(std::move(other.dev_info_)),
+      n_(std::exchange(other.n_, 0)),
+      factorized_(std::exchange(other.factorized_, false)) {}
+
+template <typename Real>
+DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
+    if (this != &other) {
+        release();
+        handle_ = std::exchange(other.handle_, nullptr);
+        params_ = std::exchange(other.params_, nullptr);
+        lu_view_ = other.lu_view_;
+        ipiv_ = std::move(other.ipiv_);
+        dev_workspace_ = std::move(other.dev_workspace_);
+        dev_info_ = std::move(other.dev_info_);
+        n_ = std::exchange(other.n_, 0);
+        factorized_ = std::exchange(other.factorized_, false);
+    }
+    return *this;
+}
+
+template <typename Real>
+void DenseLU<Real>::release() noexcept {
+    if (params_ != nullptr) {
+        (void)cusolverDnDestroyParams(params_);
+        params_ = nullptr;
+    }
+    if (handle_ != nullptr) {
+        (void)cusolverDnDestroy(handle_);
+        handle_ = nullptr;
+    }
+}
+
+template <typename Real>
+void DenseLU<Real>::factorize(
+    tenuon::core::MatrixView<Real> matrix, const tenuon::core::Stream& stream) {
+    if (matrix.layout != tenuon::core::Layout::ColMajor) {
+        throw std::invalid_argument("DenseLU::factorize requires a ColMajor matrix");
+    }
+    if (matrix.rows != matrix.cols || matrix.rows <= 0) {
+        throw std::invalid_argument("DenseLU::factorize requires a non-empty square matrix");
+    }
+    check_cusolver(cusolverDnSetStream(handle_, stream.native_handle()), "cusolverDnSetStream");
+
+    const std::int64_t n = static_cast<std::int64_t>(matrix.rows);
+    const std::int64_t lda = static_cast<std::int64_t>(matrix.ld);
+    const cudaDataType dt = cuda_data_type<Real>();
+
+    std::size_t d_bytes = 0U;
+    std::size_t h_bytes = 0U;
+    check_cusolver(
+        cusolverDnXgetrf_bufferSize(
+            handle_, params_, n, n, dt, matrix.ptr, lda, dt, &d_bytes, &h_bytes),
+        "cusolverDnXgetrf_bufferSize");
+
+    ipiv_.resize(static_cast<std::size_t>(n), stream);
+    dev_workspace_.resize(d_bytes, stream);
+    dev_info_.resize(1U, stream);
+    std::vector<std::uint8_t> host_work(h_bytes);
+
+    check_cusolver(
+        cusolverDnXgetrf(
+            handle_, params_, n, n, dt, matrix.ptr, lda, ipiv_.data(), dt,
+            dev_workspace_.data(), d_bytes,
+            h_bytes > 0U ? host_work.data() : nullptr, h_bytes,
+            dev_info_.data()),
+        "cusolverDnXgetrf");
+
+    lu_view_ = matrix;
+    n_ = matrix.rows;
+    factorized_ = true;
+}
+
+template <typename Real>
+void DenseLU<Real>::solve(
+    tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream) const {
+    if (!factorized_) {
+        throw std::logic_error("DenseLU::solve called before factorize()");
+    }
+    if (rhs.layout != tenuon::core::Layout::ColMajor) {
+        throw std::invalid_argument("DenseLU::solve requires a ColMajor rhs matrix");
+    }
+    if (rhs.rows != n_ || rhs.cols <= 0) {
+        throw std::invalid_argument("DenseLU::solve rhs row count does not match factorized matrix");
+    }
+    check_cusolver(cusolverDnSetStream(handle_, stream.native_handle()), "cusolverDnSetStream");
+
+    const cudaDataType dt = cuda_data_type<Real>();
+    check_cusolver(
+        cusolverDnXgetrs(
+            handle_, params_, CUBLAS_OP_N,
+            static_cast<std::int64_t>(n_),
+            static_cast<std::int64_t>(rhs.cols),
+            dt, lu_view_.ptr, static_cast<std::int64_t>(lu_view_.ld),
+            ipiv_.data(),
+            dt, rhs.ptr, static_cast<std::int64_t>(rhs.ld),
+            const_cast<int*>(dev_info_.data())),
+        "cusolverDnXgetrs");
+}
+
+#else
+
+template <typename Real>
+DenseLU<Real>::DenseLU() = default;
+
+template <typename Real>
+DenseLU<Real>::~DenseLU() noexcept = default;
+
+template <typename Real>
+DenseLU<Real>::DenseLU(DenseLU&& other) noexcept = default;
+
+template <typename Real>
+DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept = default;
+
+template <typename Real>
+void DenseLU<Real>::release() noexcept {}
+
+template <typename Real>
+void DenseLU<Real>::factorize(
+    tenuon::core::MatrixView<Real> /*matrix*/, const tenuon::core::Stream& /*stream*/) {
+    throw std::runtime_error("DenseLU requires TENUON_ENABLE_CUSOLVER=ON with CUDA");
+}
+
+template <typename Real>
+void DenseLU<Real>::solve(
+    tenuon::core::MatrixView<Real> /*rhs*/, const tenuon::core::Stream& /*stream*/) const {
+    throw std::runtime_error("DenseLU requires TENUON_ENABLE_CUSOLVER=ON with CUDA");
+}
+
+#endif
+
+template class DenseLU<float>;
+template class DenseLU<double>;
+
+}  // namespace tenuon::ops

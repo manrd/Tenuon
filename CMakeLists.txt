@@ -90,9 +90,13 @@ add_library(tenuon::ops ALIAS tenuon_ops)
 target_link_libraries(tenuon_ops INTERFACE tenuon_ops_cpu)
 
 if(TENUON_CUDA_ACTIVE)
-    add_library(tenuon_ops_cuda STATIC
+    set(TENUON_OPS_CUDA_SOURCES
         src/ops/dispatch_cuda.cu
     )
+    if(TENUON_ENABLE_CUSOLVER)
+        list(APPEND TENUON_OPS_CUDA_SOURCES src/ops/dense_lu.cu)
+    endif()
+    add_library(tenuon_ops_cuda STATIC ${TENUON_OPS_CUDA_SOURCES})
     target_link_libraries(tenuon_ops_cuda PUBLIC tenuon_core)
     tenuon_apply_cxx_flags(tenuon_ops_cuda)
     tenuon_apply_cuda_flags(tenuon_ops_cuda ON)
@@ -117,6 +121,7 @@ if(TENUON_BUILD_PYTHON)
         src/python/module.cpp
         src/python/bind_core.cpp
         src/python/bind_ops.cpp
+        src/python/bind_laplace.cpp
     )
     target_link_libraries(_tenuon PRIVATE tenuon_ops)
     tenuon_apply_cxx_flags(_tenuon)
@@ -143,17 +148,23 @@ if(TENUON_BUILD_TESTS)
     tenuon_add_cpp_test(test_core_buffers tests/cpp/test_core_buffers.cu)
     tenuon_add_cpp_test(test_biot_savart tests/cpp/test_biot_savart.cu)
     tenuon_add_cpp_test(test_vec_ops tests/cpp/test_vec_ops.cu)
+    tenuon_add_cpp_test(test_laplace_polygon tests/cpp/test_laplace_polygon.cu)
 endif()
 
 # ---------------------------------------------------------------------------
 # Microbenchmarks
 # ---------------------------------------------------------------------------
 if(TENUON_BUILD_BENCHMARKS)
-    set(BENCH_TRIAD_SRC "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/bench_stream_triad.cu")
-    tenuon_configure_cu_source("${BENCH_TRIAD_SRC}")
+    function(tenuon_add_benchmark bench_name src_rel)
+        set(full_src "${CMAKE_CURRENT_SOURCE_DIR}/${src_rel}")
+        tenuon_configure_cu_source("${full_src}")
+        add_executable(${bench_name} "${full_src}")
+        target_link_libraries(${bench_name} PRIVATE tenuon_ops)
+        tenuon_apply_cxx_flags(${bench_name})
+        tenuon_apply_cuda_flags(${bench_name} OFF)
+    endfunction()
 
-    add_executable(bench_stream_triad "${BENCH_TRIAD_SRC}")
-    target_link_libraries(bench_stream_triad PRIVATE tenuon_ops)
-    tenuon_apply_cxx_flags(bench_stream_triad)
-    tenuon_apply_cuda_flags(bench_stream_triad OFF)
+    tenuon_add_benchmark(bench_stream_triad benchmarks/bench_stream_triad.cu)
+    tenuon_add_benchmark(bench_biot_savart benchmarks/bench_biot_savart.cu)
+    tenuon_add_benchmark(bench_laplace_polygon benchmarks/bench_laplace_polygon.cu)
 endif()
