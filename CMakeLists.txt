@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Build options
-option(TENUON_ENABLE_CUDA "Enable NVIDIA CUDA backend (AUTO if not explicitly OFF)" OFF)
+option(TENUON_ENABLE_CUDA "Enable NVIDIA CUDA backend" OFF)
 option(TENUON_ENABLE_CUSOLVER "Enable optional cuSOLVER dense LU wrapper" OFF)
 option(TENUON_INTERACT_FAST_MATH "Enable --use_fast_math strictly on interact/ops CUDA targets" OFF)
 option(TENUON_PTXAS_VERBOSE "Pass --ptxas-options=-v to nvcc for register/spill auditing" OFF)
@@ -40,7 +40,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerFlags)
 
 # ---------------------------------------------------------------------------
-# tenuon_core library
+# tenuon_core library (strict IEEE-754 always; never uses fast math)
 # ---------------------------------------------------------------------------
 set(TENUON_CORE_SOURCES
     src/core/stream.cu
@@ -73,8 +73,32 @@ if(TENUON_CUDA_ACTIVE)
     endif()
 endif()
 
-# Position-independent code required when linking static libraries into Python extension.
 set_target_properties(tenuon_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# ---------------------------------------------------------------------------
+# tenuon_ops library (CPU + optional CUDA target with per-target fast math)
+# ---------------------------------------------------------------------------
+add_library(tenuon_ops_cpu STATIC
+    src/ops/dispatch_cpu.cpp
+)
+target_link_libraries(tenuon_ops_cpu PUBLIC tenuon_core)
+tenuon_apply_cxx_flags(tenuon_ops_cpu)
+set_target_properties(tenuon_ops_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_library(tenuon_ops INTERFACE)
+add_library(tenuon::ops ALIAS tenuon_ops)
+target_link_libraries(tenuon_ops INTERFACE tenuon_ops_cpu)
+
+if(TENUON_CUDA_ACTIVE)
+    add_library(tenuon_ops_cuda STATIC
+        src/ops/dispatch_cuda.cu
+    )
+    target_link_libraries(tenuon_ops_cuda PUBLIC tenuon_core)
+    tenuon_apply_cxx_flags(tenuon_ops_cuda)
+    tenuon_apply_cuda_flags(tenuon_ops_cuda ON)
+    set_target_properties(tenuon_ops_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(tenuon_ops INTERFACE tenuon_ops_cuda)
+endif()
 
 # ---------------------------------------------------------------------------
 # Python extension (_tenuon via nanobind)
@@ -94,7 +118,7 @@ if(TENUON_BUILD_PYTHON)
         src/python/bind_core.cpp
         src/python/bind_ops.cpp
     )
-    target_link_libraries(_tenuon PRIVATE tenuon_core)
+    target_link_libraries(_tenuon PRIVATE tenuon_ops)
     tenuon_apply_cxx_flags(_tenuon)
 
     install(TARGETS _tenuon LIBRARY DESTINATION tenuon)
@@ -106,14 +130,19 @@ endif()
 if(TENUON_BUILD_TESTS)
     enable_testing()
 
-    set(TEST_CORE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/test_core_buffers.cu")
-    tenuon_configure_cu_source("${TEST_CORE_SRC}")
+    function(tenuon_add_cpp_test test_name src_rel)
+        set(full_src "${CMAKE_CURRENT_SOURCE_DIR}/${src_rel}")
+        tenuon_configure_cu_source("${full_src}")
+        add_executable(${test_name} "${full_src}")
+        target_link_libraries(${test_name} PRIVATE tenuon_ops)
+        tenuon_apply_cxx_flags(${test_name})
+        tenuon_apply_cuda_flags(${test_name} OFF)
+        add_test(NAME ${test_name} COMMAND ${test_name})
+    endfunction()
 
-    add_executable(test_core_buffers "${TEST_CORE_SRC}")
-    target_link_libraries(test_core_buffers PRIVATE tenuon_core)
-    tenuon_apply_cxx_flags(test_core_buffers)
-    tenuon_apply_cuda_flags(test_core_buffers OFF)
-    add_test(NAME test_core_buffers COMMAND test_core_buffers)
+    tenuon_add_cpp_test(test_core_buffers tests/cpp/test_core_buffers.cu)
+    tenuon_add_cpp_test(test_biot_savart tests/cpp/test_biot_savart.cu)
+    tenuon_add_cpp_test(test_vec_ops tests/cpp/test_vec_ops.cu)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -124,7 +153,7 @@ if(TENUON_BUILD_BENCHMARKS)
     tenuon_configure_cu_source("${BENCH_TRIAD_SRC}")
 
     add_executable(bench_stream_triad "${BENCH_TRIAD_SRC}")
-    target_link_libraries(bench_stream_triad PRIVATE tenuon_core)
+    target_link_libraries(bench_stream_triad PRIVATE tenuon_ops)
     tenuon_apply_cxx_flags(bench_stream_triad)
     tenuon_apply_cuda_flags(bench_stream_triad OFF)
 endif()
