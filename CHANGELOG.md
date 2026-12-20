@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+### Added
+
+- `biot_savart_open_polyline_masked_forward` operator for masked 5-part open-polyline Biot-Savart matrix rows and vector sums, with optional intermediate split nodes, continuation chains, and cross-group squared core radii.
+- `biot_savart_open_polyline_vjp` and `biot_savart_2d_proj_vjp` deterministic reverse-mode vector-Jacobian product (VJP) operators with fixed row-block partitions that depend only on target count and ascending block reductions, guaranteeing bitwise identical outputs across CPU thread counts.
+- Runtime-dispatched 4-wide AVX2+FMA3 kernels for masked forward evaluation (straight, split-node, and chained paths), unchained and single-pass chained open-polyline VJPs, and 2-D projected VJPs.
+- Zero-spill CUDA kernels for all three new operators, verified across `sm_75`, `sm_80`, and `sm_89` (`825` audited kernel compilations, `0 bytes` stack/local memory/spill).
+- C++ and Python unit tests covering central finite-difference gradient checks, bitwise thread-count invariance (`1`, `2`, `4` threads), AVX2 vs scalar agreement, and cross-group masking.
+
+### Changed
+
+- Rewrote `biot_savart_2d_proj` AVX2 kernel to use register-resident 4-target quads with templated cross-group branching and static chunk partitioning.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

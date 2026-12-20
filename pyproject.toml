@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "tenuon"
-version = "0.4.0"
+version = "0.5.0"
 description = "Lean C++20, CUDA, and Python compute kernel library for scientific continuum mechanics"
 authors = [
     { name = "Manuel Alejandro Rodriguez Diaz, PhD" }
