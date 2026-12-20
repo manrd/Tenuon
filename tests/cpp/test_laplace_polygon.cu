@@ -402,6 +402,200 @@ void test_closed_sphere_greens_identity() {
     }
 }
 
+void test_pair_system_operator() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+
+    const auto corners_a = build_unit_sphere_triangles(1);  // 80 triangles
+    const Index n_polys = static_cast<Index>(corners_a.size() / 12U);
+    // Build a mirrored/shifted set B.
+    std::vector<double> corners_b = corners_a;
+    for (std::size_t k = 0; k < corners_b.size(); k += 3U) {
+        corners_b[k] += 2.5;
+        corners_b[k + 1U] = -corners_b[k + 1U];
+        corners_b[k + 2U] += 0.3;
+    }
+
+    std::vector<Polygon3DElement<double>> elems_a(static_cast<std::size_t>(n_polys));
+    std::vector<Polygon3DElement<double>> elems_b(static_cast<std::size_t>(n_polys));
+    precompute_polygons_3d_from_corners_cpu<double>(corners_a.data(), n_polys, elems_a.data());
+    precompute_polygons_3d_from_corners_cpu<double>(corners_b.data(), n_polys, elems_b.data());
+
+    const Index n_targets = 41;  // Non-multiple of tile size 32 and 16.
+    std::vector<double> targets(static_cast<std::size_t>(n_targets) * 3U);
+    for (Index i = 0; i < n_targets; ++i) {
+        targets[static_cast<std::size_t>(i) * 3U + 0U] = -1.5 + 0.12 * static_cast<double>(i);
+        targets[static_cast<std::size_t>(i) * 3U + 1U] = std::sin(0.3 * static_cast<double>(i));
+        targets[static_cast<std::size_t>(i) * 3U + 2U] = std::cos(0.2 * static_cast<double>(i));
+    }
+
+    const Index n_cols = 8;  // Exercises both register chunk (<= 6) and tail chunk (> 6).
+    std::vector<double> sigma(static_cast<std::size_t>(n_polys) * static_cast<std::size_t>(n_cols));
+    for (std::size_t i = 0; i < sigma.size(); ++i) {
+        sigma[i] = std::sin(0.17 * static_cast<double>(i)) - 0.25 * std::cos(0.05 * static_cast<double>(i));
+    }
+
+    Stream cpu_st(Backend::Cpu);
+    const std::size_t mat_sz = static_cast<std::size_t>(n_targets) * static_cast<std::size_t>(n_polys);
+    const std::size_t rhs_sz = static_cast<std::size_t>(n_targets) * static_cast<std::size_t>(n_cols);
+    std::vector<double> d_a(mat_sz), s_a(mat_sz), d_b(mat_sz), s_b(mat_sz);
+    laplace_polygon_matrices<double>(
+        {targets.data(), n_targets}, {elems_a.data(), n_polys},
+        PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+        MatrixView<double>::make(d_a.data(), n_targets, n_polys, Layout::RowMajor),
+        MatrixView<double>::make(s_a.data(), n_targets, n_polys, Layout::RowMajor),
+        Backend::Cpu, cpu_st);
+    laplace_polygon_matrices<double>(
+        {targets.data(), n_targets}, {elems_b.data(), n_polys},
+        PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+        MatrixView<double>::make(d_b.data(), n_targets, n_polys, Layout::RowMajor),
+        MatrixView<double>::make(s_b.data(), n_targets, n_polys, Layout::RowMajor),
+        Backend::Cpu, cpu_st);
+
+    const double scales[] = {1.0, -1.0};
+    for (int has_b_i = 0; has_b_i < 2; ++has_b_i) {
+        const bool has_b = (has_b_i == 1);
+        const Polygon3DView<double> pb_view = has_b ? Polygon3DView<double>{elems_b.data(), n_polys} : Polygon3DView<double>{};
+        const int n_scales = has_b ? 2 : 1;
+        for (int si = 0; si < n_scales; ++si) {
+            const double pair_scale = scales[si];
+            std::vector<double> out_d(mat_sz, 0.0);
+            std::vector<double> out_rhs(rhs_sz, 0.0);
+            laplace_polygon_pair_system_cpu<double>(
+                {targets.data(), n_targets}, {elems_a.data(), n_polys}, pb_view,
+                pair_scale, sigma.data(), n_cols,
+                PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+                MatrixView<double>::make(out_d.data(), n_targets, n_polys, Layout::RowMajor),
+                out_rhs.data());
+
+            for (Index i = 0; i < n_targets; ++i) {
+                for (Index j = 0; j < n_polys; ++j) {
+                    const std::size_t idx = static_cast<std::size_t>(i) * n_polys + j;
+                    const double ref_d = d_a[idx] + (has_b ? pair_scale * d_b[idx] : 0.0);
+                    TENUON_TEST_CHECK(std::abs(out_d[idx] - ref_d) < 1e-13 * (1.0 + std::abs(ref_d)));
+                }
+                for (Index c = 0; c < n_cols; ++c) {
+                    double ref_r = 0.0;
+                    for (Index j = 0; j < n_polys; ++j) {
+                        const std::size_t idx = static_cast<std::size_t>(i) * n_polys + j;
+                        const double s_val = s_a[idx] + (has_b ? pair_scale * s_b[idx] : 0.0);
+                        ref_r += s_val * sigma[static_cast<std::size_t>(j) * n_cols + c];
+                    }
+                    const std::size_t ridx = static_cast<std::size_t>(i) * n_cols + c;
+                    TENUON_TEST_CHECK(std::abs(out_rhs[ridx] - ref_r) < 1e-12 * (1.0 + std::abs(ref_r)));
+                }
+            }
+
+            // Double-only and ColMajor FP32 checks.
+            std::vector<float> out_d_col32(mat_sz, 0.0f);
+            laplace_polygon_pair_system_cpu<float>(
+                {targets.data(), n_targets}, {elems_a.data(), n_polys}, pb_view,
+                pair_scale, nullptr, 0,
+                PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+                MatrixView<float>::make(out_d_col32.data(), n_targets, n_polys, Layout::ColMajor),
+                nullptr, 1);
+            for (Index i = 0; i < n_targets; ++i) {
+                for (Index j = 0; j < n_polys; ++j) {
+                    const std::size_t r_idx = static_cast<std::size_t>(i) * n_polys + j;
+                    const std::size_t c_idx = static_cast<std::size_t>(j) * n_targets + i;
+                    TENUON_TEST_CHECK(
+                        std::abs(static_cast<double>(out_d_col32[c_idx]) - out_d[r_idx]) <
+                        1e-6 * (1.0 + std::abs(out_d[r_idx])));
+                }
+            }
+
+            // RHS-only check.
+            std::vector<double> out_rhs_only(rhs_sz, 0.0);
+            laplace_polygon_pair_system_cpu<double>(
+                {targets.data(), n_targets}, {elems_a.data(), n_polys}, pb_view,
+                pair_scale, sigma.data(), n_cols,
+                PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+                MatrixView<double>{},
+                out_rhs_only.data());
+            for (std::size_t k = 0; k < rhs_sz; ++k) {
+                TENUON_TEST_CHECK(std::abs(out_rhs_only[k] - out_rhs[k]) < 1e-13 * (1.0 + std::abs(out_rhs[k])));
+            }
+        }
+    }
+
+    if (has_cuda_backend()) {
+        Stream gpu_st(Backend::Cuda);
+        DeviceBuffer<double> d_ca(corners_a.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_cb(corners_b.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_t(targets.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Polygon3DElement<double>> d_ea(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
+        DeviceBuffer<Polygon3DElement<double>> d_eb(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_sig(sigma.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_out_d(mat_sz, gpu_st, Backend::Cuda);
+        DeviceBuffer<float> d_out_d32(mat_sz, gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_out_r(rhs_sz, gpu_st, Backend::Cuda);
+
+        d_ca.copy_from_host(corners_a.data(), corners_a.size(), gpu_st);
+        d_cb.copy_from_host(corners_b.data(), corners_b.size(), gpu_st);
+        d_t.copy_from_host(targets.data(), targets.size(), gpu_st);
+        d_sig.copy_from_host(sigma.data(), sigma.size(), gpu_st);
+
+#if TENUON_CUDA_ENABLED
+        precompute_polygons_3d_from_corners_cuda<double>(d_ca.data(), n_polys, d_ea.data(), gpu_st);
+        precompute_polygons_3d_from_corners_cuda<double>(d_cb.data(), n_polys, d_eb.data(), gpu_st);
+        for (int has_b_i = 0; has_b_i < 2; ++has_b_i) {
+            const bool has_b = (has_b_i == 1);
+            const Polygon3DView<double> pb_view = has_b ? Polygon3DView<double>{d_eb.data(), n_polys} : Polygon3DView<double>{};
+            const double pair_scale = -1.0;
+
+            std::vector<double> ref_d(mat_sz), ref_r(rhs_sz);
+            const Polygon3DView<double> h_pb = has_b ? Polygon3DView<double>{elems_b.data(), n_polys} : Polygon3DView<double>{};
+            laplace_polygon_pair_system_cpu<double>(
+                {targets.data(), n_targets}, {elems_a.data(), n_polys}, h_pb,
+                pair_scale, sigma.data(), n_cols,
+                PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+                MatrixView<double>::make(ref_d.data(), n_targets, n_polys, Layout::RowMajor),
+                ref_r.data());
+
+            laplace_polygon_pair_system_cuda<double>(
+                {d_t.data(), n_targets}, {d_ea.data(), n_polys}, pb_view,
+                pair_scale, d_sig.data(), n_cols,
+                PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+                MatrixView<double>::make(d_out_d.data(), n_targets, n_polys, Layout::RowMajor),
+                d_out_r.data(), gpu_st);
+            laplace_polygon_pair_system_cuda<float>(
+                {d_t.data(), n_targets}, {d_ea.data(), n_polys}, pb_view,
+                pair_scale, nullptr, 0,
+                PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+                MatrixView<float>::make(d_out_d32.data(), n_targets, n_polys, Layout::ColMajor),
+                nullptr, gpu_st);
+            laplace_polygon_pair_system_cuda<double>(
+                {d_t.data(), n_targets}, {d_ea.data(), n_polys}, pb_view,
+                pair_scale, d_sig.data(), n_cols,
+                PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole,
+                MatrixView<double>{},
+                d_out_r.data(), gpu_st);
+
+            std::vector<double> g_d(mat_sz), g_r(rhs_sz);
+            std::vector<float> g_d32(mat_sz);
+            d_out_d.copy_to_host(g_d.data(), mat_sz, gpu_st);
+            d_out_d32.copy_to_host(g_d32.data(), mat_sz, gpu_st);
+            d_out_r.copy_to_host(g_r.data(), rhs_sz, gpu_st);
+            gpu_st.synchronize();
+
+            for (Index i = 0; i < n_targets; ++i) {
+                for (Index j = 0; j < n_polys; ++j) {
+                    const std::size_t r_idx = static_cast<std::size_t>(i) * n_polys + j;
+                    const std::size_t c_idx = static_cast<std::size_t>(j) * n_targets + i;
+                    TENUON_TEST_CHECK(std::abs(g_d[r_idx] - ref_d[r_idx]) < 1e-12 * (1.0 + std::abs(ref_d[r_idx])));
+                    TENUON_TEST_CHECK(
+                        std::abs(static_cast<double>(g_d32[c_idx]) - ref_d[r_idx]) <
+                        1e-6 * (1.0 + std::abs(ref_d[r_idx])));
+                }
+            }
+            for (std::size_t k = 0; k < rhs_sz; ++k) {
+                TENUON_TEST_CHECK(std::abs(g_r[k] - ref_r[k]) < 1e-12 * (1.0 + std::abs(ref_r[k])));
+            }
+        }
+#endif
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -409,6 +603,7 @@ int main() {
     test_on_plane_jump_limits();
     test_far_field_monotonic_convergence();
     test_closed_sphere_greens_identity();
+    test_pair_system_operator();
     std::cout << "test_laplace_polygon: passed\n";
     return 0;
 }

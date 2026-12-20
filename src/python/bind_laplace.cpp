@@ -190,6 +190,56 @@ void dispatch_laplace_matrices_impl(
     }
 }
 
+template <typename OutReal>
+void dispatch_laplace_pair_system_impl(
+    const nb::ndarray<nb::ro>& targets,
+    const PyPolygon3DGeom& geom_a,
+    const PyPolygon3DGeom* geom_b,
+    double pair_scale,
+    const nb::ndarray<nb::ro>* sigma,
+    tenuon::core::Index n_cols,
+    tenuon::ops::PlaneLimit plane_limit,
+    double far_field_ratio,
+    tenuon::ops::FarFieldMode far_mode,
+    const nb::ndarray<>* out_double,
+    tenuon::core::Layout layout_d,
+    const nb::ndarray<>* out_rhs,
+    const tenuon::core::Stream* stream_ptr,
+    int num_threads) {
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+
+    tenuon::core::ConstVec3AoS<double> t_view{static_cast<const double*>(targets.data()), nt};
+    tenuon::ops::Polygon3DView<double> pa_view{geom_a.storage.data(), geom_a.count};
+    tenuon::ops::Polygon3DView<double> pb_view{};
+    if (geom_b != nullptr) {
+        pb_view = {geom_b->storage.data(), geom_b->count};
+    }
+
+    tenuon::core::MatrixView<OutReal> m_d{};
+    if (out_double != nullptr) {
+        m_d = tenuon::core::MatrixView<OutReal>::make(
+            static_cast<OutReal*>(out_double->data()), nt, geom_a.count, layout_d);
+    }
+    const double* sig_ptr = sigma != nullptr ? static_cast<const double*>(sigma->data()) : nullptr;
+    double* rhs_ptr = out_rhs != nullptr ? static_cast<double*>(out_rhs->data()) : nullptr;
+
+    if (geom_a.backend == tenuon::core::Backend::Cpu) {
+        tenuon::ops::launch_laplace_polygon_pair_system_cpu<OutReal>(
+            t_view, pa_view, pb_view, pair_scale, sig_ptr, n_cols,
+            plane_limit, far_field_ratio, far_mode, m_d, rhs_ptr, num_threads);
+    } else {
+#if TENUON_CUDA_ENABLED
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "laplace_polygon_pair_system");
+        tenuon::ops::launch_laplace_polygon_pair_system_cuda<OutReal>(
+            t_view, pa_view, pb_view, pair_scale, sig_ptr, n_cols,
+            plane_limit, far_field_ratio, far_mode, m_d, rhs_ptr, st);
+#else
+        (void)stream_ptr;
+        throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+    }
+}
+
 }  // namespace
 
 void bind_laplace(nb::module_& m) {
@@ -533,6 +583,121 @@ void bind_laplace(nb::module_& m) {
         nb::arg("far_field_ratio") = 5.0,
         nb::arg("far_field_mode") = "quadrupole",
         nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "laplace_polygon_pair_system_into",
+        [](const nb::ndarray<nb::ro>& targets,
+           const PyPolygon3DGeom& poly_geom_a,
+           const PyPolygon3DGeom* poly_geom_b,
+           double pair_scale,
+           const std::optional<nb::ndarray<nb::ro>>& sigma,
+           const std::string& plane_limit,
+           double far_field_ratio,
+           const std::string& far_field_mode,
+           const std::optional<nb::ndarray<>>& out_double,
+           const std::optional<nb::ndarray<>>& out_rhs,
+           const tenuon::core::Stream* stream,
+           int num_threads) {
+            require_vec3(targets, "targets");
+            tenuon::core::validate_num_threads(num_threads);
+            tenuon::ops::validate_far_field_ratio(far_field_ratio);
+            if (!is_float64(targets.dtype())) {
+                throw nb::value_error("Planar Laplace targets must have dtype float64");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            if (backend != poly_geom_a.backend) {
+                throw nb::value_error("targets and poly_geom_a must reside on the same backend");
+            }
+            if (poly_geom_b != nullptr) {
+                if (poly_geom_b->backend != backend) {
+                    throw nb::value_error("poly_geom_b must reside on the same backend as targets");
+                }
+                if (poly_geom_b->count != poly_geom_a.count) {
+                    throw nb::value_error("poly_geom_b count must match poly_geom_a count");
+                }
+            }
+
+            const nb::ndarray<>* d_ptr = nullptr;
+            auto layout_d = tenuon::core::Layout::RowMajor;
+            nb::dlpack::dtype out_dt{};
+            bool has_double = false;
+            if (out_double.has_value()) {
+                layout_d = require_2d_contiguous_layout(*out_double, "out_double");
+                if (out_double->shape(0) != targets.shape(0) ||
+                    out_double->shape(1) != static_cast<std::size_t>(poly_geom_a.count)) {
+                    throw nb::value_error("out_double must have shape (N_t, N_p)");
+                }
+                if (backend_from_dlpack(*out_double, "out_double") != backend) {
+                    throw nb::value_error("out_double must reside on the same backend as targets");
+                }
+                out_dt = out_double->dtype();
+                if (!is_float64(out_dt) && !is_float32(out_dt)) {
+                    throw nb::value_error("out_double must have dtype float64 or float32");
+                }
+                d_ptr = &(*out_double);
+                has_double = true;
+            }
+
+            const nb::ndarray<nb::ro>* sig_ptr = nullptr;
+            const nb::ndarray<>* rhs_ptr = nullptr;
+            tenuon::core::Index n_cols = 0;
+            if (out_rhs.has_value()) {
+                if (!sigma.has_value()) {
+                    throw nb::value_error("sigma must be provided when out_rhs is requested");
+                }
+                require_c_contiguous(*sigma, "sigma");
+                require_c_contiguous(*out_rhs, "out_rhs");
+                if (!is_float64(sigma->dtype()) || !is_float64(out_rhs->dtype())) {
+                    throw nb::value_error("sigma and out_rhs must have dtype float64");
+                }
+                if (backend_from_dlpack(*sigma, "sigma") != backend ||
+                    backend_from_dlpack(*out_rhs, "out_rhs") != backend) {
+                    throw nb::value_error("sigma and out_rhs must reside on the same backend as targets");
+                }
+                if (sigma->ndim() != 2U ||
+                    sigma->shape(0) != static_cast<std::size_t>(poly_geom_a.count)) {
+                    throw nb::value_error("sigma must have shape (N_p, K)");
+                }
+                if (out_rhs->ndim() != 2U ||
+                    out_rhs->shape(0) != targets.shape(0) ||
+                    out_rhs->shape(1) != sigma->shape(1)) {
+                    throw nb::value_error("out_rhs must have shape (N_t, K)");
+                }
+                n_cols = tenuon::core::checked_index(sigma->shape(1), "sigma.cols");
+                sig_ptr = &(*sigma);
+                rhs_ptr = &(*out_rhs);
+            }
+
+            if (d_ptr == nullptr && rhs_ptr == nullptr) {
+                throw nb::value_error("At least one of out_double or out_rhs must be provided");
+            }
+
+            const auto pl = parse_plane_limit(plane_limit);
+            const auto fm = parse_far_field_mode(far_field_mode);
+
+            nb::gil_scoped_release release;
+            if (!has_double || is_float64(out_dt)) {
+                dispatch_laplace_pair_system_impl<double>(
+                    targets, poly_geom_a, poly_geom_b, pair_scale, sig_ptr, n_cols,
+                    pl, far_field_ratio, fm, d_ptr, layout_d, rhs_ptr, stream, num_threads);
+            } else {
+                dispatch_laplace_pair_system_impl<float>(
+                    targets, poly_geom_a, poly_geom_b, pair_scale, sig_ptr, n_cols,
+                    pl, far_field_ratio, fm, d_ptr, layout_d, rhs_ptr, stream, num_threads);
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("poly_geom_a"),
+        nb::arg("poly_geom_b") = nullptr,
+        nb::arg("pair_scale") = 1.0,
+        nb::arg("sigma") = nb::none(),
+        nb::arg("plane_limit") = "minus_normal",
+        nb::arg("far_field_ratio") = 5.0,
+        nb::arg("far_field_mode") = "quadrupole",
+        nb::arg("out_double") = nb::none(),
+        nb::arg("out_rhs") = nb::none(),
         nb::arg("stream") = nullptr,
         nb::arg("num_threads") = 0);
 }

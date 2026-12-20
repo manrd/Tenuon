@@ -20,6 +20,7 @@ __all__ = [
     "fused_update_vec3",
     "laplace_polygon_eval",
     "laplace_polygon_matrices",
+    "laplace_polygon_pair_system",
     "laplace_polygon_single_matvec",
     "precompute_polygons_3d",
 ]
@@ -744,3 +745,110 @@ def laplace_polygon_single_matvec(
     if out is not None:
         return out
     return out_2d.reshape((nt,)) if is_1d else out_2d
+
+
+def laplace_polygon_pair_system(
+    targets,
+    poly_geom_a: Polygon3DGeom,
+    poly_geom_b: Polygon3DGeom | None = None,
+    pair_scale: float = 1.0,
+    density=None,
+    *,
+    plane_limit: str = "minus_normal",
+    far_field_ratio: float = 5.0,
+    far_field_mode: str = "quadrupole",
+    layout: str = "row_major",
+    out_dtype=None,
+    want_double: bool = True,
+    out_double=None,
+    out_rhs=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate paired double-layer matrix and single-layer RHS in a fused pass.
+
+    Computes ``Phi_D(A) + pair_scale * Phi_D(B)`` and/or
+    ``(Phi_S(A) + pair_scale * Phi_S(B)) @ density`` in float64 arithmetic.
+    When *poly_geom_b* is None, only polygon set A is evaluated.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``, float64.
+    poly_geom_a : Polygon3DGeom
+        Primary precomputed float64 polygon geometry.
+    poly_geom_b : Polygon3DGeom or None, optional
+        Secondary precomputed float64 polygon geometry with matching count.
+    pair_scale : float, default=1.0
+        Scalar multiplier applied to *poly_geom_b* contributions.
+    density : array_like or None, optional
+        Single-layer densities of shape ``(N_p,)`` or ``(N_p, K)``, float64.
+    plane_limit : str, default="minus_normal"
+        On-plane jump limit: ``"minus_normal"``, ``"plus_normal"``, or
+        ``"principal_value"``.
+    far_field_ratio : float, default=5.0
+        Strictly positive far-field distance-to-diameter threshold.
+    far_field_mode : str, default="quadrupole"
+        Multipole order: ``"quadrupole"`` or ``"monopole"``.
+    layout : str, default="row_major"
+        Output matrix layout when allocating *out_double*: ``"row_major"`` or
+        ``"col_major"``.
+    out_dtype : str or dtype or None, optional
+        Output dtype for *out_double* (``"float64"`` or ``"float32"``).
+    want_double : bool, default=True
+        Allocate and return *out_double* when *out_double* is None.
+    out_double : array_like or None, optional
+        Preallocated output matrix of shape ``(N_t, N_p)``.
+    out_rhs : array_like or None, optional
+        Preallocated output RHS of shape ``(N_t,)`` or ``(N_t, K)``, float64.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU OpenMP thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    tuple of (array_like or None, array_like or None)
+        ``(out_double, out_rhs)``.
+    """
+    nt = int(targets.shape[0])
+    np_a = int(poly_geom_a.count)
+    if out_double is None and want_double:
+        if layout not in ("row_major", "col_major"):
+            raise ValueError(f"Unknown layout {layout!r}; expected 'row_major' or 'col_major'.")
+        order = "C" if layout == "row_major" else "F"
+        out_double = _alloc_like(targets, (nt, np_a), order=order, dtype=out_dtype)
+
+    is_1d = False
+    sig_2d = None
+    rhs_2d = None
+    if density is not None:
+        is_1d = len(density.shape) == 1
+        sig_2d = density.reshape((-1, 1)) if is_1d else density
+        ncols = int(sig_2d.shape[1])
+        if out_rhs is None:
+            rhs_2d = _alloc_like(targets, (nt, ncols), dtype="float64")
+        else:
+            rhs_2d = out_rhs.reshape((nt, 1)) if is_1d else out_rhs
+    elif out_rhs is not None:
+        raise ValueError("density must be provided when out_rhs is requested.")
+
+    _tenuon.laplace_polygon_pair_system_into(
+        targets,
+        poly_geom_a,
+        poly_geom_b,
+        float(pair_scale),
+        sig_2d,
+        plane_limit,
+        float(far_field_ratio),
+        far_field_mode,
+        out_double,
+        rhs_2d,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    if out_rhs is None and rhs_2d is not None and is_1d:
+        out_rhs_ret = rhs_2d.reshape((nt,))
+    else:
+        out_rhs_ret = out_rhs if out_rhs is not None else rhs_2d
+    return out_double, out_rhs_ret

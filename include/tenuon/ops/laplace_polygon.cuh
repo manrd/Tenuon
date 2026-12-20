@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/device_buffer.hpp"
@@ -58,6 +59,9 @@ enum class FarFieldMode : std::uint8_t {
 
 /// Shared-memory tile size for Polygon3DElement<double> (~440 B each -> ~14 KB/block).
 inline constexpr int kPolygonTileSize = 32;
+
+/// Shared-memory tile size for paired Polygon3DElement<double> arrays (2 x 16 x 440 B -> ~14 KB/block).
+inline constexpr int kPolygonPairTileSize = 16;
 
 /// Self-contained precomputed planar polygon geometry element (POD, GPU/CPU friendly).
 template <typename Real>
@@ -598,6 +602,64 @@ template <typename Real>
     return M::inv_4pi() * (sum_edge + z_loc * omega_pos);
 }
 
+/// Evaluate unit-density double-layer potential Phi_D only (skips edge logarithms).
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real eval_laplace_polygon_double_potential(
+    const tenuon::core::Vec3<Real>& xp,
+    const Polygon3DElement<Real>& poly,
+    PlaneLimit plane_limit,
+    Real far_field_ratio,
+    FarFieldMode far_mode) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+
+    const V3 r_far_vec = xp - poly.far_center;
+    const Real r_far_sq = tenuon::core::dot(r_far_vec, r_far_vec);
+    const Real far_thresh = far_field_ratio * poly.diameter;
+    if (M::isfinite(far_field_ratio) && r_far_sq > far_thresh * far_thresh) {
+        const Real r = M::max(M::sqrt(r_far_sq), M::eps_floor());
+        const Real inv_r2 = Real(1) / (r * r);
+        const Real r3 = r * r * r;
+        const Real z_far = tenuon::core::dot(r_far_vec, poly.normal);
+
+        if (far_mode == FarFieldMode::Quadrupole) {
+            const Real x_far = tenuon::core::dot(r_far_vec, poly.e1);
+            const Real y_far = tenuon::core::dot(r_far_vec, poly.e2);
+            const Real a =
+                poly.q_xx * x_far * x_far +
+                Real(2) * poly.q_xy * x_far * y_far +
+                poly.q_yy * y_far * y_far;
+            const Real q = poly.q_xx + poly.q_yy;
+            const Real f_d = (Real(1.5) * q - Real(7.5) * a * inv_r2) * inv_r2 / r3;
+            return M::inv_4pi() * z_far * (f_d - poly.area / r3);
+        }
+        return -M::inv_4pi() * (poly.area * z_far / r3);
+    }
+
+    const V3 rel = xp - poly.origin;
+    const Real x_loc = tenuon::core::dot(rel, poly.e1);
+    const Real y_loc = tenuon::core::dot(rel, poly.e2);
+    const Real z_loc = tenuon::core::dot(rel, poly.normal);
+    const Real z2 = z_loc * z_loc;
+
+    const Real dx0 = x_loc - poly.x_loc[0];
+    const Real dy0 = y_loc - poly.y_loc[0];
+    const Real dx1 = x_loc - poly.x_loc[1];
+    const Real dy1 = y_loc - poly.y_loc[1];
+    const Real dx2 = x_loc - poly.x_loc[2];
+    const Real dy2 = y_loc - poly.y_loc[2];
+    const Real dx3 = x_loc - poly.x_loc[3];
+    const Real dy3 = y_loc - poly.y_loc[3];
+    const Real r0 = M::sqrt(dx0 * dx0 + dy0 * dy0 + z2);
+    const Real r1 = M::sqrt(dx1 * dx1 + dy1 * dy1 + z2);
+    const Real r2 = M::sqrt(dx2 * dx2 + dy2 * dy2 + z2);
+    const Real r3 = M::sqrt(dx3 * dx3 + dy3 * dy3 + z2);
+
+    const Real omega_pos = detail::polygon_solid_angle_pos(
+        x_loc, y_loc, z_loc, poly, r0, r1, r2, r3, plane_limit);
+    return -M::inv_4pi() * omega_pos;
+}
+
 /// Evaluate unit-density double-layer and single-layer potentials (Phi_D, Phi_S) in a single pass.
 template <typename Real>
 TENUON_HD TENUON_FORCEINLINE void eval_laplace_polygon_potentials(
@@ -984,6 +1046,279 @@ inline void laplace_polygon_single_matvec_cpu(
     }
 }
 
+namespace detail {
+
+template <bool WANT_DOUBLE, bool WANT_RHS>
+TENUON_HD TENUON_FORCEINLINE void eval_polygon_pair_entry(
+    const tenuon::core::Vec3<double>& xp,
+    const Polygon3DElement<double>& poly_a,
+    const Polygon3DElement<double>* poly_b,
+    double pair_scale,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double& phi_d,
+    double& phi_s) noexcept {
+    if constexpr (WANT_DOUBLE && WANT_RHS) {
+        eval_laplace_polygon_potentials<double>(
+            xp, poly_a, plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
+        if (poly_b != nullptr) {
+            double pd_b = 0.0;
+            double ps_b = 0.0;
+            eval_laplace_polygon_potentials<double>(
+                xp, *poly_b, plane_limit, far_field_ratio, far_mode, pd_b, ps_b);
+            phi_d += pair_scale * pd_b;
+            phi_s += pair_scale * ps_b;
+        }
+    } else if constexpr (WANT_DOUBLE) {
+        phi_d = eval_laplace_polygon_double_potential<double>(
+            xp, poly_a, plane_limit, far_field_ratio, far_mode);
+        if (poly_b != nullptr) {
+            phi_d += pair_scale * eval_laplace_polygon_double_potential<double>(
+                xp, *poly_b, plane_limit, far_field_ratio, far_mode);
+        }
+        phi_s = 0.0;
+    } else if constexpr (WANT_RHS) {
+        phi_s = eval_laplace_polygon_single_potential<double>(
+            xp, poly_a, plane_limit, far_field_ratio, far_mode);
+        if (poly_b != nullptr) {
+            phi_s += pair_scale * eval_laplace_polygon_single_potential<double>(
+                xp, *poly_b, plane_limit, far_field_ratio, far_mode);
+        }
+        phi_d = 0.0;
+    }
+}
+
+inline void validate_pair_system_args(
+    tenuon::core::Index nt,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    const double* sigma,
+    tenuon::core::Index n_cols,
+    double far_field_ratio,
+    bool want_double,
+    tenuon::core::Index out_d_rows,
+    tenuon::core::Index out_d_cols,
+    const double* out_rhs,
+    bool& has_b,
+    bool& want_rhs) {
+    validate_far_field_ratio(far_field_ratio);
+    if (polys_b.elems == nullptr && polys_b.size != 0) {
+        throw std::invalid_argument("polys_b has null data with non-zero size");
+    }
+    has_b = (polys_b.elems != nullptr && polys_b.size > 0);
+    if (has_b && polys_b.size != polys_a.size) {
+        throw std::invalid_argument("polys_b size must match polys_a size");
+    }
+    if (polys_b.elems != nullptr && polys_b.size == 0 && polys_a.size != 0) {
+        throw std::invalid_argument("polys_b size must match polys_a size");
+    }
+    if (out_rhs != nullptr && (sigma == nullptr || n_cols <= 0)) {
+        throw std::invalid_argument("out_rhs requires non-null sigma with n_cols > 0");
+    }
+    want_rhs = (out_rhs != nullptr && sigma != nullptr && n_cols > 0);
+    if (want_double && (out_d_rows != nt || out_d_cols != polys_a.size)) {
+        throw std::invalid_argument("out_double shape must be (N_t, N_p)");
+    }
+}
+
+template <typename OutReal, bool HAS_B, bool WANT_DOUBLE, bool WANT_RHS>
+void laplace_polygon_pair_system_cpu_impl(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* TENUON_RESTRICT sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* TENUON_RESTRICT out_rhs,
+    int num_threads) {
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index np = polys_a.size;
+    (void)polys_b;
+    (void)pair_scale;
+    (void)sigma;
+    (void)out_double;
+    (void)out_rhs;
+    constexpr tenuon::core::Index kTargetTile = 32;
+    constexpr tenuon::core::Index kRegCols = 6;
+    const tenuon::core::Index n_tiles = (nt + kTargetTile - 1) / kTargetTile;
+    const std::size_t col_stride =
+        (out_double.layout == tenuon::core::Layout::ColMajor)
+            ? 1U
+            : static_cast<std::size_t>(out_double.ld);
+    const bool use_reg_acc = WANT_RHS && (n_cols <= kRegCols);
+
+    auto run_tile = [&](tenuon::core::Index tile_idx) {
+        const tenuon::core::Index i_base = tile_idx * kTargetTile;
+        const tenuon::core::Index tile_len =
+            (i_base + kTargetTile <= nt) ? kTargetTile : (nt - i_base);
+
+        tenuon::core::Vec3<double> xp_tile[kTargetTile];
+        for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+            xp_tile[k] = targets.load(i_base + k);
+        }
+
+        [[maybe_unused]] double acc[kTargetTile][kRegCols];
+        if constexpr (WANT_RHS) {
+            if (use_reg_acc) {
+                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                    for (tenuon::core::Index c = 0; c < n_cols; ++c) {
+                        acc[k][c] = 0.0;
+                    }
+                }
+            } else {
+                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                    double* row_out = out_rhs +
+                        static_cast<std::size_t>(i_base + k) * static_cast<std::size_t>(n_cols);
+                    for (tenuon::core::Index c = 0; c < n_cols; ++c) {
+                        row_out[c] = 0.0;
+                    }
+                }
+            }
+        }
+
+        for (tenuon::core::Index j = 0; j < np; ++j) {
+            const Polygon3DElement<double>& poly_a = polys_a.elems[j];
+            const Polygon3DElement<double>* poly_b_ptr = HAS_B ? &polys_b.elems[j] : nullptr;
+            [[maybe_unused]] OutReal* out_d_base = WANT_DOUBLE
+                ? (out_double.ptr + out_double.offset(i_base, j))
+                : nullptr;
+            [[maybe_unused]] const double* sig_j = WANT_RHS
+                ? (sigma + static_cast<std::size_t>(j) * static_cast<std::size_t>(n_cols))
+                : nullptr;
+
+            [[maybe_unused]] double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0;
+            if constexpr (WANT_RHS) {
+                if (use_reg_acc) {
+                    if (n_cols > 0) s0 = sig_j[0];
+                    if (n_cols > 1) s1 = sig_j[1];
+                    if (n_cols > 2) s2 = sig_j[2];
+                    if (n_cols > 3) s3 = sig_j[3];
+                    if (n_cols > 4) s4 = sig_j[4];
+                    if (n_cols > 5) s5 = sig_j[5];
+                }
+            }
+
+            for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                double phi_d = 0.0;
+                double phi_s = 0.0;
+                eval_polygon_pair_entry<WANT_DOUBLE, WANT_RHS>(
+                    xp_tile[k], poly_a, poly_b_ptr, pair_scale,
+                    plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
+
+                if constexpr (WANT_DOUBLE) {
+                    out_d_base[static_cast<std::size_t>(k) * col_stride] =
+                        static_cast<OutReal>(phi_d);
+                }
+                if constexpr (WANT_RHS) {
+                    if (use_reg_acc) {
+                        if (n_cols > 0) acc[k][0] += phi_s * s0;
+                        if (n_cols > 1) acc[k][1] += phi_s * s1;
+                        if (n_cols > 2) acc[k][2] += phi_s * s2;
+                        if (n_cols > 3) acc[k][3] += phi_s * s3;
+                        if (n_cols > 4) acc[k][4] += phi_s * s4;
+                        if (n_cols > 5) acc[k][5] += phi_s * s5;
+                    } else {
+                        double* row_out = out_rhs +
+                            static_cast<std::size_t>(i_base + k) * static_cast<std::size_t>(n_cols);
+                        for (tenuon::core::Index c = 0; c < n_cols; ++c) {
+                            row_out[c] += phi_s * sig_j[c];
+                        }
+                    }
+                }
+            }
+        }
+
+        if constexpr (WANT_RHS) {
+            if (use_reg_acc) {
+                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                    double* row_out = out_rhs +
+                        static_cast<std::size_t>(i_base + k) * static_cast<std::size_t>(n_cols);
+                    for (tenuon::core::Index c = 0; c < n_cols; ++c) {
+                        row_out[c] = acc[k][c];
+                    }
+                }
+            }
+        }
+    };
+
+    if (num_threads == 1) {
+        for (tenuon::core::Index t = 0; t < n_tiles; ++t) {
+            run_tile(t);
+        }
+    } else if (num_threads > 1) {
+        #pragma omp parallel for num_threads(num_threads) schedule(guided)
+        for (tenuon::core::Index t = 0; t < n_tiles; ++t) {
+            run_tile(t);
+        }
+    } else {
+        #pragma omp parallel for schedule(guided)
+        for (tenuon::core::Index t = 0; t < n_tiles; ++t) {
+            run_tile(t);
+        }
+    }
+}
+
+}  // namespace detail
+
+/// Fused cache-tiled CPU evaluation of paired double-layer matrix and single-layer RHS:
+///   out_double = Phi_D(A) + pair_scale * Phi_D(B)
+///   out_rhs    = (Phi_S(A) + pair_scale * Phi_S(B)) @ sigma
+/// Either output may be omitted (null pointer). When polys_b is empty, only set A is evaluated.
+template <typename OutReal>
+void laplace_polygon_pair_system_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* TENUON_RESTRICT sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* TENUON_RESTRICT out_rhs,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    const bool want_double = (out_double.ptr != nullptr);
+    bool has_b = false;
+    bool want_rhs = false;
+    detail::validate_pair_system_args(
+        targets.size, polys_a, polys_b, sigma, n_cols, far_field_ratio,
+        want_double, out_double.rows, out_double.cols, out_rhs, has_b, want_rhs);
+
+    if (targets.size <= 0 || polys_a.size <= 0 || (!want_double && !want_rhs)) {
+        return;
+    }
+
+    auto dispatch = [&](auto tag_b) {
+        constexpr bool kHasB = decltype(tag_b)::value;
+        if (want_double && want_rhs) {
+            detail::laplace_polygon_pair_system_cpu_impl<OutReal, kHasB, true, true>(
+                targets, polys_a, polys_b, pair_scale, sigma, n_cols,
+                plane_limit, far_field_ratio, far_mode, out_double, out_rhs, num_threads);
+        } else if (want_double) {
+            detail::laplace_polygon_pair_system_cpu_impl<OutReal, kHasB, true, false>(
+                targets, polys_a, polys_b, pair_scale, sigma, n_cols,
+                plane_limit, far_field_ratio, far_mode, out_double, out_rhs, num_threads);
+        } else {
+            detail::laplace_polygon_pair_system_cpu_impl<OutReal, kHasB, false, true>(
+                targets, polys_a, polys_b, pair_scale, sigma, n_cols,
+                plane_limit, far_field_ratio, far_mode, out_double, out_rhs, num_threads);
+        }
+    };
+
+    if (has_b) {
+        dispatch(std::true_type{});
+    } else {
+        dispatch(std::false_type{});
+    }
+}
+
 #if TENUON_CUDA_DEVICE_COMPILATION
 namespace detail {
 
@@ -1083,6 +1418,297 @@ inline void laplace_polygon_single_matvec_cuda(
     detail::laplace_polygon_single_matvec_tiled_kernel<kBlock, kPolygonTileSize, kRegCols>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out);
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+namespace detail {
+
+/// Shared-memory tiled pair-system kernel for single set A (no set B).
+/// Uses kPolygonTileSize (32) elements (~14 KB smem) and register-resident 6-column chunks.
+template <typename OutReal, int BLOCK_SIZE, int TILE_SIZE, int MAX_REG_COLS, bool WANT_DOUBLE, bool WANT_RHS>
+__global__ void laplace_polygon_pair_system_single_tiled_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    const double* TENUON_RESTRICT sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* TENUON_RESTRICT out_rhs) {
+    __shared__ Polygon3DElement<double> sh_a[TILE_SIZE];
+
+    (void)sigma;
+    (void)out_double;
+    (void)out_rhs;
+
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index np = polys_a.size;
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x * BLOCK_SIZE + threadIdx.x);
+    const bool valid_i = (i < nt);
+    tenuon::core::Vec3<double> xp = tenuon::core::Vec3<double>::zero();
+    if (valid_i) {
+        xp = targets.load(i);
+    }
+
+    const tenuon::core::Index col_limit = WANT_RHS ? n_cols : 1;
+    for (tenuon::core::Index col_base = 0; col_base < col_limit; col_base += MAX_REG_COLS) {
+        [[maybe_unused]] const tenuon::core::Index col_chunk =
+            WANT_RHS ? ((col_base + MAX_REG_COLS <= n_cols) ? MAX_REG_COLS : (n_cols - col_base)) : 0;
+        const bool write_double = WANT_DOUBLE && (col_base == 0);
+        [[maybe_unused]] double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0, acc4 = 0.0, acc5 = 0.0;
+
+        for (tenuon::core::Index tile = 0; tile < np; tile += TILE_SIZE) {
+            for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE; load_idx += BLOCK_SIZE) {
+                const tenuon::core::Index pj = tile + static_cast<tenuon::core::Index>(load_idx);
+                if (pj < np) {
+                    sh_a[load_idx] = polys_a.elems[pj];
+                }
+            }
+            __syncthreads();
+
+            const tenuon::core::Index tile_len =
+                (tile + TILE_SIZE <= np) ? TILE_SIZE : (np - tile);
+            if (valid_i) {
+                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                    const Polygon3DElement<double>& poly_a = sh_a[k];
+                    [[maybe_unused]] double phi_d = 0.0;
+                    [[maybe_unused]] double phi_s = 0.0;
+                    if constexpr (WANT_DOUBLE) {
+                        if (write_double) {
+                            eval_polygon_pair_entry<WANT_DOUBLE, WANT_RHS>(
+                                xp, poly_a, nullptr, 0.0, plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
+                            out_double.at(i, tile + k) = static_cast<OutReal>(phi_d);
+                        } else if constexpr (WANT_RHS) {
+                            phi_s = eval_laplace_polygon_single_potential<double>(
+                                xp, poly_a, plane_limit, far_field_ratio, far_mode);
+                        }
+                    } else if constexpr (WANT_RHS) {
+                        (void)write_double;
+                        phi_s = eval_laplace_polygon_single_potential<double>(
+                            xp, poly_a, plane_limit, far_field_ratio, far_mode);
+                    }
+                    if constexpr (WANT_RHS) {
+                        const double* sig_j = sigma +
+                            static_cast<std::size_t>(tile + k) * static_cast<std::size_t>(n_cols) +
+                            static_cast<std::size_t>(col_base);
+                        if (col_chunk > 0) acc0 += phi_s * sig_j[0];
+                        if (col_chunk > 1) acc1 += phi_s * sig_j[1];
+                        if (col_chunk > 2) acc2 += phi_s * sig_j[2];
+                        if (col_chunk > 3) acc3 += phi_s * sig_j[3];
+                        if (col_chunk > 4) acc4 += phi_s * sig_j[4];
+                        if (col_chunk > 5) acc5 += phi_s * sig_j[5];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if constexpr (WANT_RHS) {
+            if (valid_i) {
+                double* row_out = out_rhs +
+                    static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols) +
+                    static_cast<std::size_t>(col_base);
+                if (col_chunk > 0) row_out[0] = acc0;
+                if (col_chunk > 1) row_out[1] = acc1;
+                if (col_chunk > 2) row_out[2] = acc2;
+                if (col_chunk > 3) row_out[3] = acc3;
+                if (col_chunk > 4) row_out[4] = acc4;
+                if (col_chunk > 5) row_out[5] = acc5;
+            }
+        }
+    }
+}
+
+/// Shared-memory tiled pair-system kernel for paired sets (A, B).
+/// Uses kPolygonPairTileSize (16) elements per array (~14 KB total smem).
+template <typename OutReal, int BLOCK_SIZE, int TILE_SIZE, int MAX_REG_COLS, bool WANT_DOUBLE, bool WANT_RHS>
+__global__ void laplace_polygon_pair_system_dual_tiled_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* TENUON_RESTRICT sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* TENUON_RESTRICT out_rhs) {
+    __shared__ Polygon3DElement<double> sh_a[TILE_SIZE];
+    __shared__ Polygon3DElement<double> sh_b[TILE_SIZE];
+
+    (void)sigma;
+    (void)out_double;
+    (void)out_rhs;
+
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index np = polys_a.size;
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x * BLOCK_SIZE + threadIdx.x);
+    const bool valid_i = (i < nt);
+    tenuon::core::Vec3<double> xp = tenuon::core::Vec3<double>::zero();
+    if (valid_i) {
+        xp = targets.load(i);
+    }
+
+    const tenuon::core::Index col_limit = WANT_RHS ? n_cols : 1;
+    for (tenuon::core::Index col_base = 0; col_base < col_limit; col_base += MAX_REG_COLS) {
+        [[maybe_unused]] const tenuon::core::Index col_chunk =
+            WANT_RHS ? ((col_base + MAX_REG_COLS <= n_cols) ? MAX_REG_COLS : (n_cols - col_base)) : 0;
+        const bool write_double = WANT_DOUBLE && (col_base == 0);
+        [[maybe_unused]] double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0, acc4 = 0.0, acc5 = 0.0;
+
+        for (tenuon::core::Index tile = 0; tile < np; tile += TILE_SIZE) {
+            for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE; load_idx += BLOCK_SIZE) {
+                const tenuon::core::Index pj = tile + static_cast<tenuon::core::Index>(load_idx);
+                if (pj < np) {
+                    sh_a[load_idx] = polys_a.elems[pj];
+                    sh_b[load_idx] = polys_b.elems[pj];
+                }
+            }
+            __syncthreads();
+
+            const tenuon::core::Index tile_len =
+                (tile + TILE_SIZE <= np) ? TILE_SIZE : (np - tile);
+            if (valid_i) {
+                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                    [[maybe_unused]] double phi_d = 0.0;
+                    [[maybe_unused]] double phi_s = 0.0;
+                    // Evaluate A and B in a 2-step loop to avoid doubling inlined PTX register pressure.
+                    #pragma unroll 1
+                    for (int side = 0; side < 2; ++side) {
+                        const Polygon3DElement<double>& poly = (side == 0) ? sh_a[k] : sh_b[k];
+                        const double w = (side == 0) ? 1.0 : pair_scale;
+                        if constexpr (WANT_DOUBLE) {
+                            if (write_double) {
+                                double pd_side = 0.0;
+                                double ps_side = 0.0;
+                                if constexpr (WANT_RHS) {
+                                    eval_laplace_polygon_potentials<double>(
+                                        xp, poly, plane_limit, far_field_ratio, far_mode, pd_side, ps_side);
+                                    phi_s += w * ps_side;
+                                } else {
+                                    pd_side = eval_laplace_polygon_double_potential<double>(
+                                        xp, poly, plane_limit, far_field_ratio, far_mode);
+                                }
+                                phi_d += w * pd_side;
+                            } else if constexpr (WANT_RHS) {
+                                phi_s += w * eval_laplace_polygon_single_potential<double>(
+                                    xp, poly, plane_limit, far_field_ratio, far_mode);
+                            }
+                        } else if constexpr (WANT_RHS) {
+                            (void)write_double;
+                            phi_s += w * eval_laplace_polygon_single_potential<double>(
+                                xp, poly, plane_limit, far_field_ratio, far_mode);
+                        }
+                    }
+                    if constexpr (WANT_DOUBLE) {
+                        if (write_double) {
+                            out_double.at(i, tile + k) = static_cast<OutReal>(phi_d);
+                        }
+                    }
+                    if constexpr (WANT_RHS) {
+                        const double* sig_j = sigma +
+                            static_cast<std::size_t>(tile + k) * static_cast<std::size_t>(n_cols) +
+                            static_cast<std::size_t>(col_base);
+                        if (col_chunk > 0) acc0 += phi_s * sig_j[0];
+                        if (col_chunk > 1) acc1 += phi_s * sig_j[1];
+                        if (col_chunk > 2) acc2 += phi_s * sig_j[2];
+                        if (col_chunk > 3) acc3 += phi_s * sig_j[3];
+                        if (col_chunk > 4) acc4 += phi_s * sig_j[4];
+                        if (col_chunk > 5) acc5 += phi_s * sig_j[5];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if constexpr (WANT_RHS) {
+            if (valid_i) {
+                double* row_out = out_rhs +
+                    static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols) +
+                    static_cast<std::size_t>(col_base);
+                if (col_chunk > 0) row_out[0] = acc0;
+                if (col_chunk > 1) row_out[1] = acc1;
+                if (col_chunk > 2) row_out[2] = acc2;
+                if (col_chunk > 3) row_out[3] = acc3;
+                if (col_chunk > 4) row_out[4] = acc4;
+                if (col_chunk > 5) row_out[5] = acc5;
+            }
+        }
+    }
+}
+
+}  // namespace detail
+
+/// Fused shared-memory tiled CUDA evaluation of paired double-layer matrix and single-layer RHS.
+template <typename OutReal>
+void laplace_polygon_pair_system_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* TENUON_RESTRICT sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* TENUON_RESTRICT out_rhs,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "laplace_polygon_pair_system_cuda");
+    const bool want_double = (out_double.ptr != nullptr);
+    bool has_b = false;
+    bool want_rhs = false;
+    detail::validate_pair_system_args(
+        targets.size, polys_a, polys_b, sigma, n_cols, far_field_ratio,
+        want_double, out_double.rows, out_double.cols, out_rhs, has_b, want_rhs);
+
+    if (targets.size <= 0 || polys_a.size <= 0 || (!want_double && !want_rhs)) {
+        return;
+    }
+
+    constexpr int kBlock = 128;
+    constexpr int kRegCols = 6;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+
+    auto launch_single = [&](auto wd_tag, auto wr_tag) {
+        constexpr bool WD = decltype(wd_tag)::value;
+        constexpr bool WR = decltype(wr_tag)::value;
+        detail::laplace_polygon_pair_system_single_tiled_kernel<
+            OutReal, kBlock, kPolygonTileSize, kRegCols, WD, WR>
+            <<<grid, kBlock, 0, stream.native_handle()>>>(
+                targets, polys_a, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out_double, out_rhs);
+    };
+    auto launch_dual = [&](auto wd_tag, auto wr_tag) {
+        constexpr bool WD = decltype(wd_tag)::value;
+        constexpr bool WR = decltype(wr_tag)::value;
+        detail::laplace_polygon_pair_system_dual_tiled_kernel<
+            OutReal, kBlock, kPolygonPairTileSize, kRegCols, WD, WR>
+            <<<grid, kBlock, 0, stream.native_handle()>>>(
+                targets, polys_a, polys_b, pair_scale, sigma, n_cols,
+                plane_limit, far_field_ratio, far_mode, out_double, out_rhs);
+    };
+
+    if (!has_b) {
+        if (want_double && want_rhs) {
+            launch_single(std::true_type{}, std::true_type{});
+        } else if (want_double) {
+            launch_single(std::true_type{}, std::false_type{});
+        } else {
+            launch_single(std::false_type{}, std::true_type{});
+        }
+    } else {
+        if (want_double && want_rhs) {
+            launch_dual(std::true_type{}, std::true_type{});
+        } else if (want_double) {
+            launch_dual(std::true_type{}, std::false_type{});
+        } else {
+            launch_dual(std::false_type{}, std::true_type{});
+        }
+    }
     TENUON_CUDA_CHECK(cudaGetLastError());
 }
 #endif

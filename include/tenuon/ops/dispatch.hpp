@@ -112,6 +112,21 @@ void launch_laplace_polygon_single_matvec_cpu(
     double* out,
     int num_threads = 0);
 
+template <typename OutReal>
+void launch_laplace_polygon_pair_system_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* out_rhs,
+    int num_threads = 0);
+
 #if TENUON_CUDA_ENABLED
 // ---------------------------------------------------------------------------
 // Biot-Savart and vec_ops CUDA entry points
@@ -219,6 +234,21 @@ void launch_laplace_polygon_single_matvec_cuda(
     double far_field_ratio,
     FarFieldMode far_mode,
     double* out,
+    const tenuon::core::Stream& stream);
+
+template <typename OutReal>
+void launch_laplace_polygon_pair_system_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* out_rhs,
     const tenuon::core::Stream& stream);
 #endif
 

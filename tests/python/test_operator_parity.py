@@ -292,25 +292,39 @@ def test_laplace_cuda_parity_torch():
         pytest.skip("No CUDA GPU available")
 
     corners_np = _build_unit_icosphere_triangles(subdivisions=1)
+    corners_b_np = corners_np.copy()
+    corners_b_np[:, :, 0] += 2.2
+    corners_b_np[:, :, 1] *= -1.0
     targets_np = np.array([[0.1, -0.2, 0.05], [3.0, -1.5, 0.8]], dtype=np.float64)
     sigma_np = np.linspace(-1.0, 1.0, corners_np.shape[0] * 6, dtype=np.float64).reshape(-1, 6)
 
     geom_cpu = ops.precompute_polygons_3d(corners_np)
+    geom_b_cpu = ops.precompute_polygons_3d(corners_b_np)
     d_cpu, s_cpu = ops.laplace_polygon_matrices(targets_np, geom_cpu)
     rhs_cpu = ops.laplace_polygon_single_matvec(targets_np, geom_cpu, sigma_np)
+    pair_d_cpu, pair_r_cpu = ops.laplace_polygon_pair_system(
+        targets_np, geom_cpu, geom_b_cpu, -1.0, sigma_np
+    )
 
     corners_gpu = torch.as_tensor(corners_np, device="cuda")
+    corners_b_gpu = torch.as_tensor(corners_b_np, device="cuda")
     targets_gpu = torch.as_tensor(targets_np, device="cuda")
     sigma_gpu = torch.as_tensor(sigma_np, device="cuda")
 
     geom_gpu = ops.precompute_polygons_3d(corners_gpu)
+    geom_b_gpu = ops.precompute_polygons_3d(corners_b_gpu)
     d_gpu, s_gpu = ops.laplace_polygon_matrices(targets_gpu, geom_gpu)
     rhs_gpu = ops.laplace_polygon_single_matvec(targets_gpu, geom_gpu, sigma_gpu)
+    pair_d_gpu, pair_r_gpu = ops.laplace_polygon_pair_system(
+        targets_gpu, geom_gpu, geom_b_gpu, -1.0, sigma_gpu
+    )
     torch.cuda.synchronize()
 
     assert np.allclose(d_gpu.cpu().numpy(), d_cpu, rtol=1e-12, atol=1e-13)
     assert np.allclose(s_gpu.cpu().numpy(), s_cpu, rtol=1e-12, atol=1e-13)
     assert np.allclose(rhs_gpu.cpu().numpy(), rhs_cpu, rtol=1e-12, atol=1e-13)
+    assert np.allclose(pair_d_gpu.cpu().numpy(), pair_d_cpu, rtol=1e-12, atol=1e-13)
+    assert np.allclose(pair_r_gpu.cpu().numpy(), pair_r_cpu, rtol=1e-12, atol=1e-13)
 
 
 def test_laplace_readonly_inputs_and_num_threads():
@@ -336,3 +350,111 @@ def test_laplace_readonly_inputs_and_num_threads():
 
     with pytest.raises(ValueError, match="num_threads"):
         ops.laplace_polygon_matrices(targets, geom_def, num_threads=-1)
+
+
+def test_laplace_polygon_pair_system_standalone():
+    corners_a = _build_unit_icosphere_triangles(subdivisions=1)
+    corners_b = corners_a.copy()
+    corners_b[:, :, 0] += 2.2
+    corners_b[:, :, 1] *= -1.0
+    targets = np.array(
+        [[0.1, -0.2, 0.05], [2.2, 0.1, 0.0], [3.0, -1.5, 0.8], [0.5, 0.2, -0.4]],
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(123)
+    sigma_8 = rng.normal(size=(corners_a.shape[0], 8))
+    sigma_1 = rng.normal(size=(corners_a.shape[0],))
+    for arr in (corners_a, corners_b, targets, sigma_8, sigma_1):
+        arr.setflags(write=False)
+
+    geom_a = ops.precompute_polygons_3d(corners_a)
+    geom_b = ops.precompute_polygons_3d(corners_b)
+    d_a, s_a = ops.laplace_polygon_matrices(targets, geom_a)
+    d_b, s_b = ops.laplace_polygon_matrices(targets, geom_b)
+
+    for scale in (1.0, -1.0):
+        c_pair, r_pair = ops.laplace_polygon_pair_system(
+            targets, geom_a, geom_b, scale, sigma_8, num_threads=1
+        )
+        assert np.allclose(c_pair, d_a + scale * d_b, rtol=1e-13, atol=1e-14)
+        assert np.allclose(r_pair, (s_a + scale * s_b) @ sigma_8, rtol=1e-12, atol=1e-13)
+
+        c_only, r_none = ops.laplace_polygon_pair_system(
+            targets, geom_a, geom_b, scale, None, layout="col_major", out_dtype="float32"
+        )
+        assert r_none is None
+        assert c_only.flags["F_CONTIGUOUS"]
+        assert c_only.dtype == np.float32
+        assert np.allclose(c_only, (d_a + scale * d_b).astype(np.float32), rtol=1e-6, atol=1e-7)
+
+        c_none, r_only = ops.laplace_polygon_pair_system(
+            targets, geom_a, geom_b, scale, sigma_1, want_double=False
+        )
+        assert c_none is None
+        assert r_only.shape == (targets.shape[0],)
+        assert np.allclose(r_only, (s_a + scale * s_b) @ sigma_1, rtol=1e-13, atol=1e-14)
+
+    c_single, r_single = ops.laplace_polygon_pair_system(targets, geom_a, None, -1.0, sigma_8)
+    assert np.allclose(c_single, d_a, rtol=1e-13, atol=1e-14)
+    assert np.allclose(r_single, s_a @ sigma_8, rtol=1e-12, atol=1e-13)
+
+    with pytest.raises(ValueError, match="density must be provided"):
+        ops.laplace_polygon_pair_system(
+            targets, geom_a, None, 1.0, None, out_rhs=np.empty((4, 2))
+        )
+    with pytest.raises(ValueError, match="At least one"):
+        ops.laplace_polygon_pair_system(targets, geom_a, None, 1.0, None, want_double=False)
+
+
+def test_laplace_polygon_pair_system_parity_with_ventorum():
+    p3d = pytest.importorskip("ventorum.panel3d.kernels")
+
+    rng = np.random.default_rng(2026)
+    n_p = 20
+    panels_a = np.empty((n_p, 4, 3), dtype=np.float64)
+    for k in range(n_p):
+        c = rng.uniform(-2.0, 2.0, size=3)
+        c[1] = abs(c[1]) + 0.5
+        e1 = rng.normal(size=3)
+        e1 /= np.linalg.norm(e1)
+        e2 = rng.normal(size=3)
+        e2 -= np.dot(e2, e1) * e1
+        e2 /= np.linalg.norm(e2)
+        s1 = rng.uniform(0.15, 0.4)
+        s2 = rng.uniform(0.15, 0.4)
+        panels_a[k] = [
+            c - s1 * e1 - s2 * e2,
+            c + s1 * e1 - s2 * e2,
+            c + 0.9 * s1 * e1 + s2 * e2,
+            c - s1 * e1 + 1.05 * s2 * e2,
+        ]
+    # Mirror panels across y = 0 with reversed corner ordering for outward normal.
+    panels_b = panels_a[:, ::-1, :].copy()
+    panels_b[:, :, 1] *= -1.0
+
+    geom_ref = p3d._precompute_geometry(panels_a)
+    targets = np.vstack([geom_ref.centroid, rng.uniform(-8.0, 8.0, size=(25, 3))])
+    sigma_6 = rng.normal(size=(n_p, 6))
+
+    geom_a = ops.precompute_polygons_3d(panels_a)
+    geom_b = ops.precompute_polygons_3d(panels_b)
+
+    for sign in (1.0, -1.0):
+        ref_c, ref_r = p3d.pair_system(targets, panels_a, panels_b, sign, sigma_6, far_ratio=5.0)
+        got_c, got_r = ops.laplace_polygon_pair_system(
+            targets, geom_a, geom_b, sign, sigma_6, far_field_ratio=5.0
+        )
+        assert np.allclose(got_c, ref_c, rtol=1e-13, atol=1e-14)
+        assert np.allclose(got_r, ref_r, rtol=1e-12, atol=1e-13)
+
+        ref_c_only = p3d.doublet_pair_matrix(targets, panels_a, panels_b, sign, far_ratio=5.0)
+        got_c_only, _ = ops.laplace_polygon_pair_system(
+            targets, geom_a, geom_b, sign, None, far_field_ratio=5.0
+        )
+        assert np.allclose(got_c_only, ref_c_only, rtol=1e-13, atol=1e-14)
+
+        ref_r_only = p3d.source_pair_rhs(targets, panels_a, panels_b, sign, sigma_6, far_ratio=5.0)
+        _, got_r_only = ops.laplace_polygon_pair_system(
+            targets, geom_a, geom_b, sign, sigma_6, far_field_ratio=5.0, want_double=False
+        )
+        assert np.allclose(got_r_only, ref_r_only, rtol=1e-12, atol=1e-13)

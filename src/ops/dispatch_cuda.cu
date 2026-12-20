@@ -138,6 +138,25 @@ void launch_laplace_polygon_single_matvec_cuda(
         targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out, stream);
 }
 
+template <typename OutReal>
+void launch_laplace_polygon_pair_system_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* out_rhs,
+    const tenuon::core::Stream& stream) {
+    laplace_polygon_pair_system_cuda<OutReal>(
+        targets, polys_a, polys_b, pair_scale, sigma, n_cols,
+        plane_limit, far_field_ratio, far_mode, out_double, out_rhs, stream);
+}
+
 // Explicit instantiations.
 template void launch_biot_savart_segment_eval_cuda<float>(
     tenuon::core::ConstVec3AoS<float>, SegmentSourceView<float>, tenuon::core::Vec3AoS<float>,
@@ -200,6 +219,15 @@ template void launch_laplace_polygon_matrices_cuda<double>(
     tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, PlaneLimit, double, FarFieldMode,
     tenuon::core::MatrixView<double>, tenuon::core::MatrixView<double>,
     const tenuon::core::Stream&);
+
+template void launch_laplace_polygon_pair_system_cuda<float>(
+    tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, Polygon3DView<double>, double,
+    const double*, tenuon::core::Index, PlaneLimit, double, FarFieldMode,
+    tenuon::core::MatrixView<float>, double*, const tenuon::core::Stream&);
+template void launch_laplace_polygon_pair_system_cuda<double>(
+    tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, Polygon3DView<double>, double,
+    const double*, tenuon::core::Index, PlaneLimit, double, FarFieldMode,
+    tenuon::core::MatrixView<double>, double*, const tenuon::core::Stream&);
 
 #endif
 
