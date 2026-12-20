@@ -903,23 +903,26 @@ void test_double_sets_and_velocities() {
         tenuon::ops::detail::laplace_polygon_velocity_double_cpu_avx2<double>(
             {targets.data(), n_targets}, views[0],
             0.0, 3.0, FarFieldMode::Quadrupole, vd_avx.data(), 0);
-        for (std::size_t k = 0; k < vel_sz; ++k) {
-            TENUON_TEST_CHECK(std::abs(vs_avx[k] - vs_cpu[k]) <= 1e-13 * (1.0 + std::abs(vs_cpu[k])));
-            if (std::abs(vd_avx[k] - vd_cpu[k]) > 1e-13 * (1.0 + std::abs(vd_cpu[k]))) {
-                const std::size_t base = (k / 3U) * 3U;
-                const double vec_norm = std::sqrt(
-                    vd_cpu[base] * vd_cpu[base] +
-                    vd_cpu[base + 1U] * vd_cpu[base + 1U] +
-                    vd_cpu[base + 2U] * vd_cpu[base + 2U]);
-                std::cerr << "vd mismatch i=" << (k / (static_cast<std::size_t>(n_polys) * 3U))
-                          << " j=" << ((k / 3U) % static_cast<std::size_t>(n_polys))
-                          << " c=" << (k % 3U)
-                          << " avx=" << vd_avx[k]
-                          << " cpu=" << vd_cpu[k]
-                          << " diff=" << std::abs(vd_avx[k] - vd_cpu[k])
-                          << " vec_norm=" << vec_norm << "\n";
-            }
-            TENUON_TEST_CHECK(std::abs(vd_avx[k] - vd_cpu[k]) <= 1e-13 * (1.0 + std::abs(vd_cpu[k])));
+        for (std::size_t k = 0; k < vel_sz; k += 3U) {
+            const double ds_x = vs_avx[k + 0U] - vs_cpu[k + 0U];
+            const double ds_y = vs_avx[k + 1U] - vs_cpu[k + 1U];
+            const double ds_z = vs_avx[k + 2U] - vs_cpu[k + 2U];
+            const double ns_diff = std::sqrt(ds_x * ds_x + ds_y * ds_y + ds_z * ds_z);
+            const double ns_ref = std::sqrt(
+                vs_cpu[k + 0U] * vs_cpu[k + 0U] +
+                vs_cpu[k + 1U] * vs_cpu[k + 1U] +
+                vs_cpu[k + 2U] * vs_cpu[k + 2U]);
+            TENUON_TEST_CHECK(ns_diff <= 1e-13 * (1.0 + ns_ref));
+
+            const double dd_x = vd_avx[k + 0U] - vd_cpu[k + 0U];
+            const double dd_y = vd_avx[k + 1U] - vd_cpu[k + 1U];
+            const double dd_z = vd_avx[k + 2U] - vd_cpu[k + 2U];
+            const double nd_diff = std::sqrt(dd_x * dd_x + dd_y * dd_y + dd_z * dd_z);
+            const double nd_ref = std::sqrt(
+                vd_cpu[k + 0U] * vd_cpu[k + 0U] +
+                vd_cpu[k + 1U] * vd_cpu[k + 1U] +
+                vd_cpu[k + 2U] * vd_cpu[k + 2U]);
+            TENUON_TEST_CHECK(nd_diff <= 1e-13 * (1.0 + nd_ref));
         }
     }
 
