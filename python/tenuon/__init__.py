@@ -18,7 +18,7 @@ from tenuon._tenuon import (
 
 atexit.register(_tenuon._shutdown_cpu_pool)
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",

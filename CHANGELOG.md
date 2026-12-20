@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-20
+
+### Added
+
+- Runtime-dispatched AVX-512F/DQ CPU feature detection (`cpu_has_avx512`) with `TENUON_DISABLE_AVX512=1` opt-out override and live AVX-512 CI verification tests.
+- Clean-room 8-wide FP64 AVX-512F/DQ SIMD math helpers (`simd_math_avx512`) matching the `<= 2 ULP` accuracy standard across 10M-sample tests.
+- AVX-512F/DQ FP64 kernels for Biot-Savart (open-polyline, closed-loop, 2-D projected, and VJP), 2-D straight-segment Laplace layer potentials, and 3-D planar Laplace polygon evaluation.
+- `laplace_line_singularity_eval` operator for 3-D discrete line monopole and dipole velocity sums across scalar CPU, AVX2+FMA3, AVX-512F/DQ, and shared-memory-tiled CUDA backends, with coincident target-source error checking and C++/Python parity tests.
+- Audited `900` zero-spill CUDA kernel compilations across `sm_75`, `sm_80`, and `sm_89` (`0 bytes` stack, local memory, and spill).
+
+### Changed
+
+- Added Python micro-call helper fast paths to reduce dispatch overhead on small workloads.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added
