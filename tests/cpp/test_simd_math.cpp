@@ -126,6 +126,77 @@ void test_log_pd() {
     TENUON_TEST_CHECK(max_ulp <= 2ULL);
 }
 
+void test_log1p_pd() {
+    constexpr std::uint64_t kSamples = 10000000ULL;
+    std::uint64_t rng = 0xCAFEBABE12345678ULL;
+    std::uint64_t max_ulp = 0;
+    std::uint64_t max_ulp_small = 0;
+    alignas(32) double in[4];
+    alignas(32) double out[4];
+
+    for (std::uint64_t i = 0; i < kSamples; i += 4) {
+        for (int k = 0; k < 4; ++k) {
+            const std::uint64_t r = next_u64(rng);
+            const double u = static_cast<double>(r >> 11) * (1.0 / 9007199254740992.0);
+            const std::uint64_t bucket = (i + k) & 7ULL;
+            if (bucket < 2ULL) {
+                // Inside polynomial range [-0.25, 0.25].
+                in[k] = (2.0 * u - 1.0) * 0.25;
+            } else if (bucket < 4ULL) {
+                // Tiny cancellation-critical range [-1e-8, 1e-8].
+                in[k] = (2.0 * u - 1.0) * 1.0e-8;
+            } else if (bucket < 6ULL) {
+                // Ultra-tiny range [-1e-16, 1e-16].
+                in[k] = (2.0 * u - 1.0) * 1.0e-16;
+            } else if (bucket == 6ULL) {
+                // Transition region near 0.25..10.
+                in[k] = -0.99 + 11.0 * u;
+            } else {
+                // Large positive values.
+                in[k] = std::ldexp(1.0 + u, static_cast<int>(r % 400ULL));
+            }
+        }
+        _mm256_store_pd(out, tenuon::ops::detail::avx2_log1p_pd(_mm256_load_pd(in)));
+        for (int k = 0; k < 4; ++k) {
+            const double ref = std::log1p(in[k]);
+            const std::uint64_t u_dist = ulp_distance(out[k], ref);
+            if (u_dist > max_ulp) {
+                max_ulp = u_dist;
+            }
+            if (std::abs(in[k]) <= 0.25 && u_dist > max_ulp_small) {
+                max_ulp_small = u_dist;
+            }
+        }
+    }
+
+    const double specials[] = {
+        0.0, -0.0, -1.0, -2.0,
+        std::numeric_limits<double>::denorm_min(),
+        std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::quiet_NaN(),
+    };
+    for (std::size_t idx = 0; idx < 8; idx += 4) {
+        for (int k = 0; k < 4; ++k) {
+            in[k] = specials[idx + k];
+        }
+        _mm256_store_pd(out, tenuon::ops::detail::avx2_log1p_pd(_mm256_load_pd(in)));
+        for (int k = 0; k < 4; ++k) {
+            const double ref = std::log1p(in[k]);
+            if (std::isnan(ref)) {
+                TENUON_TEST_CHECK(std::isnan(out[k]));
+            } else {
+                TENUON_TEST_CHECK(out[k] == ref);
+            }
+        }
+    }
+
+    std::cout << "avx2_log1p_pd max_ulp = " << max_ulp
+              << " (small = " << max_ulp_small << ")\n";
+    TENUON_TEST_CHECK(max_ulp <= 2ULL);
+    TENUON_TEST_CHECK(max_ulp_small <= 1ULL);
+}
+
 void test_atan2_pd() {
     constexpr std::uint64_t kSamples = 10000000ULL;
     std::uint64_t rng = 0x0FEDCBA987654321ULL;
@@ -203,6 +274,7 @@ int main() {
         return 0;
     }
     test_log_pd();
+    test_log1p_pd();
     test_atan2_pd();
     std::cout << "test_simd_math: passed\n";
 #else

@@ -94,6 +94,8 @@ set(TENUON_OPS_CPU_SOURCES
     src/ops/biot_savart_loop_avx2.cpp
     src/ops/biot_savart_vjp_avx2.cpp
     src/ops/laplace_polygon_avx2.cpp
+    src/ops/laplace_2d_avx2.cpp
+    src/ops/block_elim_avx2.cpp
     src/ops/matrix_layout_avx2.cpp
 )
 if(NOT TENUON_CUDA_ACTIVE)
@@ -110,6 +112,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
             src/ops/biot_savart_loop_avx2.cpp
             src/ops/biot_savart_vjp_avx2.cpp
             src/ops/laplace_polygon_avx2.cpp
+            src/ops/laplace_2d_avx2.cpp
+            src/ops/block_elim_avx2.cpp
             src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
         )
@@ -119,6 +123,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
             src/ops/biot_savart_loop_avx2.cpp
             src/ops/biot_savart_vjp_avx2.cpp
             src/ops/laplace_polygon_avx2.cpp
+            src/ops/laplace_2d_avx2.cpp
+            src/ops/block_elim_avx2.cpp
             src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off"
         )
@@ -230,6 +236,7 @@ if(TENUON_BUILD_TESTS)
     tenuon_add_cpp_test(test_biot_savart tests/cpp/test_biot_savart.cu)
     tenuon_add_cpp_test(test_vec_ops tests/cpp/test_vec_ops.cu)
     tenuon_add_cpp_test(test_laplace_polygon tests/cpp/test_laplace_polygon.cu)
+    tenuon_add_cpp_test(test_panel2d_and_block_elim tests/cpp/test_panel2d_and_block_elim.cu)
 
     add_executable(test_simd_math tests/cpp/test_simd_math.cpp)
     target_link_libraries(test_simd_math PRIVATE tenuon_ops)

@@ -5,6 +5,8 @@
 #include "tenuon/ops/biot_savart_avx2.hpp"
 #include "tenuon/ops/biot_savart_loop_avx2.hpp"
 #include "tenuon/ops/biot_savart_vjp_avx2.hpp"
+#include "tenuon/ops/block_elim_avx2.hpp"
+#include "tenuon/ops/laplace_2d_avx2.hpp"
 #include "tenuon/ops/laplace_polygon_avx2.hpp"
 #include "tenuon/ops/matrix_layout_avx2.hpp"
 
@@ -731,5 +733,299 @@ template void launch_biot_savart_2d_proj_vjp_cpu<float>(
 template void launch_biot_savart_2d_proj_vjp_cpu<double>(
     OrientedTargetView<double>, Line2DSourceView<double>, tenuon::core::Vec3<double>,
     TargetCoreView<double>, const double*, Proj2DVjpOut<double>, int);
+
+// ---------------------------------------------------------------------------
+// 2D segment Laplace and 3-DOF block-DAG Schur elimination CPU launchers
+// ---------------------------------------------------------------------------
+template <typename Real>
+void launch_laplace_2d_segment_stream_linear_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out_1,
+    Real* out_2,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::laplace_2d_segment_stream_linear_cpu_avx2(
+                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2, num_threads);
+            return;
+        }
+    }
+    laplace_2d_segment_stream_linear_cpu<Real>(
+        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2, num_threads);
+}
+
+template <typename Real>
+void launch_laplace_2d_segment_stream_const_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    StreamBranch2D branch,
+    bool include_theta,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::laplace_2d_segment_stream_const_cpu_avx2(
+                targets, n_t, seg_start, seg_end, n_s, branch, include_theta,
+                mirror_y_sign, clean_eta_tol, out, num_threads);
+            return;
+        }
+    }
+    laplace_2d_segment_stream_const_cpu<Real>(
+        targets, n_t, seg_start, seg_end, n_s, branch, include_theta,
+        mirror_y_sign, clean_eta_tol, out, num_threads);
+}
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_linear_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real* out_1,
+    Real* out_2,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::laplace_2d_segment_velocity_linear_cpu_avx2(
+                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+            return;
+        }
+    }
+    laplace_2d_segment_velocity_linear_cpu<Real>(
+        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+}
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_const_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::laplace_2d_segment_velocity_const_cpu_avx2(
+                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out, num_threads);
+            return;
+        }
+    }
+    laplace_2d_segment_velocity_const_cpu<Real>(
+        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out, num_threads);
+}
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_eval_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    const Real* strength_1,
+    const Real* strength_2,
+    const Real* const_strength,
+    Real mirror_y_linear_sign,
+    Real mirror_y_const_sign,
+    Real clean_eta_tol,
+    Real* out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::laplace_2d_segment_velocity_eval_cpu_avx2(
+                targets, n_t, seg_start, seg_end, n_s, strength_1, strength_2, const_strength,
+                mirror_y_linear_sign, mirror_y_const_sign, clean_eta_tol, out, num_threads);
+            return;
+        }
+    }
+    laplace_2d_segment_velocity_eval_cpu<Real>(
+        targets, n_t, seg_start, seg_end, n_s, strength_1, strength_2, const_strength,
+        mirror_y_linear_sign, mirror_y_const_sign, clean_eta_tol, out, num_threads);
+}
+
+template <typename Real>
+void launch_block3_schur_reduce_cpu(
+    const Real* jac,
+    const Real* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* a,
+    Real* b,
+    bool* bad,
+    std::int64_t* pivots,
+    Real* scale,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::block3_schur_reduce_cpu_avx2(
+                jac, rhs, order, parents, batch, n, a, b, bad, pivots, scale, num_threads);
+            return;
+        }
+    }
+    block3_schur_reduce_cpu<Real>(
+        jac, rhs, order, parents, batch, n, a, b, bad, pivots, scale, num_threads);
+}
+
+template <typename Real>
+void launch_block3_schur_rhs_reduce_cpu(
+    const Real* jac,
+    const Real* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    const Real* b0,
+    const bool* bad,
+    const std::int64_t* pivots,
+    const Real* scale,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* b,
+    int num_threads) {
+    block3_schur_rhs_reduce_cpu<Real>(
+        jac, rhs, order, parents, b0, bad, pivots, scale, batch, n, b, num_threads);
+}
+
+template <typename Real>
+void launch_block3_schur_recover_cpu(
+    const Real* a,
+    const Real* b,
+    const Real* x1,
+    const bool* bad,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::block3_schur_recover_cpu_avx2(a, b, x1, bad, batch, n, out, num_threads);
+            return;
+        }
+    }
+    block3_schur_recover_cpu<Real>(a, b, x1, bad, batch, n, out, num_threads);
+}
+
+template <typename Real>
+void launch_sparse_dense_chain_update_cpu(
+    Real* jac,
+    const Real* ju,
+    const Real* dd_dx,
+    const Real* dd_du,
+    const Real* mat_m,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::sparse_dense_chain_update_cpu_avx2(
+                jac, ju, dd_dx, dd_du, mat_m, batch, n, num_threads);
+            return;
+        }
+    }
+    sparse_dense_chain_update_cpu<Real>(jac, ju, dd_dx, dd_du, mat_m, batch, n, num_threads);
+}
+
+template <typename Real>
+void launch_linear_residual_check_cpu(
+    const Real* jac,
+    const Real* rhs,
+    const Real* step,
+    tenuon::core::Index batch,
+    tenuon::core::Index n3,
+    bool* ok,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::linear_residual_check_cpu_avx2(jac, rhs, step, batch, n3, ok, num_threads);
+            return;
+        }
+    }
+    linear_residual_check_cpu<Real>(jac, rhs, step, batch, n3, ok, num_threads);
+}
+
+template void launch_laplace_2d_segment_stream_linear_cpu<float>(
+    const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,
+    float, float, float*, float*, int);
+template void launch_laplace_2d_segment_stream_linear_cpu<double>(
+    const double*, tenuon::core::Index, const double*, const double*, tenuon::core::Index,
+    double, double, double*, double*, int);
+
+template void launch_laplace_2d_segment_stream_const_cpu<float>(
+    const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,
+    StreamBranch2D, bool, float, float, float*, int);
+template void launch_laplace_2d_segment_stream_const_cpu<double>(
+    const double*, tenuon::core::Index, const double*, const double*, tenuon::core::Index,
+    StreamBranch2D, bool, double, double, double*, int);
+
+template void launch_laplace_2d_segment_velocity_linear_cpu<float>(
+    const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,
+    float, float*, float*, int);
+template void launch_laplace_2d_segment_velocity_linear_cpu<double>(
+    const double*, tenuon::core::Index, const double*, const double*, tenuon::core::Index,
+    double, double*, double*, int);
+
+template void launch_laplace_2d_segment_velocity_const_cpu<float>(
+    const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,
+    float, float, float*, int);
+template void launch_laplace_2d_segment_velocity_const_cpu<double>(
+    const double*, tenuon::core::Index, const double*, const double*, tenuon::core::Index,
+    double, double, double*, int);
+
+template void launch_laplace_2d_segment_velocity_eval_cpu<float>(
+    const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,
+    const float*, const float*, const float*, float, float, float, float*, int);
+template void launch_laplace_2d_segment_velocity_eval_cpu<double>(
+    const double*, tenuon::core::Index, const double*, const double*, tenuon::core::Index,
+    const double*, const double*, const double*, double, double, double, double*, int);
+
+template void launch_block3_schur_reduce_cpu<float>(
+    const float*, const float*, const std::int64_t*, const std::int64_t*,
+    tenuon::core::Index, tenuon::core::Index, float*, float*, bool*, std::int64_t*, float*, int);
+template void launch_block3_schur_reduce_cpu<double>(
+    const double*, const double*, const std::int64_t*, const std::int64_t*,
+    tenuon::core::Index, tenuon::core::Index, double*, double*, bool*, std::int64_t*, double*, int);
+
+template void launch_block3_schur_rhs_reduce_cpu<float>(
+    const float*, const float*, const std::int64_t*, const std::int64_t*,
+    const float*, const bool*, const std::int64_t*, const float*,
+    tenuon::core::Index, tenuon::core::Index, float*, int);
+template void launch_block3_schur_rhs_reduce_cpu<double>(
+    const double*, const double*, const std::int64_t*, const std::int64_t*,
+    const double*, const bool*, const std::int64_t*, const double*,
+    tenuon::core::Index, tenuon::core::Index, double*, int);
+
+template void launch_block3_schur_recover_cpu<float>(
+    const float*, const float*, const float*, const bool*,
+    tenuon::core::Index, tenuon::core::Index, float*, int);
+template void launch_block3_schur_recover_cpu<double>(
+    const double*, const double*, const double*, const bool*,
+    tenuon::core::Index, tenuon::core::Index, double*, int);
+
+template void launch_sparse_dense_chain_update_cpu<float>(
+    float*, const float*, const float*, const float*, const float*,
+    tenuon::core::Index, tenuon::core::Index, int);
+template void launch_sparse_dense_chain_update_cpu<double>(
+    double*, const double*, const double*, const double*, const double*,
+    tenuon::core::Index, tenuon::core::Index, int);
+
+template void launch_linear_residual_check_cpu<float>(
+    const float*, const float*, const float*, tenuon::core::Index, tenuon::core::Index, bool*, int);
+template void launch_linear_residual_check_cpu<double>(
+    const double*, const double*, const double*, tenuon::core::Index, tenuon::core::Index, bool*, int);
 
 }  // namespace tenuon::ops

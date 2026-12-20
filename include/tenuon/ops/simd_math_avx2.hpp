@@ -3,6 +3,7 @@
 
 // Clean-room AVX2+FMA3 vectorized IEEE-754 double-precision math primitives:
 //   - avx2_log_pd(x)
+//   - avx2_log1p_pd(x)
 //   - avx2_atan2_pd(y, x)
 //
 // Formulated from standard textbook range reduction, Cody-Waite hi/lo splits,
@@ -109,6 +110,69 @@ inline __m256d avx2_log_pd(__m256d x) noexcept {
         _mm256_fmadd_pd(two, s_rem, _mm256_mul_pd(s3, poly)));
     const __m256d hi_base = _mm256_fmadd_pd(k, ln2_hi, _mm256_mul_pd(two, s));
     return _mm256_add_pd(hi_base, lo_term);
+}
+
+/// Compute log(1 + x) of 4 IEEE-754 doubles (max error <= 2 ULP, <= 1 ULP for |x| <= 0.25).
+inline __m256d avx2_log1p_pd(__m256d x) noexcept {
+    const __m256d sign_mask = _mm256_set1_pd(-0.0);
+    const __m256d ax = _mm256_andnot_pd(sign_mask, x);
+    const __m256d thresh = _mm256_set1_pd(0.25);
+    const __m256d small = _mm256_cmp_pd(ax, thresh, _CMP_LE_OQ);
+    const int small_mask = _mm256_movemask_pd(small);
+
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d two = _mm256_set1_pd(2.0);
+    __m256d r_big = _mm256_setzero_pd();
+    if (small_mask != 0xF) {
+        r_big = avx2_log_pd(_mm256_add_pd(one, x));
+        if (small_mask == 0) {
+            return r_big;
+        }
+    }
+
+    // For |x| <= 0.25, let s = x / (2 + x), |s| <= 1/7, ln(1+x) = 2*s + s^3 * poly(s^2).
+    const __m256d v_hi = _mm256_add_pd(two, x);
+    const __m256d v_lo = _mm256_sub_pd(x, _mm256_sub_pd(v_hi, two));
+    const __m256d s = _mm256_div_pd(x, v_hi);
+    const __m256d err = _mm256_fnmadd_pd(s, v_lo, _mm256_fnmadd_pd(s, v_hi, x));
+    const __m256d s_rem = _mm256_div_pd(err, v_hi);
+
+    const __m256d s2 = _mm256_mul_pd(s, s);
+    const __m256d s4 = _mm256_mul_pd(s2, s2);
+    const __m256d s8 = _mm256_mul_pd(s4, s4);
+
+    const __m256d c1 = _mm256_set1_pd(2.0 / 3.0);
+    const __m256d c2 = _mm256_set1_pd(2.0 / 5.0);
+    const __m256d c3 = _mm256_set1_pd(2.0 / 7.0);
+    const __m256d c4 = _mm256_set1_pd(2.0 / 9.0);
+    const __m256d c5 = _mm256_set1_pd(2.0 / 11.0);
+    const __m256d c6 = _mm256_set1_pd(2.0 / 13.0);
+    const __m256d c7 = _mm256_set1_pd(2.0 / 15.0);
+    const __m256d c8 = _mm256_set1_pd(2.0 / 17.0);
+    const __m256d c9 = _mm256_set1_pd(2.0 / 19.0);
+    const __m256d c10 = _mm256_set1_pd(2.0 / 21.0);
+
+    const __m256d p12 = _mm256_fmadd_pd(c2, s2, c1);
+    const __m256d p34 = _mm256_fmadd_pd(c4, s2, c3);
+    const __m256d p56 = _mm256_fmadd_pd(c6, s2, c5);
+    const __m256d p78 = _mm256_fmadd_pd(c8, s2, c7);
+    const __m256d p9a = _mm256_fmadd_pd(c10, s2, c9);
+
+    const __m256d p14 = _mm256_fmadd_pd(p34, s4, p12);
+    const __m256d p58 = _mm256_fmadd_pd(p78, s4, p56);
+    const __m256d p18 = _mm256_fmadd_pd(p58, s8, p14);
+    const __m256d poly = _mm256_fmadd_pd(p9a, _mm256_mul_pd(s8, s8), p18);
+
+    const __m256d s3 = _mm256_mul_pd(s2, s);
+    const __m256d lo_term = _mm256_fmadd_pd(two, s_rem, _mm256_mul_pd(s3, poly));
+    __m256d r_small = _mm256_add_pd(_mm256_mul_pd(two, s), lo_term);
+    // Preserve exact identity for |x| < 2^-54 (including subnormals and -0.0).
+    const __m256d tiny_mask = _mm256_cmp_pd(ax, _mm256_set1_pd(5.0e-17), _CMP_LT_OQ);
+    r_small = _mm256_blendv_pd(r_small, x, tiny_mask);
+    if (small_mask == 0xF) {
+        return r_small;
+    }
+    return _mm256_blendv_pd(r_big, r_small, small);
 }
 
 /// Compute atan2(y, x) of 4 IEEE-754 double pairs (max error <= 2 ULP).

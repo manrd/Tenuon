@@ -1,6 +1,7 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -2900,6 +2901,954 @@ void bind_ops(nb::module_& m) {
         nb::arg("g_weight"),
         nb::arg("g_src_rc2"),
         nb::arg("g_axis"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    auto parse_stream_branch_2d = [](const std::string& name) -> tenuon::ops::StreamBranch2D {
+        if (name == "neg_normal") return tenuon::ops::StreamBranch2D::NegNormal;
+        if (name == "pos_tangent") return tenuon::ops::StreamBranch2D::PosTangent;
+        if (name == "global_neg_y") return tenuon::ops::StreamBranch2D::GlobalNegY;
+        throw nb::value_error(
+            ("Unknown branch '" + name + "'; expected 'neg_normal', 'pos_tangent', or 'global_neg_y'")
+                .c_str());
+    };
+
+    auto require_2d_points = [](const auto& arr, const char* name) {
+        require_c_contiguous(arr, name);
+        if (arr.ndim() != 2U || arr.shape(1) != 2U) {
+            throw nb::value_error((std::string(name) + " must have shape (N, 2)").c_str());
+        }
+    };
+
+    auto require_int64_arr = [](const auto& arr, const char* name) {
+        require_c_contiguous(arr, name);
+        if (arr.dtype().code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int)
+            || arr.dtype().bits != 64U) {
+            throw nb::value_error((std::string(name) + " must have dtype int64").c_str());
+        }
+    };
+
+    auto require_bool_arr = [](const auto& arr, const char* name) {
+        require_c_contiguous(arr, name);
+        const bool ok_bool =
+            (arr.dtype().code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool)
+             && arr.dtype().bits == 8U)
+            || (arr.dtype().code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt)
+                && arr.dtype().bits == 8U);
+        if (!ok_bool) {
+            throw nb::value_error((std::string(name) + " must have dtype bool").c_str());
+        }
+    };
+
+    m.def(
+        "laplace_2d_segment_stream_linear_into",
+        [require_2d_points](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& seg_start,
+            const nb::ndarray<nb::ro>& seg_end,
+            double mirror_y_sign,
+            double clean_eta_tol,
+            const nb::ndarray<>& out_1,
+            const nb::ndarray<>& out_2,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_2d_points(targets, "targets");
+            require_2d_points(seg_start, "seg_start");
+            require_2d_points(seg_end, "seg_end");
+            require_c_contiguous(out_1, "out_1");
+            require_c_contiguous(out_2, "out_2");
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
+            if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
+                throw nb::value_error("seg_end length must match seg_start length");
+            }
+            if (out_1.ndim() != 2U || static_cast<tenuon::core::Index>(out_1.shape(0)) != nt
+                || static_cast<tenuon::core::Index>(out_1.shape(1)) != ns) {
+                throw nb::value_error("out_1 must have shape (N_t, N_s)");
+            }
+            if (out_2.ndim() != 2U || static_cast<tenuon::core::Index>(out_2.shape(0)) != nt
+                || static_cast<tenuon::core::Index>(out_2.shape(1)) != ns) {
+                throw nb::value_error("out_2 must have shape (N_t, N_s)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, seg_start, "seg_start");
+            require_matching_backend(backend, seg_end, "seg_end");
+            require_matching_backend(backend, out_1, "out_1");
+            require_matching_backend(backend, out_2, "out_2");
+            require_matching_dtype(dt, seg_start, "seg_start");
+            require_matching_dtype(dt, seg_end, "seg_end");
+            require_matching_dtype(dt, out_1, "out_1");
+            require_matching_dtype(dt, out_2, "out_2");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_laplace_2d_segment_stream_linear_cpu<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        static_cast<Real>(mirror_y_sign),
+                        static_cast<Real>(clean_eta_tol),
+                        static_cast<Real*>(out_1.data()),
+                        static_cast<Real*>(out_2.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_laplace_2d_segment_stream_linear_cuda<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        static_cast<Real>(mirror_y_sign),
+                        static_cast<Real>(clean_eta_tol),
+                        static_cast<Real*>(out_1.data()),
+                        static_cast<Real*>(out_2.data()),
+                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_stream_linear"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("targets"),
+        nb::arg("seg_start"),
+        nb::arg("seg_end"),
+        nb::arg("mirror_y_sign") = 0.0,
+        nb::arg("clean_eta_tol") = 1.0e-12,
+        nb::arg("out_1"),
+        nb::arg("out_2"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "laplace_2d_segment_stream_const_into",
+        [require_2d_points, parse_stream_branch_2d](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& seg_start,
+            const nb::ndarray<nb::ro>& seg_end,
+            const std::string& branch,
+            bool include_theta,
+            double mirror_y_sign,
+            double clean_eta_tol,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            const auto br = parse_stream_branch_2d(branch);
+            require_2d_points(targets, "targets");
+            require_2d_points(seg_start, "seg_start");
+            require_2d_points(seg_end, "seg_end");
+            require_c_contiguous(out, "out");
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
+            if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
+                throw nb::value_error("seg_end length must match seg_start length");
+            }
+            if (out.ndim() != 2U || static_cast<tenuon::core::Index>(out.shape(0)) != nt
+                || static_cast<tenuon::core::Index>(out.shape(1)) != ns) {
+                throw nb::value_error("out must have shape (N_t, N_s)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, seg_start, "seg_start");
+            require_matching_backend(backend, seg_end, "seg_end");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, seg_start, "seg_start");
+            require_matching_dtype(dt, seg_end, "seg_end");
+            require_matching_dtype(dt, out, "out");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_laplace_2d_segment_stream_const_cpu<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        br, include_theta,
+                        static_cast<Real>(mirror_y_sign),
+                        static_cast<Real>(clean_eta_tol),
+                        static_cast<Real*>(out.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_laplace_2d_segment_stream_const_cuda<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        br, include_theta,
+                        static_cast<Real>(mirror_y_sign),
+                        static_cast<Real>(clean_eta_tol),
+                        static_cast<Real*>(out.data()),
+                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_stream_const"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("targets"),
+        nb::arg("seg_start"),
+        nb::arg("seg_end"),
+        nb::arg("branch") = "neg_normal",
+        nb::arg("include_theta") = false,
+        nb::arg("mirror_y_sign") = 0.0,
+        nb::arg("clean_eta_tol") = 1.0e-12,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "laplace_2d_segment_velocity_linear_into",
+        [require_2d_points](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& seg_start,
+            const nb::ndarray<nb::ro>& seg_end,
+            double mirror_y_sign,
+            const nb::ndarray<>& out_1,
+            const nb::ndarray<>& out_2,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_2d_points(targets, "targets");
+            require_2d_points(seg_start, "seg_start");
+            require_2d_points(seg_end, "seg_end");
+            require_c_contiguous(out_1, "out_1");
+            require_c_contiguous(out_2, "out_2");
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
+            if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
+                throw nb::value_error("seg_end length must match seg_start length");
+            }
+            if (out_1.ndim() != 3U || static_cast<tenuon::core::Index>(out_1.shape(0)) != nt
+                || out_1.shape(1) != 2U || static_cast<tenuon::core::Index>(out_1.shape(2)) != ns) {
+                throw nb::value_error("out_1 must have shape (N_t, 2, N_s)");
+            }
+            if (out_2.ndim() != 3U || static_cast<tenuon::core::Index>(out_2.shape(0)) != nt
+                || out_2.shape(1) != 2U || static_cast<tenuon::core::Index>(out_2.shape(2)) != ns) {
+                throw nb::value_error("out_2 must have shape (N_t, 2, N_s)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, seg_start, "seg_start");
+            require_matching_backend(backend, seg_end, "seg_end");
+            require_matching_backend(backend, out_1, "out_1");
+            require_matching_backend(backend, out_2, "out_2");
+            require_matching_dtype(dt, seg_start, "seg_start");
+            require_matching_dtype(dt, seg_end, "seg_end");
+            require_matching_dtype(dt, out_1, "out_1");
+            require_matching_dtype(dt, out_2, "out_2");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_laplace_2d_segment_velocity_linear_cpu<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        static_cast<Real>(mirror_y_sign),
+                        static_cast<Real*>(out_1.data()),
+                        static_cast<Real*>(out_2.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_laplace_2d_segment_velocity_linear_cuda<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        static_cast<Real>(mirror_y_sign),
+                        static_cast<Real*>(out_1.data()),
+                        static_cast<Real*>(out_2.data()),
+                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_velocity_linear"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("targets"),
+        nb::arg("seg_start"),
+        nb::arg("seg_end"),
+        nb::arg("mirror_y_sign") = 0.0,
+        nb::arg("out_1"),
+        nb::arg("out_2"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "laplace_2d_segment_velocity_const_into",
+        [require_2d_points](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& seg_start,
+            const nb::ndarray<nb::ro>& seg_end,
+            double mirror_y_sign,
+            double clean_eta_tol,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_2d_points(targets, "targets");
+            require_2d_points(seg_start, "seg_start");
+            require_2d_points(seg_end, "seg_end");
+            require_c_contiguous(out, "out");
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
+            if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
+                throw nb::value_error("seg_end length must match seg_start length");
+            }
+            if (out.ndim() != 3U || static_cast<tenuon::core::Index>(out.shape(0)) != nt
+                || out.shape(1) != 2U || static_cast<tenuon::core::Index>(out.shape(2)) != ns) {
+                throw nb::value_error("out must have shape (N_t, 2, N_s)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, seg_start, "seg_start");
+            require_matching_backend(backend, seg_end, "seg_end");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, seg_start, "seg_start");
+            require_matching_dtype(dt, seg_end, "seg_end");
+            require_matching_dtype(dt, out, "out");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_laplace_2d_segment_velocity_const_cpu<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        static_cast<Real>(mirror_y_sign),
+                        static_cast<Real>(clean_eta_tol),
+                        static_cast<Real*>(out.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_laplace_2d_segment_velocity_const_cuda<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        static_cast<Real>(mirror_y_sign),
+                        static_cast<Real>(clean_eta_tol),
+                        static_cast<Real*>(out.data()),
+                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_velocity_const"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("targets"),
+        nb::arg("seg_start"),
+        nb::arg("seg_end"),
+        nb::arg("mirror_y_sign") = 0.0,
+        nb::arg("clean_eta_tol") = 1.0e-12,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "laplace_2d_segment_velocity_eval_into",
+        [require_2d_points](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& seg_start,
+            const nb::ndarray<nb::ro>& seg_end,
+            const nb::ndarray<nb::ro>* strength_1,
+            const nb::ndarray<nb::ro>* strength_2,
+            const nb::ndarray<nb::ro>* const_strength,
+            double mirror_y_linear_sign,
+            double mirror_y_const_sign,
+            double clean_eta_tol,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_2d_points(targets, "targets");
+            require_2d_points(seg_start, "seg_start");
+            require_2d_points(seg_end, "seg_end");
+            require_2d_points(out, "out");
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
+            if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
+                throw nb::value_error("seg_end length must match seg_start length");
+            }
+            if (static_cast<tenuon::core::Index>(out.shape(0)) != nt) {
+                throw nb::value_error("out must have shape (N_t, 2)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, seg_start, "seg_start");
+            require_matching_backend(backend, seg_end, "seg_end");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, seg_start, "seg_start");
+            require_matching_dtype(dt, seg_end, "seg_end");
+            require_matching_dtype(dt, out, "out");
+            const bool has_s1 = (strength_1 != nullptr && strength_1->is_valid());
+            const bool has_s2 = (strength_2 != nullptr && strength_2->is_valid());
+            const bool has_sc = (const_strength != nullptr && const_strength->is_valid());
+            if (has_s1) {
+                require_1d_len(*strength_1, static_cast<std::size_t>(ns), "strength_1");
+                require_matching_backend(backend, *strength_1, "strength_1");
+                require_matching_dtype(dt, *strength_1, "strength_1");
+            }
+            if (has_s2) {
+                require_1d_len(*strength_2, static_cast<std::size_t>(ns), "strength_2");
+                require_matching_backend(backend, *strength_2, "strength_2");
+                require_matching_dtype(dt, *strength_2, "strength_2");
+            }
+            if (has_sc) {
+                require_1d_len(*const_strength, static_cast<std::size_t>(ns), "const_strength");
+                require_matching_backend(backend, *const_strength, "const_strength");
+                require_matching_dtype(dt, *const_strength, "const_strength");
+            }
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                const Real* s1 = has_s1 ? static_cast<const Real*>(strength_1->data()) : nullptr;
+                const Real* s2 = has_s2 ? static_cast<const Real*>(strength_2->data()) : nullptr;
+                const Real* sc = has_sc ? static_cast<const Real*>(const_strength->data()) : nullptr;
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_laplace_2d_segment_velocity_eval_cpu<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        s1, s2, sc,
+                        static_cast<Real>(mirror_y_linear_sign),
+                        static_cast<Real>(mirror_y_const_sign),
+                        static_cast<Real>(clean_eta_tol),
+                        static_cast<Real*>(out.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_laplace_2d_segment_velocity_eval_cuda<Real>(
+                        static_cast<const Real*>(targets.data()), nt,
+                        static_cast<const Real*>(seg_start.data()),
+                        static_cast<const Real*>(seg_end.data()), ns,
+                        s1, s2, sc,
+                        static_cast<Real>(mirror_y_linear_sign),
+                        static_cast<Real>(mirror_y_const_sign),
+                        static_cast<Real>(clean_eta_tol),
+                        static_cast<Real*>(out.data()),
+                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_velocity_eval"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("targets"),
+        nb::arg("seg_start"),
+        nb::arg("seg_end"),
+        nb::arg("strength_1") = nb::none(),
+        nb::arg("strength_2") = nb::none(),
+        nb::arg("const_strength") = nb::none(),
+        nb::arg("mirror_y_linear_sign") = 0.0,
+        nb::arg("mirror_y_const_sign") = 0.0,
+        nb::arg("clean_eta_tol") = 1.0e-12,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "block3_schur_reduce_into",
+        [require_int64_arr, require_bool_arr](
+            const nb::ndarray<nb::ro>& jac,
+            const nb::ndarray<nb::ro>& rhs,
+            const nb::ndarray<nb::ro>& order,
+            const nb::ndarray<nb::ro>& parents,
+            const nb::ndarray<>& a,
+            const nb::ndarray<>& b,
+            const nb::ndarray<>& bad,
+            const nb::ndarray<>& pivots,
+            const nb::ndarray<>& scale,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_c_contiguous(jac, "jac");
+            require_c_contiguous(rhs, "rhs");
+            require_int64_arr(order, "order");
+            require_int64_arr(parents, "parents");
+            require_c_contiguous(a, "a");
+            require_c_contiguous(b, "b");
+            require_bool_arr(bad, "bad");
+            require_int64_arr(pivots, "pivots");
+            require_c_contiguous(scale, "scale");
+            if (jac.ndim() != 3U || rhs.ndim() != 2U || order.ndim() != 2U || parents.ndim() != 3U) {
+                throw nb::value_error("Invalid ranks for block3_schur_reduce");
+            }
+            const auto batch = tenuon::core::checked_index(rhs.shape(0), "rhs");
+            const auto n3 = tenuon::core::checked_index(rhs.shape(1), "rhs");
+            if (n3 % 3 != 0) {
+                throw nb::value_error("rhs.shape[1] must be divisible by 3");
+            }
+            const auto n = n3 / 3;
+            auto check_shape = [](const auto& arr, const char* name, std::initializer_list<std::size_t> expected) {
+                if (arr.ndim() != expected.size()) {
+                    throw nb::value_error((std::string(name) + " has unexpected rank").c_str());
+                }
+                std::size_t idx = 0;
+                for (std::size_t dim : expected) {
+                    if (arr.shape(idx) != dim) {
+                        throw nb::value_error((std::string(name) + " has unexpected shape").c_str());
+                    }
+                    ++idx;
+                }
+            };
+            const auto bu = static_cast<std::size_t>(batch);
+            const auto nu = static_cast<std::size_t>(n);
+            const auto n3u = static_cast<std::size_t>(n3);
+            check_shape(jac, "jac", {bu, n3u, n3u});
+            check_shape(order, "order", {bu, nu});
+            check_shape(parents, "parents", {bu, nu, 2U});
+            check_shape(a, "a", {3U, bu, nu, nu});
+            check_shape(b, "b", {3U, bu, nu});
+            check_shape(bad, "bad", {bu});
+            check_shape(pivots, "pivots", {bu, nu, 2U});
+            check_shape(scale, "scale", {bu, nu, 2U, 3U});
+            const auto backend = backend_from_dlpack(jac, "jac");
+            const auto dt = jac.dtype();
+            require_matching_backend(backend, rhs, "rhs");
+            require_matching_backend(backend, order, "order");
+            require_matching_backend(backend, parents, "parents");
+            require_matching_backend(backend, a, "a");
+            require_matching_backend(backend, b, "b");
+            require_matching_backend(backend, bad, "bad");
+            require_matching_backend(backend, pivots, "pivots");
+            require_matching_backend(backend, scale, "scale");
+            require_matching_dtype(dt, rhs, "rhs");
+            require_matching_dtype(dt, a, "a");
+            require_matching_dtype(dt, b, "b");
+            require_matching_dtype(dt, scale, "scale");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_block3_schur_reduce_cpu<Real>(
+                        static_cast<const Real*>(jac.data()),
+                        static_cast<const Real*>(rhs.data()),
+                        static_cast<const std::int64_t*>(order.data()),
+                        static_cast<const std::int64_t*>(parents.data()),
+                        batch, n,
+                        static_cast<Real*>(a.data()),
+                        static_cast<Real*>(b.data()),
+                        static_cast<bool*>(bad.data()),
+                        static_cast<std::int64_t*>(pivots.data()),
+                        static_cast<Real*>(scale.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_block3_schur_reduce_cuda<Real>(
+                        static_cast<const Real*>(jac.data()),
+                        static_cast<const Real*>(rhs.data()),
+                        static_cast<const std::int64_t*>(order.data()),
+                        static_cast<const std::int64_t*>(parents.data()),
+                        batch, n,
+                        static_cast<Real*>(a.data()),
+                        static_cast<Real*>(b.data()),
+                        static_cast<bool*>(bad.data()),
+                        static_cast<std::int64_t*>(pivots.data()),
+                        static_cast<Real*>(scale.data()),
+                        resolve_cuda_stream_for_py(stream, "block3_schur_reduce"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("jac"),
+        nb::arg("rhs"),
+        nb::arg("order"),
+        nb::arg("parents"),
+        nb::arg("a"),
+        nb::arg("b"),
+        nb::arg("bad"),
+        nb::arg("pivots"),
+        nb::arg("scale"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "block3_schur_rhs_reduce_into",
+        [require_int64_arr, require_bool_arr](
+            const nb::ndarray<nb::ro>& jac,
+            const nb::ndarray<nb::ro>& rhs,
+            const nb::ndarray<nb::ro>& order,
+            const nb::ndarray<nb::ro>& parents,
+            const nb::ndarray<nb::ro>& b0,
+            const nb::ndarray<nb::ro>& bad,
+            const nb::ndarray<nb::ro>& pivots,
+            const nb::ndarray<nb::ro>& scale,
+            const nb::ndarray<>& b,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_c_contiguous(jac, "jac");
+            require_c_contiguous(rhs, "rhs");
+            require_int64_arr(order, "order");
+            require_int64_arr(parents, "parents");
+            require_c_contiguous(b0, "b0");
+            require_bool_arr(bad, "bad");
+            require_int64_arr(pivots, "pivots");
+            require_c_contiguous(scale, "scale");
+            require_c_contiguous(b, "b");
+            const auto batch = tenuon::core::checked_index(rhs.shape(0), "rhs");
+            const auto n3 = tenuon::core::checked_index(rhs.shape(1), "rhs");
+            if (n3 % 3 != 0) {
+                throw nb::value_error("rhs.shape[1] must be divisible by 3");
+            }
+            const auto n = n3 / 3;
+            auto check_shape = [](const auto& arr, const char* name, std::initializer_list<std::size_t> expected) {
+                if (arr.ndim() != expected.size()) {
+                    throw nb::value_error((std::string(name) + " has unexpected rank").c_str());
+                }
+                std::size_t idx = 0;
+                for (std::size_t dim : expected) {
+                    if (arr.shape(idx) != dim) {
+                        throw nb::value_error((std::string(name) + " has unexpected shape").c_str());
+                    }
+                    ++idx;
+                }
+            };
+            const auto bu = static_cast<std::size_t>(batch);
+            const auto nu = static_cast<std::size_t>(n);
+            const auto n3u = static_cast<std::size_t>(n3);
+            check_shape(jac, "jac", {bu, n3u, n3u});
+            check_shape(rhs, "rhs", {bu, n3u});
+            check_shape(order, "order", {bu, nu});
+            check_shape(parents, "parents", {bu, nu, 2U});
+            check_shape(b0, "b0", {3U, bu, nu});
+            check_shape(bad, "bad", {bu});
+            check_shape(pivots, "pivots", {bu, nu, 2U});
+            check_shape(scale, "scale", {bu, nu, 2U, 3U});
+            check_shape(b, "b", {3U, bu, nu});
+            const auto backend = backend_from_dlpack(jac, "jac");
+            const auto dt = jac.dtype();
+            require_matching_backend(backend, rhs, "rhs");
+            require_matching_backend(backend, order, "order");
+            require_matching_backend(backend, parents, "parents");
+            require_matching_backend(backend, b0, "b0");
+            require_matching_backend(backend, bad, "bad");
+            require_matching_backend(backend, pivots, "pivots");
+            require_matching_backend(backend, scale, "scale");
+            require_matching_backend(backend, b, "b");
+            require_matching_dtype(dt, rhs, "rhs");
+            require_matching_dtype(dt, b0, "b0");
+            require_matching_dtype(dt, scale, "scale");
+            require_matching_dtype(dt, b, "b");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_block3_schur_rhs_reduce_cpu<Real>(
+                        static_cast<const Real*>(jac.data()),
+                        static_cast<const Real*>(rhs.data()),
+                        static_cast<const std::int64_t*>(order.data()),
+                        static_cast<const std::int64_t*>(parents.data()),
+                        static_cast<const Real*>(b0.data()),
+                        static_cast<const bool*>(bad.data()),
+                        static_cast<const std::int64_t*>(pivots.data()),
+                        static_cast<const Real*>(scale.data()),
+                        batch, n,
+                        static_cast<Real*>(b.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_block3_schur_rhs_reduce_cuda<Real>(
+                        static_cast<const Real*>(jac.data()),
+                        static_cast<const Real*>(rhs.data()),
+                        static_cast<const std::int64_t*>(order.data()),
+                        static_cast<const std::int64_t*>(parents.data()),
+                        static_cast<const Real*>(b0.data()),
+                        static_cast<const bool*>(bad.data()),
+                        static_cast<const std::int64_t*>(pivots.data()),
+                        static_cast<const Real*>(scale.data()),
+                        batch, n,
+                        static_cast<Real*>(b.data()),
+                        resolve_cuda_stream_for_py(stream, "block3_schur_rhs_reduce"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("jac"),
+        nb::arg("rhs"),
+        nb::arg("order"),
+        nb::arg("parents"),
+        nb::arg("b0"),
+        nb::arg("bad"),
+        nb::arg("pivots"),
+        nb::arg("scale"),
+        nb::arg("b"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "block3_schur_recover_into",
+        [require_bool_arr](
+            const nb::ndarray<nb::ro>& a,
+            const nb::ndarray<nb::ro>& b,
+            const nb::ndarray<nb::ro>& x1,
+            const nb::ndarray<nb::ro>& bad,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_c_contiguous(a, "a");
+            require_c_contiguous(b, "b");
+            require_c_contiguous(x1, "x1");
+            require_bool_arr(bad, "bad");
+            require_c_contiguous(out, "out");
+            const auto batch = tenuon::core::checked_index(x1.shape(0), "x1");
+            const auto n = tenuon::core::checked_index(x1.shape(1), "x1");
+            if (x1.ndim() != 2U) {
+                throw nb::value_error("x1 must have shape (B, N)");
+            }
+            const auto bu = static_cast<std::size_t>(batch);
+            const auto nu = static_cast<std::size_t>(n);
+            auto check_shape = [](const auto& arr, const char* name, std::initializer_list<std::size_t> expected) {
+                if (arr.ndim() != expected.size()) {
+                    throw nb::value_error((std::string(name) + " has unexpected rank").c_str());
+                }
+                std::size_t idx = 0;
+                for (std::size_t dim : expected) {
+                    if (arr.shape(idx) != dim) {
+                        throw nb::value_error((std::string(name) + " has unexpected shape").c_str());
+                    }
+                    ++idx;
+                }
+            };
+            check_shape(a, "a", {3U, bu, nu, nu});
+            check_shape(b, "b", {3U, bu, nu});
+            check_shape(bad, "bad", {bu});
+            check_shape(out, "out", {bu, 3U * nu});
+            const auto backend = backend_from_dlpack(a, "a");
+            const auto dt = a.dtype();
+            require_matching_backend(backend, b, "b");
+            require_matching_backend(backend, x1, "x1");
+            require_matching_backend(backend, bad, "bad");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, b, "b");
+            require_matching_dtype(dt, x1, "x1");
+            require_matching_dtype(dt, out, "out");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_block3_schur_recover_cpu<Real>(
+                        static_cast<const Real*>(a.data()),
+                        static_cast<const Real*>(b.data()),
+                        static_cast<const Real*>(x1.data()),
+                        static_cast<const bool*>(bad.data()),
+                        batch, n,
+                        static_cast<Real*>(out.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_block3_schur_recover_cuda<Real>(
+                        static_cast<const Real*>(a.data()),
+                        static_cast<const Real*>(b.data()),
+                        static_cast<const Real*>(x1.data()),
+                        static_cast<const bool*>(bad.data()),
+                        batch, n,
+                        static_cast<Real*>(out.data()),
+                        resolve_cuda_stream_for_py(stream, "block3_schur_recover"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("a"),
+        nb::arg("b"),
+        nb::arg("x1"),
+        nb::arg("bad"),
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "sparse_dense_chain_update_into",
+        [](
+            const nb::ndarray<>& jac,
+            const nb::ndarray<nb::ro>& ju,
+            const nb::ndarray<nb::ro>& dd_dx,
+            const nb::ndarray<nb::ro>& dd_du,
+            const nb::ndarray<nb::ro>& mat_m,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_c_contiguous(jac, "jac");
+            require_c_contiguous(ju, "ju");
+            require_c_contiguous(dd_dx, "dd_dx");
+            require_c_contiguous(dd_du, "dd_du");
+            require_c_contiguous(mat_m, "mat_m");
+            const auto batch = tenuon::core::checked_index(jac.shape(0), "jac");
+            const auto n3 = tenuon::core::checked_index(jac.shape(1), "jac");
+            if (n3 % 3 != 0) {
+                throw nb::value_error("jac.shape[1] must be divisible by 3");
+            }
+            const auto n = n3 / 3;
+            const auto bu = static_cast<std::size_t>(batch);
+            const auto nu = static_cast<std::size_t>(n);
+            const auto n3u = static_cast<std::size_t>(n3);
+            auto check_shape = [](const auto& arr, const char* name, std::initializer_list<std::size_t> expected) {
+                if (arr.ndim() != expected.size()) {
+                    throw nb::value_error((std::string(name) + " has unexpected rank").c_str());
+                }
+                std::size_t idx = 0;
+                for (std::size_t dim : expected) {
+                    if (arr.shape(idx) != dim) {
+                        throw nb::value_error((std::string(name) + " has unexpected shape").c_str());
+                    }
+                    ++idx;
+                }
+            };
+            check_shape(jac, "jac", {bu, n3u, n3u});
+            check_shape(ju, "ju", {bu, n3u, nu});
+            check_shape(dd_dx, "dd_dx", {bu, nu});
+            check_shape(dd_du, "dd_du", {bu, nu});
+            check_shape(mat_m, "mat_m", {bu, nu, nu});
+            const auto backend = backend_from_dlpack(jac, "jac");
+            const auto dt = jac.dtype();
+            require_matching_backend(backend, ju, "ju");
+            require_matching_backend(backend, dd_dx, "dd_dx");
+            require_matching_backend(backend, dd_du, "dd_du");
+            require_matching_backend(backend, mat_m, "mat_m");
+            require_matching_dtype(dt, ju, "ju");
+            require_matching_dtype(dt, dd_dx, "dd_dx");
+            require_matching_dtype(dt, dd_du, "dd_du");
+            require_matching_dtype(dt, mat_m, "mat_m");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_sparse_dense_chain_update_cpu<Real>(
+                        static_cast<Real*>(jac.data()),
+                        static_cast<const Real*>(ju.data()),
+                        static_cast<const Real*>(dd_dx.data()),
+                        static_cast<const Real*>(dd_du.data()),
+                        static_cast<const Real*>(mat_m.data()),
+                        batch, n, num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_sparse_dense_chain_update_cuda<Real>(
+                        static_cast<Real*>(jac.data()),
+                        static_cast<const Real*>(ju.data()),
+                        static_cast<const Real*>(dd_dx.data()),
+                        static_cast<const Real*>(dd_du.data()),
+                        static_cast<const Real*>(mat_m.data()),
+                        batch, n,
+                        resolve_cuda_stream_for_py(stream, "sparse_dense_chain_update"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("jac"),
+        nb::arg("ju"),
+        nb::arg("dd_dx"),
+        nb::arg("dd_du"),
+        nb::arg("mat_m"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "linear_residual_check_into",
+        [require_bool_arr](
+            const nb::ndarray<nb::ro>& jac,
+            const nb::ndarray<nb::ro>& rhs,
+            const nb::ndarray<nb::ro>& step,
+            const nb::ndarray<>& ok,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_c_contiguous(jac, "jac");
+            require_c_contiguous(rhs, "rhs");
+            require_c_contiguous(step, "step");
+            require_bool_arr(ok, "ok");
+            const auto batch = tenuon::core::checked_index(rhs.shape(0), "rhs");
+            const auto n3 = tenuon::core::checked_index(rhs.shape(1), "rhs");
+            if (rhs.ndim() != 2U) {
+                throw nb::value_error("rhs must have shape (B, M)");
+            }
+            const auto bu = static_cast<std::size_t>(batch);
+            const auto n3u = static_cast<std::size_t>(n3);
+            if (jac.ndim() != 3U || jac.shape(0) != bu || jac.shape(1) != n3u || jac.shape(2) != n3u) {
+                throw nb::value_error("jac must have shape (B, M, M)");
+            }
+            if (step.ndim() != 2U || step.shape(0) != bu || step.shape(1) != n3u) {
+                throw nb::value_error("step must have shape (B, M)");
+            }
+            if (ok.ndim() != 1U || ok.shape(0) != bu) {
+                throw nb::value_error("ok must have shape (B,)");
+            }
+            const auto backend = backend_from_dlpack(jac, "jac");
+            const auto dt = jac.dtype();
+            require_matching_backend(backend, rhs, "rhs");
+            require_matching_backend(backend, step, "step");
+            require_matching_backend(backend, ok, "ok");
+            require_matching_dtype(dt, rhs, "rhs");
+            require_matching_dtype(dt, step, "step");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_linear_residual_check_cpu<Real>(
+                        static_cast<const Real*>(jac.data()),
+                        static_cast<const Real*>(rhs.data()),
+                        static_cast<const Real*>(step.data()),
+                        batch, n3,
+                        static_cast<bool*>(ok.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_linear_residual_check_cuda<Real>(
+                        static_cast<const Real*>(jac.data()),
+                        static_cast<const Real*>(rhs.data()),
+                        static_cast<const Real*>(step.data()),
+                        batch, n3,
+                        static_cast<bool*>(ok.data()),
+                        resolve_cuda_stream_for_py(stream, "linear_residual_check"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("jac"),
+        nb::arg("rhs"),
+        nb::arg("step"),
+        nb::arg("ok"),
         nb::arg("stream") = nullptr,
         nb::arg("num_threads") = 0);
 }

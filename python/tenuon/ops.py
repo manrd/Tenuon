@@ -29,7 +29,15 @@ __all__ = [
     "biot_savart_ray_matrix",
     "biot_savart_segment_eval",
     "biot_savart_segment_matrix",
+    "block3_schur_recover",
+    "block3_schur_reduce",
+    "block3_schur_rhs_reduce",
     "fused_update_vec3",
+    "laplace_2d_segment_stream_const",
+    "laplace_2d_segment_stream_linear",
+    "laplace_2d_segment_velocity_const",
+    "laplace_2d_segment_velocity_eval",
+    "laplace_2d_segment_velocity_linear",
     "laplace_polygon_double_sets",
     "laplace_polygon_eval",
     "laplace_polygon_matrices",
@@ -37,9 +45,11 @@ __all__ = [
     "laplace_polygon_single_matvec",
     "laplace_polygon_velocity_double",
     "laplace_polygon_velocity_single",
+    "linear_residual_check",
     "matrix_add_layout",
     "matrix_copy_layout",
     "precompute_polygons_3d",
+    "sparse_dense_chain_update",
 ]
 
 
@@ -78,7 +88,7 @@ def _resolve_dtype_name(dtype) -> str:
 
 def _alloc_like(ref, shape: tuple[int, ...], *, order: str = "C", dtype=None):
     """Allocate an uninitialized array matching the device of *ref* and optional *dtype*."""
-    if isinstance(ref, np.ndarray):
+    if type(ref) is np.ndarray or isinstance(ref, np.ndarray):
         np_dt = ref.dtype if dtype is None else np.dtype(_resolve_dtype_name(dtype))
         return np.empty(shape, dtype=np_dt, order=order)
     if isinstance(ref, _tenuon.DeviceBuffer):
@@ -2193,3 +2203,591 @@ def biot_savart_2d_proj_vjp(
         _coerce_num_threads(num_threads),
     )
     return g_targets, g_normals, g_target_rc2, g_sources, g_weight, g_src_rc2, g_axis
+
+
+def _alloc_typed_like(ref, shape: tuple[int, ...], kind: str):
+    """Allocate a C-contiguous bool or int64 array on the same device as *ref*."""
+    if type(ref) is np.ndarray:
+        return np.empty(shape, dtype=np.bool_ if kind == "bool" else np.int64, order="C")
+    if isinstance(ref, np.ndarray):
+        dt = np.bool_ if kind == "bool" else np.int64
+        return np.empty(shape, dtype=dt, order="C")
+    if hasattr(ref, "new_empty"):
+        import torch
+
+        dt = torch.bool if kind == "bool" else torch.int64
+        return ref.new_empty(shape, dtype=dt)
+    if hasattr(ref, "__cuda_array_interface__"):
+        import cupy as cp
+
+        dt = cp.bool_ if kind == "bool" else cp.int64
+        return cp.empty(shape, dtype=dt, order="C")
+    dt = np.bool_ if kind == "bool" else np.int64
+    return np.empty(shape, dtype=dt, order="C")
+
+
+def _ensure_int64_contig(arr):
+    """Return *arr* as a C-contiguous int64 array on the same device."""
+    if type(arr) is np.ndarray:
+        if arr.dtype == np.int64 and arr.flags.c_contiguous:
+            return arr
+        return np.ascontiguousarray(arr, dtype=np.int64)
+    if isinstance(arr, np.ndarray):
+        if arr.dtype == np.int64 and arr.flags.c_contiguous:
+            return arr
+        return np.ascontiguousarray(arr, dtype=np.int64)
+    if hasattr(arr, "new_empty"):
+        import torch
+
+        if arr.dtype == torch.int64 and arr.is_contiguous():
+            return arr
+        return arr.to(dtype=torch.int64).contiguous()
+    if hasattr(arr, "__cuda_array_interface__"):
+        import cupy as cp
+
+        return cp.ascontiguousarray(arr, dtype=cp.int64)
+    return np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def laplace_2d_segment_stream_linear(
+    targets,
+    seg_start,
+    seg_end,
+    *,
+    mirror_y_sign: float = 0.0,
+    clean_eta_tol: float = 1.0e-12,
+    out_1=None,
+    out_2=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate linear-density 2D logarithmic stream-function influence matrices.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target coordinates, shape ``(N_t, 2)``.
+    seg_start, seg_end : array_like
+        Segment start and end coordinates, shape ``(N_s, 2)``.
+    mirror_y_sign : float, default=0.0
+        Multiplier for the reflected image segment across ``y = 0`` (0 disables).
+    clean_eta_tol : float, default=1e-12
+        Relative normal-distance tolerance below which ``eta`` snaps to ``+0``
+        for the primary segment.
+    out_1, out_2 : array_like or None, optional
+        Optional preallocated output arrays of shape ``(N_t, N_s)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    tuple of array_like
+        ``(psi_1, psi_2)`` matrices of shape ``(N_t, N_s)``.
+    """
+    nt = int(targets.shape[0])
+    ns = int(seg_start.shape[0])
+    o1 = _alloc_like(targets, (nt, ns)) if out_1 is None else out_1
+    o2 = _alloc_like(targets, (nt, ns)) if out_2 is None else out_2
+    _tenuon.laplace_2d_segment_stream_linear_into(
+        targets,
+        seg_start,
+        seg_end,
+        float(mirror_y_sign),
+        float(clean_eta_tol),
+        o1,
+        o2,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return o1, o2
+
+
+def laplace_2d_segment_stream_const(
+    targets,
+    seg_start,
+    seg_end,
+    *,
+    branch: str = "neg_normal",
+    include_theta: bool = False,
+    mirror_y_sign: float = 0.0,
+    clean_eta_tol: float = 1.0e-12,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate constant-density 2D angular stream-function influence matrix.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target coordinates, shape ``(N_t, 2)``.
+    seg_start, seg_end : array_like
+        Segment start and end coordinates, shape ``(N_s, 2)``.
+    branch : {'neg_normal', 'pos_tangent', 'global_neg_y'}, default='neg_normal'
+        Branch-cut convention for the multivalued polar angle integral.
+    include_theta : bool, default=False
+        Add ``theta * L / (2 * pi)`` to convert from local to global angle.
+    mirror_y_sign : float, default=0.0
+        Multiplier for the reflected image segment across ``y = 0`` (uses
+        ``'global_neg_y'`` branch when nonzero).
+    clean_eta_tol : float, default=1e-12
+        Relative normal-distance tolerance below which ``eta`` snaps to ``+0``.
+    out : array_like or None, optional
+        Optional preallocated output array of shape ``(N_t, N_s)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Stream-function influence matrix of shape ``(N_t, N_s)``.
+    """
+    nt = int(targets.shape[0])
+    ns = int(seg_start.shape[0])
+    o = _alloc_like(targets, (nt, ns)) if out is None else out
+    _tenuon.laplace_2d_segment_stream_const_into(
+        targets,
+        seg_start,
+        seg_end,
+        str(branch),
+        bool(include_theta),
+        float(mirror_y_sign),
+        float(clean_eta_tol),
+        o,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return o
+
+
+def laplace_2d_segment_velocity_linear(
+    targets,
+    seg_start,
+    seg_end,
+    *,
+    mirror_y_sign: float = 0.0,
+    out_1=None,
+    out_2=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate linear-density 2D segment velocity influence tensors.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target coordinates, shape ``(N_t, 2)``.
+    seg_start, seg_end : array_like
+        Segment start and end coordinates, shape ``(N_s, 2)``.
+    mirror_y_sign : float, default=0.0
+        Multiplier for the reflected image segment across ``y = 0`` (0 disables).
+    out_1, out_2 : array_like or None, optional
+        Optional preallocated output arrays of shape ``(N_t, 2, N_s)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    tuple of array_like
+        ``(g1, g2)`` tensors of shape ``(N_t, 2, N_s)``.
+    """
+    nt = int(targets.shape[0])
+    ns = int(seg_start.shape[0])
+    o1 = _alloc_like(targets, (nt, 2, ns)) if out_1 is None else out_1
+    o2 = _alloc_like(targets, (nt, 2, ns)) if out_2 is None else out_2
+    _tenuon.laplace_2d_segment_velocity_linear_into(
+        targets,
+        seg_start,
+        seg_end,
+        float(mirror_y_sign),
+        o1,
+        o2,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return o1, o2
+
+
+def laplace_2d_segment_velocity_const(
+    targets,
+    seg_start,
+    seg_end,
+    *,
+    mirror_y_sign: float = 0.0,
+    clean_eta_tol: float = 1.0e-12,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate constant-density 2D segment velocity influence tensor.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target coordinates, shape ``(N_t, 2)``.
+    seg_start, seg_end : array_like
+        Segment start and end coordinates, shape ``(N_s, 2)``.
+    mirror_y_sign : float, default=0.0
+        Multiplier for the reflected image segment across ``y = 0`` (0 disables).
+    clean_eta_tol : float, default=1e-12
+        Relative normal-distance tolerance below which ``eta`` snaps to ``+0``.
+    out : array_like or None, optional
+        Optional preallocated output array of shape ``(N_t, 2, N_s)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Velocity influence tensor of shape ``(N_t, 2, N_s)``.
+    """
+    nt = int(targets.shape[0])
+    ns = int(seg_start.shape[0])
+    o = _alloc_like(targets, (nt, 2, ns)) if out is None else out
+    _tenuon.laplace_2d_segment_velocity_const_into(
+        targets,
+        seg_start,
+        seg_end,
+        float(mirror_y_sign),
+        float(clean_eta_tol),
+        o,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return o
+
+
+def laplace_2d_segment_velocity_eval(
+    targets,
+    seg_start,
+    seg_end,
+    strength_1,
+    strength_2=None,
+    *,
+    const_strength=None,
+    mirror_y_linear_sign: float = 0.0,
+    mirror_y_const_sign: float = 0.0,
+    clean_eta_tol: float = 1.0e-12,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate matrix-free 2D velocity induced by linear and optional constant sheets.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target coordinates, shape ``(N_t, 2)``.
+    seg_start, seg_end : array_like
+        Segment start and end coordinates, shape ``(N_s, 2)``.
+    strength_1 : array_like or None
+        Linear sheet start strength, shape ``(N_s,)``.
+    strength_2 : array_like or None, optional
+        Linear sheet end strength, shape ``(N_s,)``.
+    const_strength : array_like or None, optional
+        Optional constant sheet strength, shape ``(N_s,)``.
+    mirror_y_linear_sign : float, default=0.0
+        Mirror multiplier across ``y = 0`` for the linear term.
+    mirror_y_const_sign : float, default=0.0
+        Mirror multiplier across ``y = 0`` for the constant term.
+    clean_eta_tol : float, default=1e-12
+        Relative normal-distance tolerance below which ``eta`` snaps to ``+0``.
+    out : array_like or None, optional
+        Optional preallocated output array of shape ``(N_t, 2)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Induced velocity array of shape ``(N_t, 2)``.
+    """
+    nt = int(targets.shape[0])
+    o = _alloc_like(targets, (nt, 2)) if out is None else out
+    _tenuon.laplace_2d_segment_velocity_eval_into(
+        targets,
+        seg_start,
+        seg_end,
+        strength_1,
+        strength_2,
+        const_strength,
+        float(mirror_y_linear_sign),
+        float(mirror_y_const_sign),
+        float(clean_eta_tol),
+        o,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return o
+
+
+def block3_schur_reduce(
+    jac,
+    rhs,
+    order,
+    parents,
+    *,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Eliminate local DOFs ``(3g, 3g+2)`` of a batched 3-DOF block-DAG system.
+
+    Parameters
+    ----------
+    jac : array_like
+        System matrices, shape ``(B, 3N, 3N)``.
+    rhs : array_like
+        Right-hand sides, shape ``(B, 3N)``.
+    order : array_like
+        Topological elimination order per batch item, shape ``(B, N)``.
+    parents : array_like
+        At most two upstream parent node indices per node (``-1`` if absent),
+        shape ``(B, N, 2)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    tuple of array_like
+        ``(a, b, bad, pivots, scale)`` with shapes ``(3, B, N, N)``,
+        ``(3, B, N)``, ``(B,)`` (bool), ``(B, N, 2)`` (int64), and
+        ``(B, N, 2, 3)``.
+    """
+    batch = int(rhs.shape[0])
+    n = int(rhs.shape[1]) // 3
+    order_i = _ensure_int64_contig(order)
+    parents_i = _ensure_int64_contig(parents)
+    a = _alloc_like(jac, (3, batch, n, n))
+    b = _alloc_like(jac, (3, batch, n))
+    bad = _alloc_typed_like(jac, (batch,), "bool")
+    pivots = _alloc_typed_like(jac, (batch, n, 2), "int64")
+    scale = _alloc_like(jac, (batch, n, 2, 3))
+    _tenuon.block3_schur_reduce_into(
+        jac,
+        rhs,
+        order_i,
+        parents_i,
+        a,
+        b,
+        bad,
+        pivots,
+        scale,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return a, b, bad, pivots, scale
+
+
+def block3_schur_rhs_reduce(
+    jac,
+    rhs,
+    order,
+    parents,
+    b0,
+    bad,
+    pivots,
+    scale,
+    *,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Apply saved 3-DOF block-DAG Schur elimination operations to a new RHS.
+
+    Parameters
+    ----------
+    jac : array_like
+        System matrices, shape ``(B, 3N, 3N)``.
+    rhs : array_like
+        New right-hand sides, shape ``(B, 3N)``.
+    order : array_like
+        Topological elimination order per batch item, shape ``(B, N)``.
+    parents : array_like
+        Upstream parent indices per node, shape ``(B, N, 2)``.
+    b0 : array_like
+        Right-hand sides from the initial factorization, shape ``(3, B, N)``.
+    bad : array_like
+        Boolean singularity flags, shape ``(B,)``.
+    pivots : array_like
+        Saved pivot row indices, shape ``(B, N, 2)``.
+    scale : array_like
+        Saved pivot values and elimination factors, shape ``(B, N, 2, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Reduced right-hand side array ``b`` of shape ``(3, B, N)``.
+    """
+    order_i = _ensure_int64_contig(order)
+    parents_i = _ensure_int64_contig(parents)
+    pivots_i = _ensure_int64_contig(pivots)
+    b = _alloc_like(jac, tuple(b0.shape))
+    _tenuon.block3_schur_rhs_reduce_into(
+        jac,
+        rhs,
+        order_i,
+        parents_i,
+        b0,
+        bad,
+        pivots_i,
+        scale,
+        b,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return b
+
+
+def block3_schur_recover(
+    a,
+    b,
+    x1,
+    bad,
+    *,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Recover local DOFs ``(3g, 3g+2)`` from the reduced solution ``x1``.
+
+    Parameters
+    ----------
+    a : array_like
+        Elimination coefficients, shape ``(3, B, N, N)``.
+    b : array_like
+        Elimination right-hand sides, shape ``(3, B, N)``.
+    x1 : array_like
+        Reduced system solution, shape ``(B, N)``.
+    bad : array_like
+        Boolean singularity flags, shape ``(B,)``.
+    out : array_like or None, optional
+        Optional preallocated output array of shape ``(B, 3N)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Full solution array of shape ``(B, 3N)``.
+    """
+    batch = int(x1.shape[0])
+    n = int(x1.shape[1])
+    o = _alloc_like(a, (batch, 3 * n)) if out is None else out
+    _tenuon.block3_schur_recover_into(
+        a,
+        b,
+        x1,
+        bad,
+        o,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return o
+
+
+def sparse_dense_chain_update(
+    jac,
+    ju,
+    dd_dx,
+    dd_du,
+    mat_m,
+    *,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Update columns ``3j+1`` of ``jac`` in place via sparse-dense chain rule.
+
+    Computes ``jac[b, r, 3j+1] = jac[b, r, 3j+1] * dd_dx[b, j] + sum_k g[k] * mat_m[b, k, j]``
+    with ``g[k] = ju[b, r, k] + jac[b, r, 3k+1] * dd_du[b, k]``, skipping zero ``g[k]``.
+
+    Parameters
+    ----------
+    jac : array_like
+        Jacobian array updated in place, shape ``(B, 3N, 3N)``.
+    ju : array_like
+        Sensitivity with respect to the coupled variable, shape ``(B, 3N, N)``.
+    dd_dx, dd_du : array_like
+        Chain derivatives, shape ``(B, N)``.
+    mat_m : array_like
+        Dense coupling sensitivity matrix, shape ``(B, N, N)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        The updated ``jac`` array.
+    """
+    _tenuon.sparse_dense_chain_update_into(
+        jac,
+        ju,
+        dd_dx,
+        dd_du,
+        mat_m,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return jac
+
+
+def linear_residual_check(
+    jac,
+    rhs,
+    step,
+    *,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Check row-wise backward error for a batched linear solve.
+
+    Parameters
+    ----------
+    jac : array_like
+        System matrices, shape ``(B, M, M)``.
+    rhs : array_like
+        Right-hand sides, shape ``(B, M)``.
+    step : array_like
+        Candidate solutions, shape ``(B, M)``.
+    out : array_like or None, optional
+        Optional preallocated bool output array of shape ``(B,)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Boolean mask of shape ``(B,)`` marking cases that pass every row bound.
+    """
+    batch = int(rhs.shape[0])
+    o = _alloc_typed_like(jac, (batch,), "bool") if out is None else out
+    _tenuon.linear_residual_check_into(
+        jac,
+        rhs,
+        step,
+        o,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return o

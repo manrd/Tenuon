@@ -8,6 +8,8 @@
 #include "tenuon/ops/biot_savart.cuh"
 #include "tenuon/ops/biot_savart_loop.cuh"
 #include "tenuon/ops/biot_savart_vjp.cuh"
+#include "tenuon/ops/block_elim.cuh"
+#include "tenuon/ops/laplace_2d.cuh"
 #include "tenuon/ops/laplace_polygon.cuh"
 #include "tenuon/ops/matrix_layout.cuh"
 
@@ -288,6 +290,138 @@ void launch_biot_savart_2d_proj_vjp_cpu(
     Proj2DVjpOut<Real> out,
     int num_threads = 0);
 
+// ---------------------------------------------------------------------------
+// 2D segment Laplace and 3-DOF block-DAG Schur elimination CPU entry points
+// ---------------------------------------------------------------------------
+template <typename Real>
+void launch_laplace_2d_segment_stream_linear_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out_1,
+    Real* out_2,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_laplace_2d_segment_stream_const_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    StreamBranch2D branch,
+    bool include_theta,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_linear_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real* out_1,
+    Real* out_2,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_const_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_eval_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    const Real* strength_1,
+    const Real* strength_2,
+    const Real* const_strength,
+    Real mirror_y_linear_sign,
+    Real mirror_y_const_sign,
+    Real clean_eta_tol,
+    Real* out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_block3_schur_reduce_cpu(
+    const Real* jac,
+    const Real* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* a,
+    Real* b,
+    bool* bad,
+    std::int64_t* pivots,
+    Real* scale,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_block3_schur_rhs_reduce_cpu(
+    const Real* jac,
+    const Real* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    const Real* b0,
+    const bool* bad,
+    const std::int64_t* pivots,
+    const Real* scale,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* b,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_block3_schur_recover_cpu(
+    const Real* a,
+    const Real* b,
+    const Real* x1,
+    const bool* bad,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_sparse_dense_chain_update_cpu(
+    Real* jac,
+    const Real* ju,
+    const Real* dd_dx,
+    const Real* dd_du,
+    const Real* mat_m,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_linear_residual_check_cpu(
+    const Real* jac,
+    const Real* rhs,
+    const Real* step,
+    tenuon::core::Index batch,
+    tenuon::core::Index n3,
+    bool* ok,
+    int num_threads = 0);
+
 #if TENUON_CUDA_ENABLED
 // ---------------------------------------------------------------------------
 // Biot-Savart and vec_ops CUDA entry points
@@ -565,6 +699,138 @@ void launch_biot_savart_2d_proj_vjp_cuda(
     TargetCoreView<Real> target_core,
     const Real* adj_out,
     Proj2DVjpOut<Real> out,
+    const tenuon::core::Stream& stream);
+
+// ---------------------------------------------------------------------------
+// 2D segment Laplace and 3-DOF block-DAG Schur elimination CUDA entry points
+// ---------------------------------------------------------------------------
+template <typename Real>
+void launch_laplace_2d_segment_stream_linear_cuda(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out_1,
+    Real* out_2,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_laplace_2d_segment_stream_const_cuda(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    StreamBranch2D branch,
+    bool include_theta,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_linear_cuda(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real* out_1,
+    Real* out_2,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_const_cuda(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    Real mirror_y_sign,
+    Real clean_eta_tol,
+    Real* out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_laplace_2d_segment_velocity_eval_cuda(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* seg_start,
+    const Real* seg_end,
+    tenuon::core::Index n_s,
+    const Real* strength_1,
+    const Real* strength_2,
+    const Real* const_strength,
+    Real mirror_y_linear_sign,
+    Real mirror_y_const_sign,
+    Real clean_eta_tol,
+    Real* out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_block3_schur_reduce_cuda(
+    const Real* jac,
+    const Real* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* a,
+    Real* b,
+    bool* bad,
+    std::int64_t* pivots,
+    Real* scale,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_block3_schur_rhs_reduce_cuda(
+    const Real* jac,
+    const Real* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    const Real* b0,
+    const bool* bad,
+    const std::int64_t* pivots,
+    const Real* scale,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* b,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_block3_schur_recover_cuda(
+    const Real* a,
+    const Real* b,
+    const Real* x1,
+    const bool* bad,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    Real* out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_sparse_dense_chain_update_cuda(
+    Real* jac,
+    const Real* ju,
+    const Real* dd_dx,
+    const Real* dd_du,
+    const Real* mat_m,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_linear_residual_check_cuda(
+    const Real* jac,
+    const Real* rhs,
+    const Real* step,
+    tenuon::core::Index batch,
+    tenuon::core::Index n3,
+    bool* ok,
     const tenuon::core::Stream& stream);
 #endif
 
