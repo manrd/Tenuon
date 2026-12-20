@@ -1437,8 +1437,9 @@ inline void avx2_near_double_grad_cutoff_4(
             rx[m] = _mm256_sub_pd(txv, _mm256_set1_pd(poly.corners_proj[m].x));
             ry[m] = _mm256_sub_pd(tyv, _mm256_set1_pd(poly.corners_proj[m].y));
             rz[m] = _mm256_sub_pd(tzv, _mm256_set1_pd(poly.corners_proj[m].z));
-            const __m256d r2 = _mm256_fmadd_pd(
-                rz[m], rz[m], _mm256_fmadd_pd(ry[m], ry[m], _mm256_mul_pd(rx[m], rx[m])));
+            const __m256d r2 = _mm256_add_pd(
+                _mm256_add_pd(_mm256_mul_pd(rx[m], rx[m]), _mm256_mul_pd(ry[m], ry[m])),
+                _mm256_mul_pd(rz[m], rz[m]));
             rn[m] = _mm256_sqrt_pd(r2);
         } else {
             rx[m] = zero;
@@ -1495,9 +1496,9 @@ inline void avx2_near_double_grad_cutoff_4(
         const __m256d finite_k = _mm256_cmp_pd(_mm256_sub_pd(raw_k, raw_k), zero, _CMP_EQ_OQ);
         const __m256d k_fac = _mm256_and_pd(_mm256_and_pd(valid, finite_k), raw_k);
 
-        vx = _mm256_fmadd_pd(cx, k_fac, vx);
-        vy = _mm256_fmadd_pd(cy, k_fac, vy);
-        vz = _mm256_fmadd_pd(cz, k_fac, vz);
+        vx = _mm256_add_pd(vx, _mm256_mul_pd(cx, k_fac));
+        vy = _mm256_add_pd(vy, _mm256_mul_pd(cy, k_fac));
+        vz = _mm256_add_pd(vz, _mm256_mul_pd(cz, k_fac));
     }
     out_vx = vx;
     out_vy = vy;

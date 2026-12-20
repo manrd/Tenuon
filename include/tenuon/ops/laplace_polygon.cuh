@@ -2208,7 +2208,7 @@ void laplace_polygon_velocity_single_cuda(
     OutReal* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
     tenuon::core::require_cuda_stream(stream, "laplace_polygon_velocity_single_cuda");
-    detail::validate_far_field_ratio(far_field_ratio);
+    validate_far_field_ratio(far_field_ratio);
     if (targets.size <= 0 || polys.size <= 0) {
         return;
     }
@@ -2235,7 +2235,7 @@ void laplace_polygon_velocity_double_cuda(
     OutReal* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
     tenuon::core::require_cuda_stream(stream, "laplace_polygon_velocity_double_cuda");
-    detail::validate_far_field_ratio(far_field_ratio);
+    validate_far_field_ratio(far_field_ratio);
     if (targets.size <= 0 || polys.size <= 0) {
         return;
     }
