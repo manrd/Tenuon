@@ -17,6 +17,8 @@
 #include "tenuon/ops/simd_math_avx2.hpp"
 #endif
 
+void run_avx512_simd_math_tests();
+
 #define TENUON_TEST_CHECK(cond)                                                 \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -276,6 +278,11 @@ int main() {
     test_log_pd();
     test_log1p_pd();
     test_atan2_pd();
+    if (tenuon::ops::cpu_avx512_enabled()) {
+        run_avx512_simd_math_tests();
+    } else {
+        std::cout << "test_simd_math: skipped AVX-512 checks (AVX-512F/DQ unavailable or disabled)\n";
+    }
     std::cout << "test_simd_math: passed\n";
 #else
     std::cout << "test_simd_math: skipped (non-x86_64 target)\n";

@@ -3,18 +3,25 @@
 
 #include "tenuon/interact/vec_ops.cuh"
 #include "tenuon/ops/biot_savart_avx2.hpp"
+#include "tenuon/ops/biot_savart_avx512.hpp"
 #include "tenuon/ops/biot_savart_loop_avx2.hpp"
 #include "tenuon/ops/biot_savart_vjp_avx2.hpp"
 #include "tenuon/ops/block_elim_avx2.hpp"
 #include "tenuon/ops/laplace_2d_avx2.hpp"
+#include "tenuon/ops/laplace_2d_avx512.hpp"
 #include "tenuon/ops/laplace_polygon_avx2.hpp"
+#include "tenuon/ops/laplace_polygon_avx512.hpp"
 #include "tenuon/ops/matrix_layout_avx2.hpp"
 
 #ifndef TENUON_HAVE_AVX2_DISPATCH
 #define TENUON_HAVE_AVX2_DISPATCH 0
 #endif
 
-#if TENUON_HAVE_AVX2_DISPATCH
+#ifndef TENUON_HAVE_AVX512_DISPATCH
+#define TENUON_HAVE_AVX512_DISPATCH 0
+#endif
+
+#if TENUON_HAVE_AVX2_DISPATCH || TENUON_HAVE_AVX512_DISPATCH
 #include <cstdlib>
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -73,11 +80,78 @@ bool probe_cpu_avx2() noexcept {
 }
 #endif
 
+#if TENUON_HAVE_AVX512_DISPATCH
+bool env_disables_avx512() noexcept {
+#if defined(_MSC_VER)
+    char* buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, "TENUON_DISABLE_AVX512") == 0 && buf != nullptr) {
+        const bool disabled = (buf[0] == '1' && buf[1] == '\0');
+        std::free(buf);
+        return disabled;
+    }
+    return false;
+#else
+    const char* val = std::getenv("TENUON_DISABLE_AVX512");
+    return val != nullptr && val[0] == '1' && val[1] == '\0';
+#endif
+}
+
+bool probe_cpu_avx512() noexcept {
+#if TENUON_HAVE_AVX2_DISPATCH
+    if (env_disables_avx2() || env_disables_avx512()) {
+        return false;
+    }
+#else
+    if (env_disables_avx512()) {
+        return false;
+    }
+#endif
+#if defined(_MSC_VER)
+    int info[4] = {0, 0, 0, 0};
+    __cpuidex(info, 0, 0);
+    if (info[0] < 7) {
+        return false;
+    }
+    __cpuidex(info, 1, 0);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    const bool avx = (info[2] & (1 << 28)) != 0;
+    const bool fma = (info[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !fma) {
+        return false;
+    }
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0xE6ULL) != 0xE6ULL) {
+        return false;
+    }
+    __cpuidex(info, 7, 0);
+    const bool avx512f = (info[1] & (1 << 16)) != 0;
+    const bool avx512dq = (info[1] & (1 << 17)) != 0;
+    return avx512f && avx512dq;
+#elif defined(__GNUC__) || defined(__clang__)
+    return (__builtin_cpu_supports("avx512f") != 0) &&
+           (__builtin_cpu_supports("avx512dq") != 0) &&
+           (__builtin_cpu_supports("fma") != 0);
+#else
+    return false;
+#endif
+}
+#endif
+
 }  // namespace
 
 bool cpu_avx2_enabled() noexcept {
 #if TENUON_HAVE_AVX2_DISPATCH
     static const bool supported = probe_cpu_avx2();
+    return supported;
+#else
+    return false;
+#endif
+}
+
+bool cpu_avx512_enabled() noexcept {
+#if TENUON_HAVE_AVX512_DISPATCH
+    static const bool supported = probe_cpu_avx512();
     return supported;
 #else
     return false;
@@ -143,6 +217,10 @@ void launch_biot_savart_2d_proj_cpu(
     Real* out,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::biot_savart_2d_proj_cpu_avx512(targets, sources, axis, target_core, out, num_threads);
+            return;
+        }
         if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::biot_savart_2d_proj_cpu_avx2(targets, sources, axis, target_core, out, num_threads);
             return;
@@ -163,6 +241,11 @@ void launch_biot_savart_open_polyline_eval_cpu(
     AccumulateMode acc_mode,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (reg == Regularization::FiniteScully && TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::biot_savart_open_polyline_eval_cpu_avx512(
+                targets, sources, target_core, out, include_segments, include_rays, num_threads);
+            return;
+        }
         if (reg == Regularization::FiniteScully && TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::biot_savart_open_polyline_eval_cpu_avx2(
                 targets, sources, target_core, out, include_segments, include_rays, num_threads);
@@ -184,6 +267,11 @@ void launch_biot_savart_open_polyline_matrix_cpu(
     Regularization reg,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (reg == Regularization::FiniteScully && TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::biot_savart_open_polyline_matrix_cpu_avx512(
+                targets, sources, target_core, out, include_segments, include_rays, num_threads);
+            return;
+        }
         if (reg == Regularization::FiniteScully && TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::biot_savart_open_polyline_matrix_cpu_avx2(
                 targets, sources, target_core, out, include_segments, include_rays, num_threads);
@@ -205,6 +293,11 @@ void launch_biot_savart_open_polyline_tensor_cpu(
     Regularization reg,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (reg == Regularization::FiniteScully && TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::biot_savart_open_polyline_tensor_cpu_avx512(
+                targets, sources, target_core, out, include_segments, include_rays, num_threads);
+            return;
+        }
         if (reg == Regularization::FiniteScully && TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::biot_savart_open_polyline_tensor_cpu_avx2(
                 targets, sources, target_core, out, include_segments, include_rays, num_threads);
@@ -266,6 +359,12 @@ void launch_laplace_polygon_matrices_cpu(
     tenuon::core::MatrixView<OutReal> out_double,
     tenuon::core::MatrixView<OutReal> out_single,
     int num_threads) {
+    if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+        detail::laplace_polygon_matrices_cpu_avx512<OutReal>(
+            targets, polys, plane_limit, far_field_ratio, far_mode,
+            out_double, out_single, num_threads);
+        return;
+    }
     if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
         detail::laplace_polygon_matrices_cpu_avx2<OutReal>(
             targets, polys, plane_limit, far_field_ratio, far_mode,
@@ -326,6 +425,12 @@ void launch_laplace_polygon_pair_system_cpu(
     tenuon::core::MatrixView<OutReal> out_double,
     double* out_rhs,
     int num_threads) {
+    if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+        detail::laplace_polygon_pair_system_cpu_avx512<OutReal>(
+            targets, polys_a, polys_b, pair_scale, sigma, n_cols,
+            plane_limit, far_field_ratio, far_mode, out_double, out_rhs, num_threads);
+        return;
+    }
     if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
         detail::laplace_polygon_pair_system_cpu_avx2<OutReal>(
             targets, polys_a, polys_b, pair_scale, sigma, n_cols,
@@ -750,6 +855,11 @@ void launch_laplace_2d_segment_stream_linear_cpu(
     Real* out_2,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::laplace_2d_segment_stream_linear_cpu_avx512(
+                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2, num_threads);
+            return;
+        }
         if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::laplace_2d_segment_stream_linear_cpu_avx2(
                 targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2, num_threads);
@@ -774,6 +884,12 @@ void launch_laplace_2d_segment_stream_const_cpu(
     Real* out,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::laplace_2d_segment_stream_const_cpu_avx512(
+                targets, n_t, seg_start, seg_end, n_s, branch, include_theta,
+                mirror_y_sign, clean_eta_tol, out, num_threads);
+            return;
+        }
         if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::laplace_2d_segment_stream_const_cpu_avx2(
                 targets, n_t, seg_start, seg_end, n_s, branch, include_theta,
@@ -798,6 +914,11 @@ void launch_laplace_2d_segment_velocity_linear_cpu(
     Real* out_2,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::laplace_2d_segment_velocity_linear_cpu_avx512(
+                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+            return;
+        }
         if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::laplace_2d_segment_velocity_linear_cpu_avx2(
                 targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
@@ -820,6 +941,11 @@ void launch_laplace_2d_segment_velocity_const_cpu(
     Real* out,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::laplace_2d_segment_velocity_const_cpu_avx512(
+                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out, num_threads);
+            return;
+        }
         if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::laplace_2d_segment_velocity_const_cpu_avx2(
                 targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out, num_threads);
@@ -846,6 +972,12 @@ void launch_laplace_2d_segment_velocity_eval_cpu(
     Real* out,
     int num_threads) {
     if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::laplace_2d_segment_velocity_eval_cpu_avx512(
+                targets, n_t, seg_start, seg_end, n_s, strength_1, strength_2, const_strength,
+                mirror_y_linear_sign, mirror_y_const_sign, clean_eta_tol, out, num_threads);
+            return;
+        }
         if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::laplace_2d_segment_velocity_eval_cpu_avx2(
                 targets, n_t, seg_start, seg_end, n_s, strength_1, strength_2, const_strength,

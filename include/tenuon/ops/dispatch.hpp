@@ -18,6 +18,9 @@ namespace tenuon::ops {
 /// Return true if the current CPU supports runtime-dispatched AVX2 kernels.
 [[nodiscard]] bool cpu_avx2_enabled() noexcept;
 
+/// Return true if the current CPU supports runtime-dispatched AVX-512F/DQ kernels.
+[[nodiscard]] bool cpu_avx512_enabled() noexcept;
+
 // ---------------------------------------------------------------------------
 // Biot-Savart and vec_ops CPU entry points
 // ---------------------------------------------------------------------------

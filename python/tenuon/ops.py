@@ -8,6 +8,11 @@ import numpy as np
 from tenuon import _tenuon
 from tenuon._tenuon import DenseLU, Polygon3DGeom
 
+_F64_DTYPE = np.dtype(np.float64)
+_F32_DTYPE = np.dtype(np.float32)
+_INT32_DTYPE = np.dtype(np.int32)
+_INT64_DTYPE = np.dtype(np.int64)
+
 __all__ = [
     "DenseLU",
     "Polygon3DGeom",
@@ -55,7 +60,9 @@ __all__ = [
 
 def _coerce_stream(stream):
     """Wrap external PyTorch or CuPy CUDA stream objects into a non-owning tenuon.Stream."""
-    if stream is None or isinstance(stream, _tenuon.Stream):
+    if stream is None:
+        return None
+    if isinstance(stream, _tenuon.Stream):
         return stream
     if hasattr(stream, "cuda_stream"):
         raw = int(stream.cuda_stream)
@@ -88,7 +95,11 @@ def _resolve_dtype_name(dtype) -> str:
 
 def _alloc_like(ref, shape: tuple[int, ...], *, order: str = "C", dtype=None):
     """Allocate an uninitialized array matching the device of *ref* and optional *dtype*."""
-    if type(ref) is np.ndarray or isinstance(ref, np.ndarray):
+    if type(ref) is np.ndarray:
+        if dtype is None:
+            return np.empty(shape, dtype=ref.dtype, order=order)
+        return np.empty(shape, dtype=np.dtype(_resolve_dtype_name(dtype)), order=order)
+    if isinstance(ref, np.ndarray):
         np_dt = ref.dtype if dtype is None else np.dtype(_resolve_dtype_name(dtype))
         return np.empty(shape, dtype=np_dt, order=order)
     if isinstance(ref, _tenuon.DeviceBuffer):
@@ -126,6 +137,8 @@ def _coerce_num_threads(num_threads: int | None) -> int:
 
 def _split_reg_radius(reg_radius):
     """Split scalar or 1D array regularization radius into (array_or_None, scalar)."""
+    if isinstance(reg_radius, (int, float)):
+        return None, float(reg_radius)
     if np.ndim(reg_radius) == 0:
         return None, float(reg_radius)
     return reg_radius, 0.0
@@ -135,6 +148,10 @@ def _coerce_index_array(arr):
     """Pass contiguous int32/int64 arrays zero-copy; coerce other integer arrays to int64."""
     if arr is None:
         return None
+    if type(arr) is np.ndarray and arr.flags.c_contiguous and (
+        arr.dtype == _INT64_DTYPE or arr.dtype == _INT32_DTYPE
+    ):
+        return arr
     if isinstance(arr, np.ndarray):
         if arr.dtype in (np.int32, np.int64) and arr.flags["C_CONTIGUOUS"]:
             return arr
@@ -2228,10 +2245,10 @@ def _alloc_typed_like(ref, shape: tuple[int, ...], kind: str):
 
 def _ensure_int64_contig(arr):
     """Return *arr* as a C-contiguous int64 array on the same device."""
+    if type(arr) is np.ndarray and arr.dtype == _INT64_DTYPE and arr.flags.c_contiguous:
+        return arr
     if type(arr) is np.ndarray:
-        if arr.dtype == np.int64 and arr.flags.c_contiguous:
-            return arr
-        return np.ascontiguousarray(arr, dtype=np.int64)
+        return np.ascontiguousarray(arr, dtype=_INT64_DTYPE)
     if isinstance(arr, np.ndarray):
         if arr.dtype == np.int64 and arr.flags.c_contiguous:
             return arr

@@ -11,6 +11,7 @@ from tenuon._tenuon import (
     Stream,
     available_backends,
     cpu_has_avx2,
+    cpu_has_avx512,
     cuda_compiled,
     cusolver_compiled,
 )
@@ -25,6 +26,7 @@ __all__ = [
     "Stream",
     "available_backends",
     "cpu_has_avx2",
+    "cpu_has_avx512",
     "cuda_compiled",
     "cusolver_compiled",
     "ops",

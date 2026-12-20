@@ -91,10 +91,13 @@ set(TENUON_DENSE_LU_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dense_lu.cu")
 set(TENUON_OPS_CPU_SOURCES
     src/ops/dispatch_cpu.cpp
     src/ops/biot_savart_avx2.cpp
+    src/ops/biot_savart_avx512.cpp
     src/ops/biot_savart_loop_avx2.cpp
     src/ops/biot_savart_vjp_avx2.cpp
     src/ops/laplace_polygon_avx2.cpp
+    src/ops/laplace_polygon_avx512.cpp
     src/ops/laplace_2d_avx2.cpp
+    src/ops/laplace_2d_avx512.cpp
     src/ops/block_elim_avx2.cpp
     src/ops/matrix_layout_avx2.cpp
 )
@@ -104,8 +107,10 @@ if(NOT TENUON_CUDA_ACTIVE)
 endif()
 
 set(TENUON_ENABLE_AVX2_DISPATCH OFF)
+set(TENUON_ENABLE_AVX512_DISPATCH OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
     set(TENUON_ENABLE_AVX2_DISPATCH ON)
+    set(TENUON_ENABLE_AVX512_DISPATCH ON)
     if(MSVC)
         set_source_files_properties(
             src/ops/biot_savart_avx2.cpp
@@ -116,6 +121,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
             src/ops/block_elim_avx2.cpp
             src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
+        )
+        set_source_files_properties(
+            src/ops/biot_savart_avx512.cpp
+            src/ops/laplace_polygon_avx512.cpp
+            src/ops/laplace_2d_avx512.cpp
+            PROPERTIES COMPILE_OPTIONS "/arch:AVX512"
         )
     else()
         set_source_files_properties(
@@ -128,6 +139,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
             src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off"
         )
+        set_source_files_properties(
+            src/ops/biot_savart_avx512.cpp
+            src/ops/laplace_polygon_avx512.cpp
+            src/ops/laplace_2d_avx512.cpp
+            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mfma;-ffp-contract=off"
+        )
     endif()
 endif()
 
@@ -135,6 +152,7 @@ add_library(tenuon_ops_cpu STATIC ${TENUON_OPS_CPU_SOURCES})
 target_link_libraries(tenuon_ops_cpu PUBLIC tenuon_core)
 target_compile_definitions(tenuon_ops_cpu PRIVATE
     TENUON_HAVE_AVX2_DISPATCH=$<BOOL:${TENUON_ENABLE_AVX2_DISPATCH}>
+    TENUON_HAVE_AVX512_DISPATCH=$<BOOL:${TENUON_ENABLE_AVX512_DISPATCH}>
 )
 tenuon_apply_cxx_flags(tenuon_ops_cpu)
 set_target_properties(tenuon_ops_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -238,17 +256,40 @@ if(TENUON_BUILD_TESTS)
     tenuon_add_cpp_test(test_laplace_polygon tests/cpp/test_laplace_polygon.cu)
     tenuon_add_cpp_test(test_panel2d_and_block_elim tests/cpp/test_panel2d_and_block_elim.cu)
 
-    add_executable(test_simd_math tests/cpp/test_simd_math.cpp)
+    add_executable(test_simd_math
+        tests/cpp/test_simd_math.cpp
+        tests/cpp/test_simd_math_avx512.cpp
+    )
     target_link_libraries(test_simd_math PRIVATE tenuon_ops)
     target_compile_definitions(test_simd_math PRIVATE
         TENUON_HAVE_AVX2_DISPATCH=$<BOOL:${TENUON_ENABLE_AVX2_DISPATCH}>
+        TENUON_HAVE_AVX512_DISPATCH=$<BOOL:${TENUON_ENABLE_AVX512_DISPATCH}>
     )
     tenuon_apply_cxx_flags(test_simd_math)
     if(TENUON_ENABLE_AVX2_DISPATCH)
         if(MSVC)
-            target_compile_options(test_simd_math PRIVATE "/arch:AVX2")
+            set_source_files_properties(
+                tests/cpp/test_simd_math.cpp
+                PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
+            )
         else()
-            target_compile_options(test_simd_math PRIVATE "-mavx2" "-mfma" "-ffp-contract=off")
+            set_source_files_properties(
+                tests/cpp/test_simd_math.cpp
+                PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off"
+            )
+        endif()
+    endif()
+    if(TENUON_ENABLE_AVX512_DISPATCH)
+        if(MSVC)
+            set_source_files_properties(
+                tests/cpp/test_simd_math_avx512.cpp
+                PROPERTIES COMPILE_OPTIONS "/arch:AVX512"
+            )
+        else()
+            set_source_files_properties(
+                tests/cpp/test_simd_math_avx512.cpp
+                PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mfma;-ffp-contract=off"
+            )
         endif()
     endif()
     add_test(NAME test_simd_math COMMAND test_simd_math)

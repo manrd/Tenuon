@@ -1137,6 +1137,7 @@ void bind_ops(nb::module_& m) {
         nb::arg("num_threads") = 0);
 
     m.def("cpu_has_avx2", []() { return tenuon::ops::cpu_avx2_enabled(); });
+    m.def("cpu_has_avx512", []() { return tenuon::ops::cpu_avx512_enabled(); });
 
     m.def(
         "biot_savart_2d_proj_into",
