@@ -1,6 +1,9 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include "tenuon/core/stream.hpp"
 
+#include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -116,5 +119,80 @@ void Stream::release() noexcept {
     backend_ = Backend::Cpu;
     owned_ = false;
 }
+
+#if TENUON_GPU_ENABLED
+#if TENUON_CUDA_ENABLED
+namespace {
+
+// One stream-ordered memory pool per device, owned by Tenuon.
+// The CUDA default pool has a release threshold of zero: it gives its free
+// memory back to the operating system at every synchronization, so the next
+// allocation must map new pages. On some drivers that costs milliseconds per
+// call. The Tenuon pool keeps up to one quarter of the device memory cached
+// (CUDA C++ Programming Guide, "Stream Ordered Memory Allocator", physical
+// page caching behavior). The pool does not change the default pool that
+// other libraries in the same process use.
+constexpr int kMaxPoolDevices = 64;
+std::atomic<cudaMemPool_t> g_pools[kMaxPoolDevices] = {};
+std::mutex g_pool_mutex;
+
+cudaMemPool_t tenuon_device_pool(int dev) {
+    if (dev < 0 || dev >= kMaxPoolDevices) {
+        return nullptr;
+    }
+    cudaMemPool_t pool = g_pools[dev].load(std::memory_order_acquire);
+    if (pool != nullptr) {
+        return pool;
+    }
+    const std::lock_guard<std::mutex> lock(g_pool_mutex);
+    pool = g_pools[dev].load(std::memory_order_acquire);
+    if (pool != nullptr) {
+        return pool;
+    }
+    int supported = 0;
+    if (cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, dev) != cudaSuccess ||
+        supported == 0) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    cudaMemPoolProps props{};
+    props.allocType = cudaMemAllocationTypePinned;
+    props.handleTypes = cudaMemHandleTypeNone;
+    props.location.type = cudaMemLocationTypeDevice;
+    props.location.id = dev;
+    cudaMemPool_t created = nullptr;
+    if (cudaMemPoolCreate(&created, &props) != cudaSuccess || created == nullptr) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    std::size_t free_bytes = 0U;
+    std::size_t total_bytes = 0U;
+    std::uint64_t threshold = 256ULL << 20U;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && total_bytes > 0U) {
+        threshold = static_cast<std::uint64_t>(total_bytes / 4U);
+    } else {
+        (void)cudaGetLastError();
+    }
+    (void)cudaMemPoolSetAttribute(created, cudaMemPoolAttrReleaseThreshold, &threshold);
+    g_pools[dev].store(created, std::memory_order_release);
+    return created;
+}
+
+}  // namespace
+#endif
+
+void gpu_malloc_async(void** ptr, std::size_t bytes, Stream::NativeHandle stream_handle) {
+#if TENUON_CUDA_ENABLED
+    int dev = 0;
+    TENUON_GPU_CHECK(cudaGetDevice(&dev));
+    cudaMemPool_t pool = tenuon_device_pool(dev);
+    if (pool != nullptr) {
+        TENUON_GPU_CHECK(cudaMallocFromPoolAsync(ptr, bytes, pool, stream_handle));
+        return;
+    }
+#endif
+    TENUON_GPU_CHECK(cudaMallocAsync(ptr, bytes, stream_handle));
+}
+#endif
 
 }  // namespace tenuon::core

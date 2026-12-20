@@ -259,7 +259,7 @@ private:
 #if TENUON_GPU_ENABLED
         require_gpu_stream(stream, "DeviceBuffer::allocate");
         void* raw = nullptr;
-        TENUON_GPU_CHECK(cudaMallocAsync(&raw, bytes, stream.native_handle()));
+        gpu_malloc_async(&raw, bytes, stream.native_handle());
         return static_cast<T*>(raw);
 #else
         (void)stream;
