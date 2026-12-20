@@ -1426,7 +1426,7 @@ void biot_savart_open_polyline_masked_forward_cuda(
     if (targets.size <= 0) {
         return;
     }
-    const auto cs = tenuon::core::as_cuda_stream(stream);
+    const auto cs = stream.native_handle();
     constexpr int kBlock = 128;
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_masked_forward_kernel<Real><<<grid, kBlock, 0, cs>>>(
@@ -1449,7 +1449,7 @@ void biot_savart_open_polyline_vjp_cuda(
     if (nt <= 0 || ns <= 0) {
         return;
     }
-    const auto cs = tenuon::core::as_cuda_stream(stream);
+    const auto cs = stream.native_handle();
     const tenuon::core::Index nb = vjp_row_block_count(nt);
     const bool has_nodes = sources.has_nodes();
     const bool has_chain = sources.has_chain();
@@ -1491,7 +1491,7 @@ void biot_savart_2d_proj_vjp_cuda(
     if (nt <= 0 || ns <= 0) {
         return;
     }
-    const auto cs = tenuon::core::as_cuda_stream(stream);
+    const auto cs = stream.native_handle();
     const tenuon::core::Index nb = vjp_row_block_count(nt);
     constexpr std::size_t kSrcStride = 5U;
     const std::size_t buf_count =
