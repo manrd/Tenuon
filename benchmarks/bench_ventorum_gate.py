@@ -799,7 +799,8 @@ def _case_closed_loop_eval(size: int, dtype_name: str, ctx: Ctx) -> Prep:
 
 def _case_laplace_matrices(size: int, dtype_name: str, ctx: Ctx) -> Prep:
     host64 = _polygon_inputs(size)
-    target_dtype = _np_dtype(dtype_name)
+    # The planar Laplace geometry is always float64. dtype_name selects the out_dtype of the output.
+    target_dtype = np.float64
     corners = host64["corners"].astype(target_dtype)
     targets = host64["targets"].astype(target_dtype)
     corners_g = ctx.gpu(corners)
@@ -865,7 +866,8 @@ def _case_laplace_matrices(size: int, dtype_name: str, ctx: Ctx) -> Prep:
 
 def _case_laplace_single_matvec(size: int, dtype_name: str, ctx: Ctx) -> Prep:
     host64 = _polygon_inputs(size)
-    target_dtype = _np_dtype(dtype_name)
+    # The planar Laplace geometry is always float64. dtype_name selects the out_dtype of the output.
+    target_dtype = np.float64
     corners = host64["corners"].astype(target_dtype)
     targets = host64["targets"].astype(target_dtype)
     sigma = host64["sigma6"].astype(target_dtype)
@@ -899,7 +901,8 @@ def _case_laplace_single_matvec(size: int, dtype_name: str, ctx: Ctx) -> Prep:
 
 def _case_laplace_pair(size: int, dtype_name: str, ctx: Ctx) -> Prep:
     host64 = _polygon_inputs(size)
-    target_dtype = _np_dtype(dtype_name)
+    # The planar Laplace geometry is always float64. dtype_name selects the out_dtype of the output.
+    target_dtype = np.float64
     corners = host64["corners"].astype(target_dtype)
     targets = host64["targets"].astype(target_dtype)
     sigma = host64["sigma6"].astype(target_dtype)
@@ -947,7 +950,8 @@ def _case_laplace_pair(size: int, dtype_name: str, ctx: Ctx) -> Prep:
 
 def _case_laplace_velocity_single(size: int, dtype_name: str, ctx: Ctx) -> Prep:
     host64 = _polygon_inputs(size)
-    target_dtype = _np_dtype(dtype_name)
+    # The planar Laplace geometry is always float64. dtype_name selects the out_dtype of the output.
+    target_dtype = np.float64
     corners = host64["corners"].astype(target_dtype)
     targets = host64["targets"].astype(target_dtype)
     corners_g = ctx.gpu(corners)
@@ -983,7 +987,8 @@ def _case_laplace_velocity_single(size: int, dtype_name: str, ctx: Ctx) -> Prep:
 
 def _case_laplace_velocity_double(size: int, dtype_name: str, ctx: Ctx) -> Prep:
     host64 = _polygon_inputs(size)
-    target_dtype = _np_dtype(dtype_name)
+    # The planar Laplace geometry is always float64. dtype_name selects the out_dtype of the output.
+    target_dtype = np.float64
     corners = host64["corners"].astype(target_dtype)
     targets = host64["targets"].astype(target_dtype)
     corners_g = ctx.gpu(corners)
