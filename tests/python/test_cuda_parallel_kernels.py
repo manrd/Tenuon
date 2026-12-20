@@ -1,0 +1,307 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Parity tests for the CUDA pair-parallel and source-split kernels.
+
+The CUDA backend gives one thread to one (target, source) pair for tensor and
+matrix outputs, and one warp to one target for reductions. These tests compare
+every such path with the CPU float64 reference, check that repeated calls are
+bitwise identical, and cover the edge cases of the column scatter and the
+stream-ordered memory pool.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from tenuon import ops
+
+torch = pytest.importorskip("torch")
+if not torch.cuda.is_available():  # pragma: no cover - depends on the host
+    pytest.skip("CUDA device is not available", allow_module_level=True)
+
+TOL = {"float64": 1.0e-12, "float32": 1.0e-5}
+
+
+def _rel(got, ref) -> float:
+    g = np.asarray(got.cpu().numpy() if hasattr(got, "cpu") else got, dtype=np.float64)
+    r = np.asarray(ref, dtype=np.float64)
+    if r.size == 0:
+        return 0.0
+    return float(np.max(np.abs(g - r)) / max(float(np.max(np.abs(r))), 1.0))
+
+
+def _gpu(a, dtype=None):
+    t = torch.from_numpy(np.ascontiguousarray(a))
+    if dtype is not None:
+        t = t.to(dtype)
+    return t.cuda()
+
+
+def _polyline_case(n_t: int, n_s: int, n_verts: int, seed: int):
+    rng = np.random.default_rng(seed)
+    targets = rng.uniform(-2.0, 2.0, size=(n_t, 3))
+    normals = rng.normal(size=(n_t, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    base = rng.uniform(-1.5, 1.5, size=(n_s, 1, 3))
+    steps = rng.uniform(0.05, 0.4, size=(n_s, n_verts, 3))
+    vertices = base + np.cumsum(steps, axis=1)
+    ray = rng.normal(size=(n_s, 3))
+    ray /= np.linalg.norm(ray, axis=1, keepdims=True)
+    return {
+        "targets": targets,
+        "normals": normals,
+        "vertices": np.ascontiguousarray(vertices),
+        "ray_dir": ray,
+        "strength": rng.uniform(-2.0, 2.0, size=(n_s,)),
+        "rc2": rng.uniform(0.001, 0.01, size=(n_s,)),
+        "src_group": (np.arange(n_s) % 3).astype(np.int64),
+        "target_group": (np.arange(n_t) % 3).astype(np.int64),
+        "target_rc2": rng.uniform(0.001, 0.01, size=(n_t,)),
+    }
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("n_t,n_s", [(1, 1), (1, 37), (37, 1), (64, 64), (129, 70), (700, 33)])
+@pytest.mark.parametrize("regularization", ["finite_scully", "algebraic", "cutoff"])
+def test_open_polyline_eval_and_tensor_parity(dtype, n_t, n_s, regularization):
+    c = _polyline_case(n_t, n_s, 4, 1000 + n_t + n_s)
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    kw_cpu = dict(
+        ray_dir=c["ray_dir"], rc2=c["rc2"], src_group=c["src_group"],
+        target_group=c["target_group"], target_rc2=c["target_rc2"],
+        use_cross_group=True, regularization=regularization,
+    )
+    kw_gpu = dict(
+        ray_dir=_gpu(c["ray_dir"], tdt), rc2=_gpu(c["rc2"], tdt), src_group=_gpu(c["src_group"]),
+        target_group=_gpu(c["target_group"]), target_rc2=_gpu(c["target_rc2"], tdt),
+        use_cross_group=True, regularization=regularization,
+    )
+    tg = _gpu(c["targets"], tdt)
+    vg = _gpu(c["vertices"], tdt)
+
+    ref = ops.biot_savart_open_polyline_eval(c["targets"], c["vertices"], strength=c["strength"], **kw_cpu)
+    got = ops.biot_savart_open_polyline_eval(tg, vg, strength=_gpu(c["strength"], tdt), **kw_gpu)
+    again = ops.biot_savart_open_polyline_eval(tg, vg, strength=_gpu(c["strength"], tdt), **kw_gpu)
+    assert _rel(got, ref) <= TOL[dtype]
+    assert torch.equal(got, again)
+
+    ref_t = ops.biot_savart_open_polyline_tensor(c["targets"], c["vertices"], scale=c["strength"], **kw_cpu)
+    got_t = ops.biot_savart_open_polyline_tensor(tg, vg, scale=_gpu(c["strength"], tdt), **kw_gpu)
+    assert got_t.shape == (n_t, n_s, 3)
+    assert _rel(got_t, ref_t) <= TOL[dtype]
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("layout", ["row_major", "col_major"])
+@pytest.mark.parametrize("index_dtype", [np.int32, np.int64])
+def test_open_polyline_matrix_scatter_parity(dtype, layout, index_dtype):
+    n_t, n_s = 150, 301
+    c = _polyline_case(n_t, n_s, 3, 77)
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    rng = np.random.default_rng(5)
+    n_cols = 40
+    # Uneven column lists: some columns get many sources and some get none.
+    col = rng.integers(0, n_cols - 5, size=n_s).astype(index_dtype)
+    col[:30] = 3
+    sign = rng.choice([-1.0, 1.0], size=n_s)
+    ref = ops.biot_savart_open_polyline_matrix(
+        c["targets"], c["normals"], c["vertices"], ray_dir=c["ray_dir"], scale=sign,
+        rc2=c["rc2"], col_index=col.astype(np.int64), n_cols=n_cols, layout=layout,
+    )
+    kw = dict(
+        ray_dir=_gpu(c["ray_dir"], tdt), scale=_gpu(sign, tdt), rc2=_gpu(c["rc2"], tdt),
+        col_index=_gpu(col), n_cols=n_cols, layout=layout,
+    )
+    got = ops.biot_savart_open_polyline_matrix(_gpu(c["targets"], tdt), _gpu(c["normals"], tdt), _gpu(c["vertices"], tdt), **kw)
+    again = ops.biot_savart_open_polyline_matrix(_gpu(c["targets"], tdt), _gpu(c["normals"], tdt), _gpu(c["vertices"], tdt), **kw)
+    assert got.shape == (n_t, n_cols)
+    assert _rel(got, ref) <= TOL[dtype]
+    assert torch.equal(got, again)
+    # Columns without any source are exactly zero.
+    empty = [k for k in range(n_cols) if not np.any(col == k)]
+    assert empty
+    assert float(got[:, empty].abs().max()) == 0.0
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("layout", ["row_major", "col_major"])
+@pytest.mark.parametrize("n_t,n_s", [(1, 1), (5, 300), (300, 5), (257, 129)])
+def test_open_polyline_matrix_direct_parity(dtype, layout, n_t, n_s):
+    c = _polyline_case(n_t, n_s, 4, 11 + n_t)
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    ref = ops.biot_savart_open_polyline_matrix(
+        c["targets"], c["normals"], c["vertices"], ray_dir=c["ray_dir"], scale=c["strength"],
+        rc2=c["rc2"], layout=layout,
+    )
+    got = ops.biot_savart_open_polyline_matrix(
+        _gpu(c["targets"], tdt), _gpu(c["normals"], tdt), _gpu(c["vertices"], tdt),
+        ray_dir=_gpu(c["ray_dir"], tdt), scale=_gpu(c["strength"], tdt), rc2=_gpu(c["rc2"], tdt),
+        layout=layout,
+    )
+    assert _rel(got, ref) <= TOL[dtype]
+
+
+def _loop_case(n_t: int, n_s: int, seed: int):
+    rng = np.random.default_rng(seed)
+    targets = rng.uniform(-2.0, 2.0, size=(n_t, 3))
+    normals = rng.normal(size=(n_t, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    c0 = rng.uniform(-1.5, 1.5, size=(n_s, 1, 3))
+    offs = np.array([[0.0, 0.0, 0.0], [0.4, 0.03, 0.0], [0.35, 0.45, 0.04], [-0.02, 0.42, 0.03]])
+    corners = np.ascontiguousarray(c0 + offs[None, :, :])
+    return targets, normals, corners, rng.normal(size=(n_s,)), rng.uniform(0.01, 0.04, size=(n_s,))
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("n_t,n_s", [(1, 1), (3, 200), (200, 3), (161, 97)])
+def test_closed_loop_parity(dtype, n_t, n_s):
+    targets, normals, corners, weight, rc2 = _loop_case(n_t, n_s, 3 + n_t + n_s)
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    tg, ng, cg = _gpu(targets, tdt), _gpu(normals, tdt), _gpu(corners, tdt)
+    wg, rg = _gpu(weight, tdt), _gpu(rc2, tdt)
+
+    ref = ops.biot_savart_closed_loop_eval(targets, corners, weight=weight, rc2=rc2)
+    got = ops.biot_savart_closed_loop_eval(tg, cg, weight=wg, rc2=rg)
+    again = ops.biot_savart_closed_loop_eval(tg, cg, weight=wg, rc2=rg)
+    assert _rel(got, ref) <= TOL[dtype]
+    assert torch.equal(got, again)
+    for layout in ("row_major", "col_major"):
+        ref_m = ops.biot_savart_closed_loop_matrix(targets, normals, corners, rc2=rc2, layout=layout)
+        got_m = ops.biot_savart_closed_loop_matrix(tg, ng, cg, rc2=rg, layout=layout)
+        assert _rel(got_m, ref_m) <= TOL[dtype]
+    ref_t = ops.biot_savart_closed_loop_tensor(targets, corners, rc2=rc2)
+    got_t = ops.biot_savart_closed_loop_tensor(tg, cg, rc2=rg)
+    assert _rel(got_t, ref_t) <= TOL[dtype]
+
+
+def _polygons(m: int, seed: int):
+    rng = np.random.default_rng(seed)
+    side = int(np.ceil(np.sqrt(m)))
+    corners = []
+    for k in range(m):
+        x0, y0 = (k % side) * 0.3, (k // side) * 0.3
+        z = 0.05 * np.sin(x0)
+        corners.append([[x0, y0, z], [x0 + 0.3, y0, z], [x0 + 0.3, y0 + 0.3, z], [x0, y0 + 0.3, z]])
+    corners = np.asarray(corners, dtype=np.float64)
+    targets = corners.mean(axis=1) + np.array([0.0, 0.0, 0.1]) + 0.01 * rng.standard_normal((m, 3))
+    return np.ascontiguousarray(corners), np.ascontiguousarray(targets)
+
+
+@pytest.mark.parametrize("m", [1, 7, 64, 200])
+@pytest.mark.parametrize("out_dtype", ["float64", "float32"])
+def test_laplace_flat_kernels_parity(m, out_dtype):
+    corners, targets = _polygons(m, 9 + m)
+    geom_c = ops.precompute_polygons_3d(corners)
+    geom_g = ops.precompute_polygons_3d(_gpu(corners))
+    tg = _gpu(targets)
+    for name in ("laplace_polygon_velocity_single", "laplace_polygon_velocity_double"):
+        ref = getattr(ops, name)(targets, geom_c, far_field_ratio=5.0)
+        got = getattr(ops, name)(tg, geom_g, far_field_ratio=5.0, out_dtype=out_dtype)
+        assert _rel(got, ref) <= TOL[out_dtype]
+    for layout in ("row_major", "col_major"):
+        ref = ops.laplace_polygon_matrices(targets, geom_c, far_field_ratio=5.0, layout=layout)
+        got = ops.laplace_polygon_matrices(tg, geom_g, far_field_ratio=5.0, layout=layout, out_dtype=out_dtype)
+        for a, b in zip(got, ref, strict=True):
+            assert _rel(a, b) <= TOL[out_dtype]
+
+
+def test_device_pool_reuse_after_free():
+    """Geometry buffers are freed and allocated again in a loop.
+
+    The stream-ordered pool keeps freed memory cached. Every new buffer must
+    hold correct data, also when the previous buffer is already released.
+    """
+    corners, targets = _polygons(48, 3)
+    ref = ops.laplace_polygon_velocity_single(targets, ops.precompute_polygons_3d(corners), far_field_ratio=5.0)
+    cg, tg = _gpu(corners), _gpu(targets)
+    for _ in range(20):
+        got = ops.laplace_polygon_velocity_single(tg, ops.precompute_polygons_3d(cg), far_field_ratio=5.0)
+        torch.cuda.synchronize()
+        assert _rel(got, ref) <= 1.0e-12
+
+
+def _lu_available() -> bool:
+    try:
+        ops.DenseLU("float64").factorize(torch.eye(4, dtype=torch.float64, device="cuda").t().contiguous().t())
+        return True
+    except RuntimeError:
+        return False
+
+
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.parametrize("n", [256, 300, 700])
+def test_dense_lu_mixed_precision_accuracy(n):
+    rng = np.random.default_rng(n)
+    a = rng.standard_normal((n, n)) / np.sqrt(n) + 4.0 * np.eye(n)
+    b = rng.standard_normal((n, 5))
+    ag = torch.from_numpy(np.asfortranarray(a)).cuda()
+    ag = ag.t().contiguous().t() if not ag.t().is_contiguous() else ag
+    bg = torch.from_numpy(np.asfortranarray(b)).cuda()
+    bg = bg.t().contiguous().t() if not bg.t().is_contiguous() else bg
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    assert lu.mixed_precision
+    lu.factorize(ag)
+    lu.solve(bg)
+    x = bg.cpu().numpy()
+    # The matrix is not overwritten in mixed mode.
+    assert np.array_equal(ag.cpu().numpy(), a)
+    x_ref = np.linalg.solve(a, b)
+    assert np.max(np.abs(x - x_ref)) / np.max(np.abs(x_ref)) <= 1.0e-13
+    assert not lu.refinement_fallback
+    assert 1 <= lu.last_refinement_iterations <= 10
+
+
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+def test_dense_lu_mixed_precision_fallback_on_hard_matrix():
+    """A matrix with a condition number near 1e12 defeats float32 refinement.
+
+    The solver must detect it and use the float64 LU instead.
+    """
+    n = 280
+    rng = np.random.default_rng(1)
+    q1, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    q2, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    a = q1 @ np.diag(np.logspace(0, -12, n)) @ q2
+    x_true = rng.standard_normal((n, 2))
+    b = a @ x_true
+    ag = torch.from_numpy(np.asfortranarray(a)).cuda().t().contiguous().t()
+    bg = torch.from_numpy(np.asfortranarray(b)).cuda().t().contiguous().t()
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    lu.factorize(ag)
+    lu.solve(bg)
+    x = bg.cpu().numpy()
+    x64 = np.linalg.solve(a, b)
+    assert lu.refinement_fallback
+    assert np.max(np.abs(x - x64)) <= 1.0e-3 * np.max(np.abs(x64))
+    res = np.linalg.norm(a @ x - b) / (np.linalg.norm(a) * np.linalg.norm(x) + np.linalg.norm(b))
+    assert res <= 1.0e-14
+
+
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+def test_dense_lu_mixed_precision_small_matrix_uses_float64():
+    n = 40
+    rng = np.random.default_rng(3)
+    a = rng.standard_normal((n, n)) + 5.0 * np.eye(n)
+    b = rng.standard_normal((n, 3))
+    ag = torch.from_numpy(np.asfortranarray(a)).cuda().t().contiguous().t()
+    bg = torch.from_numpy(np.asfortranarray(b)).cuda().t().contiguous().t()
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    lu.factorize(ag)
+    lu.solve(bg)
+    assert lu.last_refinement_iterations == 0
+    x_ref = np.linalg.solve(a, b)
+    assert np.max(np.abs(bg.cpu().numpy() - x_ref)) / np.max(np.abs(x_ref)) <= 1.0e-13
+
+
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+def test_dense_lu_default_mode_unchanged():
+    lu = ops.DenseLU("float64")
+    assert not lu.mixed_precision
+    n = 50
+    rng = np.random.default_rng(2)
+    a = rng.standard_normal((n, n)) + 5.0 * np.eye(n)
+    ag = torch.from_numpy(np.asfortranarray(a)).cuda().t().contiguous().t()
+    lu.factorize(ag)
+    # The default mode factorizes in place, so the matrix now holds the LU factors.
+    assert not np.array_equal(ag.cpu().numpy(), a)
+    assert lu.last_refinement_iterations == 0
