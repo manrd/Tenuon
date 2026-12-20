@@ -3,6 +3,7 @@
 
 #include "tenuon/interact/vec_ops.cuh"
 #include "tenuon/ops/biot_savart_avx2.hpp"
+#include "tenuon/ops/laplace_polygon_avx2.hpp"
 
 #ifndef TENUON_HAVE_AVX2_DISPATCH
 #define TENUON_HAVE_AVX2_DISPATCH 0
@@ -49,7 +50,8 @@ bool probe_cpu_avx2() noexcept {
     __cpuidex(info, 1, 0);
     const bool osxsave = (info[2] & (1 << 27)) != 0;
     const bool avx = (info[2] & (1 << 28)) != 0;
-    if (!osxsave || !avx) {
+    const bool fma = (info[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !fma) {
         return false;
     }
     const unsigned long long xcr0 = _xgetbv(0);
@@ -59,7 +61,7 @@ bool probe_cpu_avx2() noexcept {
     __cpuidex(info, 7, 0);
     return (info[1] & (1 << 5)) != 0;
 #elif defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx2") != 0;
+    return (__builtin_cpu_supports("avx2") != 0) && (__builtin_cpu_supports("fma") != 0);
 #else
     return false;
 #endif
@@ -259,6 +261,12 @@ void launch_laplace_polygon_matrices_cpu(
     tenuon::core::MatrixView<OutReal> out_double,
     tenuon::core::MatrixView<OutReal> out_single,
     int num_threads) {
+    if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+        detail::laplace_polygon_matrices_cpu_avx2<OutReal>(
+            targets, polys, plane_limit, far_field_ratio, far_mode,
+            out_double, out_single, num_threads);
+        return;
+    }
     const tenuon::core::Stream st(tenuon::core::Backend::Cpu);
     laplace_polygon_matrices<OutReal>(
         targets, polys, plane_limit, far_field_ratio, far_mode,
@@ -290,6 +298,11 @@ void launch_laplace_polygon_single_matvec_cpu(
     FarFieldMode far_mode,
     double* out,
     int num_threads) {
+    if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+        detail::laplace_polygon_single_matvec_cpu_avx2(
+            targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out, num_threads);
+        return;
+    }
     laplace_polygon_single_matvec_cpu(
         targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out, num_threads);
 }
@@ -308,6 +321,12 @@ void launch_laplace_polygon_pair_system_cpu(
     tenuon::core::MatrixView<OutReal> out_double,
     double* out_rhs,
     int num_threads) {
+    if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+        detail::laplace_polygon_pair_system_cpu_avx2<OutReal>(
+            targets, polys_a, polys_b, pair_scale, sigma, n_cols,
+            plane_limit, far_field_ratio, far_mode, out_double, out_rhs, num_threads);
+        return;
+    }
     laplace_polygon_pair_system_cpu<OutReal>(
         targets, polys_a, polys_b, pair_scale, sigma, n_cols,
         plane_limit, far_field_ratio, far_mode, out_double, out_rhs, num_threads);

@@ -108,25 +108,36 @@ def _split_reg_radius(reg_radius):
     return reg_radius, 0.0
 
 
-def _coerce_i32(arr):
-    """Coerce an optional integer index/group array to contiguous int32 on its backend."""
+def _coerce_index_array(arr):
+    """Pass contiguous int32/int64 arrays zero-copy; coerce other integer arrays to int64."""
     if arr is None:
         return None
     if isinstance(arr, np.ndarray):
-        if arr.dtype == np.int32 and arr.flags["C_CONTIGUOUS"]:
+        if arr.dtype in (np.int32, np.int64) and arr.flags["C_CONTIGUOUS"]:
             return arr
-        return np.ascontiguousarray(arr, dtype=np.int32)
+        return np.ascontiguousarray(arr, dtype=np.int64)
     if hasattr(arr, "is_cuda") and hasattr(arr, "to"):
         import torch
 
-        if arr.dtype == torch.int32 and arr.is_contiguous():
+        if arr.dtype in (torch.int32, torch.int64) and arr.is_contiguous():
             return arr
-        return arr.to(dtype=torch.int32).contiguous()
+        return arr.to(dtype=torch.int64).contiguous()
     if hasattr(arr, "__cuda_array_interface__"):
         import cupy as cp
 
-        return cp.ascontiguousarray(arr, dtype=cp.int32)
-    return np.ascontiguousarray(arr, dtype=np.int32)
+        if arr.dtype in (cp.int32, cp.int64) and arr.flags.c_contiguous:
+            return arr
+        return cp.ascontiguousarray(arr, dtype=cp.int64)
+    return np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def _polyline_source_count(vertices) -> int:
+    """Return source count for packed ``(N_s, V, 3)`` or a sequence of ``(N_s, 3)`` arrays."""
+    if isinstance(vertices, (tuple, list)):
+        if len(vertices) == 0:
+            raise ValueError("vertices sequence must contain at least 2 (N_s, 3) arrays.")
+        return int(vertices[0].shape[0])
+    return int(vertices.shape[0])
 
 
 def biot_savart_2d_proj(
@@ -192,8 +203,8 @@ def biot_savart_2d_proj(
         ax,
         rc_arr,
         rc_scalar,
-        _coerce_i32(src_group),
-        _coerce_i32(target_group),
+        _coerce_index_array(src_group),
+        _coerce_index_array(target_group),
         target_rc2,
         bool(use_cross_group),
         out,
@@ -228,8 +239,9 @@ def biot_savart_open_polyline_eval(
     ----------
     targets : array_like
         Target point coordinates, shape ``(N_t, 3)``.
-    vertices : array_like
-        Ordered polyline vertices, shape ``(N_s, n_verts, 3)``.
+    vertices : array_like or sequence of array_like
+        Ordered polyline vertices, either packed with shape ``(N_s, n_verts, 3)``
+        or a tuple/list of 2 to 8 arrays each of shape ``(N_s, 3)``.
     ray_dir : array_like or None, optional
         Unit end-ray directions, shape ``(N_s, 3)`` (negative ray at vertex 0,
         positive ray at the last vertex).
@@ -271,8 +283,8 @@ def biot_savart_open_polyline_eval(
         strength,
         rc_arr,
         rc_scalar,
-        _coerce_i32(src_group),
-        _coerce_i32(target_group),
+        _coerce_index_array(src_group),
+        _coerce_index_array(target_group),
         target_rc2,
         bool(use_cross_group),
         bool(include_segments),
@@ -355,7 +367,7 @@ def biot_savart_open_polyline_matrix(
         if layout not in ("row_major", "col_major"):
             raise ValueError(f"Unknown layout {layout!r}; expected 'row_major' or 'col_major'.")
         order = "C" if layout == "row_major" else "F"
-        cols = int(vertices.shape[0]) if n_cols is None else int(n_cols)
+        cols = _polyline_source_count(vertices) if n_cols is None else int(n_cols)
         if col_index is not None and n_cols is None:
             raise ValueError("n_cols must be provided when col_index is set and out is None.")
         out = _alloc_like(targets, (int(targets.shape[0]), cols), order=order)
@@ -368,9 +380,9 @@ def biot_savart_open_polyline_matrix(
         scale,
         rc_arr,
         rc_scalar,
-        _coerce_i32(src_group),
-        _coerce_i32(col_index),
-        _coerce_i32(target_group),
+        _coerce_index_array(src_group),
+        _coerce_index_array(col_index),
+        _coerce_index_array(target_group),
         target_rc2,
         bool(use_cross_group),
         bool(include_segments),
@@ -438,7 +450,7 @@ def biot_savart_open_polyline_tensor(
         Velocity tensor of shape ``(N_t, N_s, 3)``.
     """
     if out is None:
-        out = _alloc_like(targets, (int(targets.shape[0]), int(vertices.shape[0]), 3))
+        out = _alloc_like(targets, (int(targets.shape[0]), _polyline_source_count(vertices), 3))
     rc_arr, rc_scalar = _split_reg_radius(rc2)
     _tenuon.biot_savart_open_polyline_tensor_into(
         targets,
@@ -447,8 +459,8 @@ def biot_savart_open_polyline_tensor(
         scale,
         rc_arr,
         rc_scalar,
-        _coerce_i32(src_group),
-        _coerce_i32(target_group),
+        _coerce_index_array(src_group),
+        _coerce_index_array(target_group),
         target_rc2,
         bool(use_cross_group),
         bool(include_segments),

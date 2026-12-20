@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "tenuon/core/config.hpp"
+#include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/precision.hpp"
@@ -166,12 +167,61 @@ void test_safety_and_stream_invariants() {
     TENUON_TEST_CHECK(moved_src.raw_handle() == 0U);
 }
 
+void test_cpu_pool() {
+    using namespace tenuon::core;
+
+    TENUON_TEST_CHECK(default_cpu_threads() >= 1);
+
+    constexpr Index kCount = 257;
+    for (CpuSchedule sched : {CpuSchedule::Static, CpuSchedule::Dynamic}) {
+        for (int nt : {0, 1, 2, 4}) {
+            std::vector<int> values(static_cast<std::size_t>(kCount), 0);
+            parallel_for(
+                kCount,
+                nt,
+                [&](Index i) {
+                    int inner = 0;
+                    // Nested call must run serially on the worker without deadlocking.
+                    parallel_for(4, nt, [&](Index k) { inner += static_cast<int>(k) + 1; }, sched);
+                    values[static_cast<std::size_t>(i)] = static_cast<int>(i) * 2 + inner;
+                },
+                sched);
+            for (Index i = 0; i < kCount; ++i) {
+                TENUON_TEST_CHECK(values[static_cast<std::size_t>(i)] == static_cast<int>(i) * 2 + 10);
+            }
+        }
+    }
+
+    bool threw = false;
+    try {
+        parallel_for(32, 4, [](Index i) {
+            if (i == 17) {
+                throw std::runtime_error("pool test error");
+            }
+        });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    TENUON_TEST_CHECK(threw);
+
+    // Shutdown must be idempotent and allow lazy restart afterward.
+    shutdown_cpu_pool();
+    shutdown_cpu_pool();
+    std::vector<int> after(64U, 0);
+    parallel_for(64, 4, [&](Index i) { after[static_cast<std::size_t>(i)] = static_cast<int>(i) + 1; });
+    for (std::size_t i = 0; i < after.size(); ++i) {
+        TENUON_TEST_CHECK(after[i] == static_cast<int>(i) + 1);
+    }
+    shutdown_cpu_pool();
+}
+
 }  // namespace
 
 int main() {
     test_math_and_views<float>();
     test_math_and_views<double>();
     test_safety_and_stream_invariants();
+    test_cpu_pool();
 
     test_buffer_invariants<float>(tenuon::core::Backend::Cpu);
     test_buffer_invariants<double>(tenuon::core::Backend::Cpu);

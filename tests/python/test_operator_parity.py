@@ -458,3 +458,69 @@ def test_laplace_polygon_pair_system_parity_with_ventorum():
             targets, geom_a, geom_b, sign, sigma_6, far_field_ratio=5.0, want_double=False
         )
         assert np.allclose(got_r_only, ref_r_only, rtol=1e-12, atol=1e-13)
+
+
+def test_avx2_fma3_matches_scalar_subprocess():
+    import os
+    import subprocess
+    import sys
+
+    if not tenuon.cpu_has_avx2():
+        pytest.skip("AVX2+FMA3 dispatch not active on this CPU")
+
+    code = """
+import sys, numpy as np
+import tenuon
+from tenuon import ops
+
+rng = np.random.default_rng(2026)
+n_p, n_t, n_c = 45, 67, 6
+panels_a = np.zeros((n_p, 4, 3), dtype=np.float64)
+for k in range(n_p):
+    c = np.array([(k % 9) * 0.6, (k // 9) * 0.7, 0.05 * (k % 5)], dtype=np.float64)
+    panels_a[k] = [c, c + [0.45, 0.05, 0.0], c + [0.4, 0.42, 0.03], c + [-0.02, 0.38, 0.03]]
+panels_b = panels_a[:, ::-1, :].copy()
+panels_b[:, :, 2] = -panels_b[:, :, 2] - 1.5
+targets = rng.uniform(-1.0, 5.5, size=(n_t, 3))
+normals = rng.normal(size=(n_t, 3))
+normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+sigma = rng.normal(size=(n_p, n_c))
+
+ga = ops.precompute_polygons_3d(panels_a)
+gb = ops.precompute_polygons_3d(panels_b)
+md, ms = ops.laplace_polygon_matrices(targets, ga, far_field_ratio=3.0)
+mv = ops.laplace_polygon_single_matvec(targets, ga, sigma, far_field_ratio=3.0)
+pd, pr = ops.laplace_polygon_pair_system(targets, ga, gb, -1.0, sigma, far_field_ratio=3.0)
+
+verts = rng.uniform(-2.0, 2.0, size=(33, 4, 3))
+ray_dir = np.tile(np.array([1.0, 0.0, 0.05], dtype=np.float64), (33, 1))
+ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+rc2 = rng.uniform(1e-4, 1e-2, size=33)
+strength = rng.normal(size=33)
+ev = ops.biot_savart_open_polyline_eval(targets, verts, ray_dir=ray_dir, strength=strength, rc2=rc2)
+mat = ops.biot_savart_open_polyline_matrix(targets, normals, verts, ray_dir=ray_dir, rc2=rc2)
+ten = ops.biot_savart_open_polyline_tensor(targets, verts, ray_dir=ray_dir, rc2=rc2)
+
+np.savez(
+    sys.argv[1],
+    avx2=np.array([int(tenuon.cpu_has_avx2())]),
+    md=md, ms=ms, mv=mv, pd=pd, pr=pr, ev=ev, mat=mat, ten=ten,
+)
+"""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        f_avx = Path(tmp) / "avx.npz"
+        f_scl = Path(tmp) / "scl.npz"
+        env_avx = os.environ.copy()
+        env_avx.pop("TENUON_DISABLE_AVX2", None)
+        env_scl = os.environ.copy()
+        env_scl["TENUON_DISABLE_AVX2"] = "1"
+        subprocess.run([sys.executable, "-c", code, str(f_avx)], env=env_avx, check=True)
+        subprocess.run([sys.executable, "-c", code, str(f_scl)], env=env_scl, check=True)
+        with np.load(f_avx) as a, np.load(f_scl) as s:
+            assert int(a["avx2"][0]) == 1
+            assert int(s["avx2"][0]) == 0
+            for key in ("md", "ms", "mv", "pd", "pr", "ev", "mat", "ten"):
+                assert np.allclose(a[key], s[key], rtol=1e-13, atol=1e-14), f"mismatch on {key}"

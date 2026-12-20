@@ -9,6 +9,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
 
 #include "dlpack_utils.hpp"
 #include "tenuon/core/config.hpp"
@@ -296,8 +297,13 @@ void dispatch_2d_proj_impl(
         static_cast<const Real*>(strength.data()),
         rc2_arr != nullptr ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
         static_cast<Real>(rc2_scalar),
-        src_group != nullptr ? static_cast<const std::int32_t*>(src_group->data()) : nullptr,
+        (src_group != nullptr && is_int32(src_group->dtype()))
+            ? static_cast<const std::int32_t*>(src_group->data())
+            : nullptr,
         ns,
+        (src_group != nullptr && is_int64(src_group->dtype()))
+            ? static_cast<const std::int64_t*>(src_group->data())
+            : nullptr,
     };
     tenuon::core::Vec3<Real> axis{
         static_cast<Real>(std::get<0>(axis_t)),
@@ -305,9 +311,14 @@ void dispatch_2d_proj_impl(
         static_cast<Real>(std::get<2>(axis_t)),
     };
     tenuon::ops::TargetCoreView<Real> tc_view{
-        target_group != nullptr ? static_cast<const std::int32_t*>(target_group->data()) : nullptr,
+        (target_group != nullptr && is_int32(target_group->dtype()))
+            ? static_cast<const std::int32_t*>(target_group->data())
+            : nullptr,
         target_rc2 != nullptr ? static_cast<const Real*>(target_rc2->data()) : nullptr,
         use_cross_group,
+        (target_group != nullptr && is_int64(target_group->dtype()))
+            ? static_cast<const std::int64_t*>(target_group->data())
+            : nullptr,
     };
 
     if (backend == tenuon::core::Backend::Cpu) {
@@ -325,26 +336,87 @@ void dispatch_2d_proj_impl(
     }
 }
 
+struct PolylineVerticesInput {
+    std::optional<nb::ndarray<nb::ro>> packed;
+    std::vector<nb::ndarray<nb::ro>> arrays;
+    std::size_t n_sources = 0;
+    std::size_t n_verts = 0;
+};
+
+PolylineVerticesInput parse_polyline_vertices_obj(
+    const nb::handle& obj,
+    tenuon::core::Backend backend,
+    const nb::dlpack::dtype& dt) {
+    PolylineVerticesInput res;
+    if (nb::isinstance<nb::tuple>(obj) || nb::isinstance<nb::list>(obj)) {
+        nb::sequence seq = nb::borrow<nb::sequence>(obj);
+        const std::size_t n_v = nb::len(seq);
+        if (n_v < 2U || n_v > static_cast<std::size_t>(tenuon::ops::OpenPolylineView<double>::kMaxInlineVertArrays)) {
+            throw nb::value_error("vertices sequence must contain between 2 and 8 (N_s, 3) arrays");
+        }
+        res.arrays.reserve(n_v);
+        res.n_verts = n_v;
+        for (std::size_t m = 0; m < n_v; ++m) {
+            auto arr = nb::cast<nb::ndarray<nb::ro>>(seq[m]);
+            require_vec3_array(arr, "vertices[m]");
+            require_matching_backend(backend, arr, "vertices[m]");
+            require_matching_dtype(dt, arr, "vertices[m]");
+            if (m == 0U) {
+                res.n_sources = arr.shape(0);
+            } else if (arr.shape(0) != res.n_sources) {
+                throw nb::value_error("All arrays in vertices sequence must share the same number of rows");
+            }
+            res.arrays.push_back(std::move(arr));
+        }
+        return res;
+    }
+    auto packed = nb::cast<nb::ndarray<nb::ro>>(obj);
+    require_polyline_vertices(packed, "vertices");
+    require_matching_backend(backend, packed, "vertices");
+    require_matching_dtype(dt, packed, "vertices");
+    res.n_sources = packed.shape(0);
+    res.n_verts = packed.shape(1);
+    res.packed = std::move(packed);
+    return res;
+}
+
 template <typename Real>
 tenuon::ops::OpenPolylineView<Real> make_polyline_view(
-    const nb::ndarray<nb::ro>& vertices,
+    const PolylineVerticesInput& verts,
     const nb::ndarray<nb::ro>* ray_dir,
     const nb::ndarray<nb::ro>* weight,
     const nb::ndarray<nb::ro>* rc2_arr,
     double rc2_scalar,
     const nb::ndarray<nb::ro>* src_group,
     const nb::ndarray<nb::ro>* col_index) {
-    return {
-        static_cast<const Real*>(vertices.data()),
-        tenuon::core::checked_index(vertices.shape(1), "vertices.n_verts"),
-        ray_dir != nullptr ? static_cast<const Real*>(ray_dir->data()) : nullptr,
-        weight != nullptr ? static_cast<const Real*>(weight->data()) : nullptr,
-        rc2_arr != nullptr ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
-        static_cast<Real>(rc2_scalar),
-        src_group != nullptr ? static_cast<const std::int32_t*>(src_group->data()) : nullptr,
-        col_index != nullptr ? static_cast<const std::int32_t*>(col_index->data()) : nullptr,
-        tenuon::core::checked_index(vertices.shape(0), "vertices"),
-    };
+    tenuon::ops::OpenPolylineView<Real> view{};
+    view.vertices = verts.packed.has_value()
+        ? static_cast<const Real*>(verts.packed->data())
+        : nullptr;
+    view.n_verts = tenuon::core::checked_index(verts.n_verts, "vertices.n_verts");
+    view.ray_dir = ray_dir != nullptr ? static_cast<const Real*>(ray_dir->data()) : nullptr;
+    view.weight = weight != nullptr ? static_cast<const Real*>(weight->data()) : nullptr;
+    view.rc2_src = rc2_arr != nullptr ? static_cast<const Real*>(rc2_arr->data()) : nullptr;
+    view.scalar_rc2 = static_cast<Real>(rc2_scalar);
+    view.src_group = (src_group != nullptr && is_int32(src_group->dtype()))
+        ? static_cast<const std::int32_t*>(src_group->data())
+        : nullptr;
+    view.src_group_i64 = (src_group != nullptr && is_int64(src_group->dtype()))
+        ? static_cast<const std::int64_t*>(src_group->data())
+        : nullptr;
+    view.col_index = (col_index != nullptr && is_int32(col_index->dtype()))
+        ? static_cast<const std::int32_t*>(col_index->data())
+        : nullptr;
+    view.col_index_i64 = (col_index != nullptr && is_int64(col_index->dtype()))
+        ? static_cast<const std::int64_t*>(col_index->data())
+        : nullptr;
+    view.size = tenuon::core::checked_index(verts.n_sources, "vertices");
+    if (!verts.packed.has_value()) {
+        for (std::size_t m = 0; m < verts.arrays.size(); ++m) {
+            view.vert_ptrs[m] = static_cast<const Real*>(verts.arrays[m].data());
+        }
+    }
+    return view;
 }
 
 void validate_optional_group_arrays(
@@ -365,16 +437,16 @@ void validate_optional_group_arrays(
     if (src_group.has_value()) {
         require_1d_len(*src_group, ns, "src_group");
         require_matching_backend(backend, *src_group, "src_group");
-        if (!is_int32(src_group->dtype())) {
-            throw nb::value_error("src_group must have dtype int32");
+        if (!is_int32(src_group->dtype()) && !is_int64(src_group->dtype())) {
+            throw nb::value_error("src_group must have dtype int32 or int64");
         }
         sg_ptr = &(*src_group);
     }
     if (target_group.has_value()) {
         require_1d_len(*target_group, nt, "target_group");
         require_matching_backend(backend, *target_group, "target_group");
-        if (!is_int32(target_group->dtype())) {
-            throw nb::value_error("target_group must have dtype int32");
+        if (!is_int32(target_group->dtype()) && !is_int64(target_group->dtype())) {
+            throw nb::value_error("target_group must have dtype int32 or int64");
         }
         tg_ptr = &(*target_group);
     }
@@ -393,7 +465,7 @@ void validate_optional_group_arrays(
 template <typename Real>
 void dispatch_polyline_eval_impl(
     const nb::ndarray<nb::ro>& targets,
-    const nb::ndarray<nb::ro>& vertices,
+    const PolylineVerticesInput& vertices,
     const nb::ndarray<nb::ro>* ray_dir,
     const nb::ndarray<nb::ro>* strength,
     const nb::ndarray<nb::ro>* rc2_arr,
@@ -415,9 +487,14 @@ void dispatch_polyline_eval_impl(
     auto s_view = make_polyline_view<Real>(
         vertices, ray_dir, strength, rc2_arr, rc2_scalar, src_group, nullptr);
     tenuon::ops::TargetCoreView<Real> tc_view{
-        target_group != nullptr ? static_cast<const std::int32_t*>(target_group->data()) : nullptr,
+        (target_group != nullptr && is_int32(target_group->dtype()))
+            ? static_cast<const std::int32_t*>(target_group->data())
+            : nullptr,
         target_rc2 != nullptr ? static_cast<const Real*>(target_rc2->data()) : nullptr,
         use_cross_group,
+        (target_group != nullptr && is_int64(target_group->dtype()))
+            ? static_cast<const std::int64_t*>(target_group->data())
+            : nullptr,
     };
     tenuon::core::Vec3AoS<Real> o_view{static_cast<Real*>(out.data()), nt};
     if (backend == tenuon::core::Backend::Cpu) {
@@ -439,7 +516,7 @@ template <typename Real>
 void dispatch_polyline_matrix_impl(
     const nb::ndarray<nb::ro>& targets,
     const nb::ndarray<nb::ro>& normals,
-    const nb::ndarray<nb::ro>& vertices,
+    const PolylineVerticesInput& vertices,
     const nb::ndarray<nb::ro>* ray_dir,
     const nb::ndarray<nb::ro>* scale,
     const nb::ndarray<nb::ro>* rc2_arr,
@@ -467,9 +544,14 @@ void dispatch_polyline_matrix_impl(
     auto s_view = make_polyline_view<Real>(
         vertices, ray_dir, scale, rc2_arr, rc2_scalar, src_group, col_index);
     tenuon::ops::TargetCoreView<Real> tc_view{
-        target_group != nullptr ? static_cast<const std::int32_t*>(target_group->data()) : nullptr,
+        (target_group != nullptr && is_int32(target_group->dtype()))
+            ? static_cast<const std::int32_t*>(target_group->data())
+            : nullptr,
         target_rc2 != nullptr ? static_cast<const Real*>(target_rc2->data()) : nullptr,
         use_cross_group,
+        (target_group != nullptr && is_int64(target_group->dtype()))
+            ? static_cast<const std::int64_t*>(target_group->data())
+            : nullptr,
     };
     auto m_view = tenuon::core::MatrixView<Real>::make(
         static_cast<Real*>(out.data()), nt, ncols, out_layout);
@@ -491,7 +573,7 @@ void dispatch_polyline_matrix_impl(
 template <typename Real>
 void dispatch_polyline_tensor_impl(
     const nb::ndarray<nb::ro>& targets,
-    const nb::ndarray<nb::ro>& vertices,
+    const PolylineVerticesInput& vertices,
     const nb::ndarray<nb::ro>* ray_dir,
     const nb::ndarray<nb::ro>* scale,
     const nb::ndarray<nb::ro>* rc2_arr,
@@ -512,9 +594,14 @@ void dispatch_polyline_tensor_impl(
     auto s_view = make_polyline_view<Real>(
         vertices, ray_dir, scale, rc2_arr, rc2_scalar, src_group, nullptr);
     tenuon::ops::TargetCoreView<Real> tc_view{
-        target_group != nullptr ? static_cast<const std::int32_t*>(target_group->data()) : nullptr,
+        (target_group != nullptr && is_int32(target_group->dtype()))
+            ? static_cast<const std::int32_t*>(target_group->data())
+            : nullptr,
         target_rc2 != nullptr ? static_cast<const Real*>(target_rc2->data()) : nullptr,
         use_cross_group,
+        (target_group != nullptr && is_int64(target_group->dtype()))
+            ? static_cast<const std::int64_t*>(target_group->data())
+            : nullptr,
     };
     if (backend == tenuon::core::Backend::Cpu) {
         tenuon::ops::launch_biot_savart_open_polyline_tensor_cpu<Real>(
@@ -1133,7 +1220,7 @@ void bind_ops(nb::module_& m) {
     m.def(
         "biot_savart_open_polyline_eval_into",
         [](const nb::ndarray<nb::ro>& targets,
-           const nb::ndarray<nb::ro>& vertices,
+           const nb::object& vertices_obj,
            const std::optional<nb::ndarray<nb::ro>>& ray_dir,
            const std::optional<nb::ndarray<nb::ro>>& strength,
            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
@@ -1150,19 +1237,17 @@ void bind_ops(nb::module_& m) {
            const tenuon::core::Stream* stream,
            int num_threads) {
             require_vec3_array(targets, "targets");
-            require_polyline_vertices(vertices, "vertices");
             require_vec3_array(out, "out");
             tenuon::core::validate_num_threads(num_threads);
             const std::size_t nt = targets.shape(0);
-            const std::size_t ns = vertices.shape(0);
             if (out.shape(0) != nt) {
                 throw nb::value_error("out must have shape (N_t, 3)");
             }
             const auto backend = backend_from_dlpack(targets, "targets");
             const auto dt = targets.dtype();
-            require_matching_backend(backend, vertices, "vertices");
+            const auto vertices = parse_polyline_vertices_obj(vertices_obj, backend, dt);
+            const std::size_t ns = vertices.n_sources;
             require_matching_backend(backend, out, "out");
-            require_matching_dtype(dt, vertices, "vertices");
             require_matching_dtype(dt, out, "out");
 
             const nb::ndarray<nb::ro>* rd_ptr = nullptr;
@@ -1235,7 +1320,7 @@ void bind_ops(nb::module_& m) {
         "biot_savart_open_polyline_matrix_into",
         [](const nb::ndarray<nb::ro>& targets,
            const nb::ndarray<nb::ro>& normals,
-           const nb::ndarray<nb::ro>& vertices,
+           const nb::object& vertices_obj,
            const std::optional<nb::ndarray<nb::ro>>& ray_dir,
            const std::optional<nb::ndarray<nb::ro>>& scale,
            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
@@ -1253,10 +1338,8 @@ void bind_ops(nb::module_& m) {
            int num_threads) {
             require_vec3_array(targets, "targets");
             require_vec3_array(normals, "normals");
-            require_polyline_vertices(vertices, "vertices");
             tenuon::core::validate_num_threads(num_threads);
             const std::size_t nt = targets.shape(0);
-            const std::size_t ns = vertices.shape(0);
             if (normals.shape(0) != nt) {
                 throw nb::value_error("normals must have the same number of rows as targets");
             }
@@ -1266,11 +1349,11 @@ void bind_ops(nb::module_& m) {
             }
             const auto backend = backend_from_dlpack(targets, "targets");
             const auto dt = targets.dtype();
+            const auto vertices = parse_polyline_vertices_obj(vertices_obj, backend, dt);
+            const std::size_t ns = vertices.n_sources;
             require_matching_backend(backend, normals, "normals");
-            require_matching_backend(backend, vertices, "vertices");
             require_matching_backend(backend, out, "out");
             require_matching_dtype(dt, normals, "normals");
-            require_matching_dtype(dt, vertices, "vertices");
             require_matching_dtype(dt, out, "out");
 
             const nb::ndarray<nb::ro>* rd_ptr = nullptr;
@@ -1301,8 +1384,8 @@ void bind_ops(nb::module_& m) {
             if (col_index.has_value()) {
                 require_1d_len(*col_index, ns, "col_index");
                 require_matching_backend(backend, *col_index, "col_index");
-                if (!is_int32(col_index->dtype())) {
-                    throw nb::value_error("col_index must have dtype int32");
+                if (!is_int32(col_index->dtype()) && !is_int64(col_index->dtype())) {
+                    throw nb::value_error("col_index must have dtype int32 or int64");
                 }
                 col_ptr = &(*col_index);
             } else if (out.shape(1) != ns) {
@@ -1353,7 +1436,7 @@ void bind_ops(nb::module_& m) {
     m.def(
         "biot_savart_open_polyline_tensor_into",
         [](const nb::ndarray<nb::ro>& targets,
-           const nb::ndarray<nb::ro>& vertices,
+           const nb::object& vertices_obj,
            const std::optional<nb::ndarray<nb::ro>>& ray_dir,
            const std::optional<nb::ndarray<nb::ro>>& scale,
            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
@@ -1369,19 +1452,17 @@ void bind_ops(nb::module_& m) {
            const tenuon::core::Stream* stream,
            int num_threads) {
             require_vec3_array(targets, "targets");
-            require_polyline_vertices(vertices, "vertices");
             require_c_contiguous(out, "out");
             tenuon::core::validate_num_threads(num_threads);
             const std::size_t nt = targets.shape(0);
-            const std::size_t ns = vertices.shape(0);
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            const auto vertices = parse_polyline_vertices_obj(vertices_obj, backend, dt);
+            const std::size_t ns = vertices.n_sources;
             if (out.ndim() != 3U || out.shape(0) != nt || out.shape(1) != ns || out.shape(2) != 3U) {
                 throw nb::value_error("out must have shape (N_t, N_s, 3)");
             }
-            const auto backend = backend_from_dlpack(targets, "targets");
-            const auto dt = targets.dtype();
-            require_matching_backend(backend, vertices, "vertices");
             require_matching_backend(backend, out, "out");
-            require_matching_dtype(dt, vertices, "vertices");
             require_matching_dtype(dt, out, "out");
 
             const nb::ndarray<nb::ro>* rd_ptr = nullptr;

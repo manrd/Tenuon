@@ -17,6 +17,7 @@
 
 #include "dlpack_utils.hpp"
 #include "tenuon/core/config.hpp"
+#include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/stream.hpp"
 
@@ -359,6 +360,8 @@ void bind_core(nb::module_& m) {
             reinterpret_cast<std::uintptr_t>(arr.data()),
             arr.size());
     }, nb::arg("array"));
+
+    m.def("_shutdown_cpu_pool", &tenuon::core::shutdown_cpu_pool);
 }
 
 }  // namespace tenuon::py

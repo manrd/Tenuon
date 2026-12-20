@@ -1,6 +1,8 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include "tenuon/ops/biot_savart_avx2.hpp"
+#include "tenuon/ops/cpu_tile_utils.hpp"
 
+#include <cstring>
 #include <stdexcept>
 
 #ifndef TENUON_HAVE_AVX2_DISPATCH
@@ -24,39 +26,67 @@ inline __m256d avx2_select(__m256d mask, __m256d a, __m256d b) noexcept {
 inline __m256d avx2_dot3(
     __m256d ax, __m256d ay, __m256d az,
     __m256d bx, __m256d by, __m256d bz) noexcept {
-    const __m256d p0 = _mm256_mul_pd(ax, bx);
-    const __m256d p1 = _mm256_mul_pd(ay, by);
-    const __m256d p2 = _mm256_mul_pd(az, bz);
-    return _mm256_add_pd(_mm256_add_pd(p0, p1), p2);
+    return _mm256_fmadd_pd(az, bz, _mm256_fmadd_pd(ay, by, _mm256_mul_pd(ax, bx)));
 }
 
 inline void avx2_cross3(
     __m256d ax, __m256d ay, __m256d az,
     __m256d bx, __m256d by, __m256d bz,
     __m256d& cx, __m256d& cy, __m256d& cz) noexcept {
-    cx = _mm256_sub_pd(_mm256_mul_pd(ay, bz), _mm256_mul_pd(az, by));
-    cy = _mm256_sub_pd(_mm256_mul_pd(az, bx), _mm256_mul_pd(ax, bz));
-    cz = _mm256_sub_pd(_mm256_mul_pd(ax, by), _mm256_mul_pd(ay, bx));
+    cx = _mm256_fmsub_pd(ay, bz, _mm256_mul_pd(az, by));
+    cy = _mm256_fmsub_pd(az, bx, _mm256_mul_pd(ax, bz));
+    cz = _mm256_fmsub_pd(ax, by, _mm256_mul_pd(ay, bx));
 }
 
 inline __m256d avx2_load_rc2_vec(
     double rc2_j,
     tenuon::core::Index i_base,
     tenuon::core::Index j,
-    const std::int32_t* src_group,
+    const std::int32_t* sg32,
+    const std::int64_t* sg64,
     const TargetCoreView<double>& target_core) noexcept {
-    if (!target_core.use_cross_group ||
-        target_core.target_group == nullptr ||
-        target_core.target_rc2 == nullptr ||
-        src_group == nullptr) {
+    const bool has_tg = (target_core.target_group != nullptr) || (target_core.target_group_i64 != nullptr);
+    const bool has_sg = (sg32 != nullptr) || (sg64 != nullptr);
+    if (!target_core.use_cross_group || !has_tg || target_core.target_rc2 == nullptr || !has_sg) {
         return _mm256_set1_pd(rc2_j);
     }
-    const std::int32_t sg = src_group[j];
-    const double r0 = rc2_j + ((target_core.target_group[i_base + 0] != sg) ? target_core.target_rc2[i_base + 0] : 0.0);
-    const double r1 = rc2_j + ((target_core.target_group[i_base + 1] != sg) ? target_core.target_rc2[i_base + 1] : 0.0);
-    const double r2 = rc2_j + ((target_core.target_group[i_base + 2] != sg) ? target_core.target_rc2[i_base + 2] : 0.0);
-    const double r3 = rc2_j + ((target_core.target_group[i_base + 3] != sg) ? target_core.target_rc2[i_base + 3] : 0.0);
+    const std::int64_t sg = load_group_id(sg32, sg64, j);
+    const std::int64_t tg0 = load_group_id(target_core.target_group, target_core.target_group_i64, i_base + 0);
+    const std::int64_t tg1 = load_group_id(target_core.target_group, target_core.target_group_i64, i_base + 1);
+    const std::int64_t tg2 = load_group_id(target_core.target_group, target_core.target_group_i64, i_base + 2);
+    const std::int64_t tg3 = load_group_id(target_core.target_group, target_core.target_group_i64, i_base + 3);
+    const double r0 = rc2_j + ((tg0 != sg) ? target_core.target_rc2[i_base + 0] : 0.0);
+    const double r1 = rc2_j + ((tg1 != sg) ? target_core.target_rc2[i_base + 1] : 0.0);
+    const double r2 = rc2_j + ((tg2 != sg) ? target_core.target_rc2[i_base + 2] : 0.0);
+    const double r3 = rc2_j + ((tg3 != sg) ? target_core.target_rc2[i_base + 3] : 0.0);
     return _mm256_set_pd(r3, r2, r1, r0);
+}
+
+inline const double* load_verts_j_ptr(
+    const OpenPolylineView<double>& sources,
+    tenuon::core::Index j,
+    std::size_t poly_stride,
+    double* local_buf) noexcept {
+    if (sources.vertices != nullptr) {
+        return sources.vertices + static_cast<std::size_t>(j) * poly_stride;
+    }
+    const std::size_t src_off = static_cast<std::size_t>(j) * 3U;
+    for (tenuon::core::Index m = 0; m < sources.n_verts; ++m) {
+        const double* arr = sources.vert_ptrs[m];
+        local_buf[static_cast<std::size_t>(m) * 3U + 0U] = arr[src_off + 0U];
+        local_buf[static_cast<std::size_t>(m) * 3U + 1U] = arr[src_off + 1U];
+        local_buf[static_cast<std::size_t>(m) * 3U + 2U] = arr[src_off + 2U];
+    }
+    return local_buf;
+}
+
+inline bool avx2_all_safe_range(__m256d v) noexcept {
+    const __m256d lo = _mm256_set1_pd(1.0e-250);
+    const __m256d hi = _mm256_set1_pd(1.0e250);
+    const __m256d ok = _mm256_and_pd(
+        _mm256_cmp_pd(v, lo, _CMP_GT_OQ),
+        _mm256_cmp_pd(v, hi, _CMP_LT_OQ));
+    return _mm256_movemask_pd(ok) == 0xF;
 }
 
 inline void avx2_eval_segment_scully_from_r(
@@ -78,36 +108,95 @@ inline void avx2_eval_segment_scully_from_r(
     const __m256d d01 = avx2_dot3(r0x, r0y, r0z, r1x, r1y, r1z);
     const __m256d d02 = avx2_dot3(r0x, r0y, r0z, r2x, r2y, r2z);
     const __m256d n1_p_n2 = _mm256_add_pd(n1, n2);
+    const __m256d e = _mm256_add_pd(nn, dt);
 
     const __m256d m_d01_neg = _mm256_cmp_pd(d01, zero, _CMP_LT_OQ);
     const __m256d m_d02_pos = _mm256_cmp_pd(d02, zero, _CMP_GT_OQ);
     const __m256d m_ext = _mm256_or_pd(m_d01_neg, m_d02_pos);
+    const int ext_mask = _mm256_movemask_pd(m_ext);
 
-    // Exterior branch: (n1 + n2) / (nn * (nn + dt)) * (big_d2 / (big_d2 + rc2)).
-    const __m256d e = _mm256_add_pd(nn, dt);
-    const __m256d big_d2 = avx2_select(m_d01_neg, d1, d2);
-    const __m256d scully = _mm256_div_pd(big_d2, _mm256_max_pd(_mm256_add_pd(big_d2, rc2), eps));
-    const __m256d ext_den = _mm256_max_pd(_mm256_mul_pd(nn, e), eps);
-    const __m256d k_ext_raw = _mm256_mul_pd(_mm256_div_pd(n1_p_n2, ext_den), scully);
-    const __m256d k_ext = avx2_select(_mm256_cmp_pd(e, eps, _CMP_GT_OQ), k_ext_raw, zero);
+    __m256d k;
+    if (ext_mask == 0xF) {
+        const __m256d big_d2 = avx2_select(m_d01_neg, d1, d2);
+        const __m256d a_den = _mm256_mul_pd(nn, e);
+        const __m256d b_den = _mm256_add_pd(big_d2, rc2);
+        const __m256d merged = _mm256_mul_pd(a_den, b_den);
+        if (avx2_all_safe_range(merged) &&
+            _mm256_movemask_pd(_mm256_cmp_pd(e, eps, _CMP_GT_OQ)) == 0xF) {
+            k = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, big_d2), merged);
+        } else {
+            const __m256d scully = _mm256_div_pd(big_d2, _mm256_max_pd(b_den, eps));
+            const __m256d k_raw = _mm256_mul_pd(_mm256_div_pd(n1_p_n2, _mm256_max_pd(a_den, eps)), scully);
+            k = avx2_select(_mm256_cmp_pd(e, eps, _CMP_GT_OQ), k_raw, zero);
+        }
+    } else if (ext_mask == 0x0) {
+        const __m256d denom = _mm256_fmadd_pd(rc2, r0_sq, cr2);
+        const __m256d m_dt_ge = _mm256_cmp_pd(dt, zero, _CMP_GE_OQ);
+        const int dt_mask = _mm256_movemask_pd(m_dt_ge);
+        if (dt_mask == 0xF) {
+            const __m256d merged = _mm256_mul_pd(_mm256_mul_pd(nn, e), denom);
+            if (avx2_all_safe_range(merged) &&
+                _mm256_movemask_pd(_mm256_cmp_pd(nn, eps, _CMP_GT_OQ)) == 0xF) {
+                k = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, cr2), merged);
+            } else {
+                const __m256d proj = _mm256_div_pd(
+                    _mm256_mul_pd(n1_p_n2, cr2),
+                    _mm256_mul_pd(_mm256_max_pd(nn, eps), _mm256_max_pd(e, eps)));
+                const __m256d m_ok = _mm256_and_pd(
+                    _mm256_cmp_pd(denom, eps, _CMP_GT_OQ),
+                    _mm256_cmp_pd(nn, eps, _CMP_GT_OQ));
+                k = avx2_select(m_ok, _mm256_div_pd(proj, _mm256_max_pd(denom, eps)), zero);
+            }
+        } else if (dt_mask == 0x0) {
+            const __m256d merged = _mm256_mul_pd(nn, denom);
+            if (avx2_all_safe_range(merged)) {
+                k = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, _mm256_sub_pd(nn, dt)), merged);
+            } else {
+                const __m256d proj = _mm256_div_pd(
+                    _mm256_mul_pd(n1_p_n2, _mm256_sub_pd(nn, dt)),
+                    _mm256_max_pd(nn, eps));
+                const __m256d m_ok = _mm256_and_pd(
+                    _mm256_cmp_pd(denom, eps, _CMP_GT_OQ),
+                    _mm256_cmp_pd(nn, eps, _CMP_GT_OQ));
+                k = avx2_select(m_ok, _mm256_div_pd(proj, _mm256_max_pd(denom, eps)), zero);
+            }
+        } else {
+            const __m256d nn_safe = _mm256_max_pd(nn, eps);
+            const __m256d e_safe = _mm256_max_pd(e, eps);
+            const __m256d proj_pos = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, cr2), _mm256_mul_pd(nn_safe, e_safe));
+            const __m256d proj_neg = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, _mm256_sub_pd(nn, dt)), nn_safe);
+            const __m256d proj = avx2_select(m_dt_ge, proj_pos, proj_neg);
+            const __m256d k_raw = _mm256_div_pd(proj, _mm256_max_pd(denom, eps));
+            const __m256d m_ok = _mm256_and_pd(
+                _mm256_cmp_pd(denom, eps, _CMP_GT_OQ),
+                _mm256_cmp_pd(nn, eps, _CMP_GT_OQ));
+            k = avx2_select(m_ok, k_raw, zero);
+        }
+    } else {
+        const __m256d big_d2 = avx2_select(m_d01_neg, d1, d2);
+        const __m256d scully = _mm256_div_pd(big_d2, _mm256_max_pd(_mm256_add_pd(big_d2, rc2), eps));
+        const __m256d ext_den = _mm256_max_pd(_mm256_mul_pd(nn, e), eps);
+        const __m256d k_ext_raw = _mm256_mul_pd(_mm256_div_pd(n1_p_n2, ext_den), scully);
+        const __m256d k_ext = avx2_select(_mm256_cmp_pd(e, eps, _CMP_GT_OQ), k_ext_raw, zero);
 
-    // Interior branch (cancellation-free): proj / (cr2 + rc2 * r0_sq).
-    const __m256d nn_safe = _mm256_max_pd(nn, eps);
-    const __m256d e_safe = _mm256_max_pd(e, eps);
-    const __m256d proj_pos = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, cr2), _mm256_mul_pd(nn_safe, e_safe));
-    const __m256d proj_neg = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, _mm256_sub_pd(nn, dt)), nn_safe);
-    const __m256d proj = avx2_select(_mm256_cmp_pd(dt, zero, _CMP_GE_OQ), proj_pos, proj_neg);
-    const __m256d denom = _mm256_add_pd(cr2, _mm256_mul_pd(rc2, r0_sq));
-    const __m256d k_int_raw = _mm256_div_pd(proj, _mm256_max_pd(denom, eps));
-    const __m256d m_int_ok = _mm256_and_pd(
-        _mm256_cmp_pd(denom, eps, _CMP_GT_OQ),
-        _mm256_cmp_pd(nn, eps, _CMP_GT_OQ));
-    const __m256d k_int = avx2_select(m_int_ok, k_int_raw, zero);
+        const __m256d nn_safe = _mm256_max_pd(nn, eps);
+        const __m256d e_safe = _mm256_max_pd(e, eps);
+        const __m256d proj_pos = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, cr2), _mm256_mul_pd(nn_safe, e_safe));
+        const __m256d proj_neg = _mm256_div_pd(_mm256_mul_pd(n1_p_n2, _mm256_sub_pd(nn, dt)), nn_safe);
+        const __m256d proj = avx2_select(_mm256_cmp_pd(dt, zero, _CMP_GE_OQ), proj_pos, proj_neg);
+        const __m256d denom = _mm256_fmadd_pd(rc2, r0_sq, cr2);
+        const __m256d k_int_raw = _mm256_div_pd(proj, _mm256_max_pd(denom, eps));
+        const __m256d m_int_ok = _mm256_and_pd(
+            _mm256_cmp_pd(denom, eps, _CMP_GT_OQ),
+            _mm256_cmp_pd(nn, eps, _CMP_GT_OQ));
+        const __m256d k_int = avx2_select(m_int_ok, k_int_raw, zero);
 
-    const __m256d k = avx2_select(m_ext, k_ext, k_int);
-    accx = _mm256_add_pd(accx, _mm256_mul_pd(cx, k));
-    accy = _mm256_add_pd(accy, _mm256_mul_pd(cy, k));
-    accz = _mm256_add_pd(accz, _mm256_mul_pd(cz, k));
+        k = avx2_select(m_ext, k_ext, k_int);
+    }
+
+    accx = _mm256_fmadd_pd(cx, k, accx);
+    accy = _mm256_fmadd_pd(cy, k, accy);
+    accz = _mm256_fmadd_pd(cz, k, accz);
 }
 
 inline void avx2_eval_ray_scully_from_r(
@@ -127,40 +216,103 @@ inline void avx2_eval_ray_scully_from_r(
     const __m256d d2 = _mm256_add_pd(d2_raw, eps);
 
     const __m256d m_neg = _mm256_cmp_pd(a, zero, _CMP_LT_OQ);
+    const int neg_mask = _mm256_movemask_pd(m_neg);
 
-    // Branch a < 0: (1 / (rn * (rn - a))) * (d2 / (d2 + rc2)).
-    const __m256d e = _mm256_mul_pd(rn, _mm256_sub_pd(rn, a));
-    const __m256d k_neg_raw = _mm256_mul_pd(
-        _mm256_div_pd(one, _mm256_max_pd(e, eps)),
-        _mm256_div_pd(d2, _mm256_max_pd(_mm256_add_pd(d2, rc2), eps)));
-    const __m256d k_neg = avx2_select(_mm256_cmp_pd(e, eps, _CMP_GT_OQ), k_neg_raw, zero);
-
-    // Branch a >= 0: (1 + a / rn) / (cr2 + rc2).
-    const __m256d denom = _mm256_add_pd(cr2, rc2);
-    const __m256d k_pos_raw = _mm256_div_pd(
-        _mm256_add_pd(one, _mm256_div_pd(a, _mm256_max_pd(rn, eps))),
-        _mm256_max_pd(denom, eps));
-    const __m256d k_pos = avx2_select(_mm256_cmp_pd(denom, eps, _CMP_GT_OQ), k_pos_raw, zero);
-
-    const __m256d k = avx2_select(m_neg, k_neg, k_pos);
-    const __m256d vx = _mm256_mul_pd(cx, k);
-    const __m256d vy = _mm256_mul_pd(cy, k);
-    const __m256d vz = _mm256_mul_pd(cz, k);
-    if (negate) {
-        accx = _mm256_sub_pd(accx, vx);
-        accy = _mm256_sub_pd(accy, vy);
-        accz = _mm256_sub_pd(accz, vz);
+    __m256d k;
+    if (neg_mask == 0xF) {
+        const __m256d e = _mm256_mul_pd(rn, _mm256_sub_pd(rn, a));
+        const __m256d d2_rc2 = _mm256_add_pd(d2, rc2);
+        const __m256d merged = _mm256_mul_pd(e, d2_rc2);
+        if (avx2_all_safe_range(merged) &&
+            _mm256_movemask_pd(_mm256_cmp_pd(e, eps, _CMP_GT_OQ)) == 0xF) {
+            k = _mm256_div_pd(d2, merged);
+        } else {
+            const __m256d k_raw = _mm256_mul_pd(
+                _mm256_div_pd(one, _mm256_max_pd(e, eps)),
+                _mm256_div_pd(d2, _mm256_max_pd(d2_rc2, eps)));
+            k = avx2_select(_mm256_cmp_pd(e, eps, _CMP_GT_OQ), k_raw, zero);
+        }
+    } else if (neg_mask == 0x0) {
+        const __m256d denom = _mm256_add_pd(cr2, rc2);
+        const __m256d merged = _mm256_mul_pd(rn, denom);
+        if (avx2_all_safe_range(merged) &&
+            _mm256_movemask_pd(_mm256_cmp_pd(rn, eps, _CMP_GT_OQ)) == 0xF &&
+            _mm256_movemask_pd(_mm256_cmp_pd(denom, eps, _CMP_GT_OQ)) == 0xF) {
+            k = _mm256_div_pd(_mm256_add_pd(rn, a), merged);
+        } else {
+            const __m256d k_raw = _mm256_div_pd(
+                _mm256_add_pd(one, _mm256_div_pd(a, _mm256_max_pd(rn, eps))),
+                _mm256_max_pd(denom, eps));
+            k = avx2_select(_mm256_cmp_pd(denom, eps, _CMP_GT_OQ), k_raw, zero);
+        }
     } else {
-        accx = _mm256_add_pd(accx, vx);
-        accy = _mm256_add_pd(accy, vy);
-        accz = _mm256_add_pd(accz, vz);
+        const __m256d e = _mm256_mul_pd(rn, _mm256_sub_pd(rn, a));
+        const __m256d k_neg_raw = _mm256_mul_pd(
+            _mm256_div_pd(one, _mm256_max_pd(e, eps)),
+            _mm256_div_pd(d2, _mm256_max_pd(_mm256_add_pd(d2, rc2), eps)));
+        const __m256d k_neg = avx2_select(_mm256_cmp_pd(e, eps, _CMP_GT_OQ), k_neg_raw, zero);
+
+        const __m256d denom = _mm256_add_pd(cr2, rc2);
+        const __m256d k_pos_raw = _mm256_div_pd(
+            _mm256_add_pd(one, _mm256_div_pd(a, _mm256_max_pd(rn, eps))),
+            _mm256_max_pd(denom, eps));
+        const __m256d k_pos = avx2_select(_mm256_cmp_pd(denom, eps, _CMP_GT_OQ), k_pos_raw, zero);
+        k = avx2_select(m_neg, k_neg, k_pos);
+    }
+
+    if (negate) {
+        accx = _mm256_fnmadd_pd(cx, k, accx);
+        accy = _mm256_fnmadd_pd(cy, k, accy);
+        accz = _mm256_fnmadd_pd(cz, k, accz);
+    } else {
+        accx = _mm256_fmadd_pd(cx, k, accx);
+        accy = _mm256_fmadd_pd(cy, k, accy);
+        accz = _mm256_fmadd_pd(cz, k, accz);
     }
 }
+
+struct PrecomputedSegs {
+    static constexpr tenuon::core::Index kMaxCachedSegs = 7;
+    double r0x[kMaxCachedSegs];
+    double r0y[kMaxCachedSegs];
+    double r0z[kMaxCachedSegs];
+    double r0_sq[kMaxCachedSegs];
+    bool valid = false;
+
+    void fill(const double* verts_j, tenuon::core::Index n_verts) noexcept {
+        if (n_verts <= 1 || (n_verts - 1) > kMaxCachedSegs) {
+            valid = false;
+            return;
+        }
+        double vpx = verts_j[0];
+        double vpy = verts_j[1];
+        double vpz = verts_j[2];
+        for (tenuon::core::Index m = 1; m < n_verts; ++m) {
+            const std::size_t off = static_cast<std::size_t>(m) * 3U;
+            const double vcx = verts_j[off];
+            const double vcy = verts_j[off + 1U];
+            const double vcz = verts_j[off + 2U];
+            const double dx = vcx - vpx;
+            const double dy = vcy - vpy;
+            const double dz = vcz - vpz;
+            const tenuon::core::Index s = m - 1;
+            r0x[s] = dx;
+            r0y[s] = dy;
+            r0z[s] = dz;
+            r0_sq[s] = dx * dx + dy * dy + dz * dz;
+            vpx = vcx;
+            vpy = vcy;
+            vpz = vcz;
+        }
+        valid = true;
+    }
+};
 
 inline void avx2_eval_open_polyline_scully(
     __m256d tx, __m256d ty, __m256d tz,
     const double* TENUON_RESTRICT verts_j,
     tenuon::core::Index n_verts,
+    const PrecomputedSegs& pre,
     __m256d dx, __m256d dy, __m256d dz,
     __m256d rc2_eff,
     bool include_segments,
@@ -219,10 +371,10 @@ inline void avx2_eval_open_polyline_scully(
         const __m256d rcz = _mm256_sub_pd(tz, _mm256_set1_pd(vcz));
         const __m256d dc = avx2_dot3(rcx, rcy, rcz, rcx, rcy, rcz);
         const __m256d nc = _mm256_sqrt_pd(_mm256_add_pd(dc, eps));
-        const double r0x = vcx - vpx;
-        const double r0y = vcy - vpy;
-        const double r0z = vcz - vpz;
-        const double r0_sq = r0x * r0x + r0y * r0y + r0z * r0z;
+        const double r0x = pre.valid ? pre.r0x[m - 1] : (vcx - vpx);
+        const double r0y = pre.valid ? pre.r0y[m - 1] : (vcy - vpy);
+        const double r0z = pre.valid ? pre.r0z[m - 1] : (vcz - vpz);
+        const double r0_sq = pre.valid ? pre.r0_sq[m - 1] : (r0x * r0x + r0y * r0y + r0z * r0z);
         if (r0_sq > 0.0) {
             avx2_eval_segment_scully_from_r(
                 rpx, rpy, rpz, dp, np_,
@@ -251,32 +403,6 @@ inline void avx2_eval_open_polyline_scully(
     out_z = _mm256_mul_pd(accz, inv_4pi);
 }
 
-template <typename Func>
-void run_parallel_tiles(
-    tenuon::core::Index n_tiles,
-    tenuon::core::Index n_rows,
-    tenuon::core::Index n_sources,
-    int num_threads,
-    Func&& fn) {
-    const std::int64_t total_pairs =
-        static_cast<std::int64_t>(n_rows) * static_cast<std::int64_t>(n_sources);
-    if (num_threads == 1 || (num_threads == 0 && total_pairs < kOmpMinPairs)) {
-        for (tenuon::core::Index t = 0; t < n_tiles; ++t) {
-            fn(t);
-        }
-    } else if (num_threads > 1) {
-        #pragma omp parallel for num_threads(num_threads) schedule(static)
-        for (tenuon::core::Index t = 0; t < n_tiles; ++t) {
-            fn(t);
-        }
-    } else {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index t = 0; t < n_tiles; ++t) {
-            fn(t);
-        }
-    }
-}
-
 #endif  // TENUON_HAVE_AVX2_DISPATCH
 
 }  // namespace
@@ -299,32 +425,40 @@ void biot_savart_2d_proj_cpu_avx2(
     }
     const double inv_2pi_s = 2.0 * tenuon::core::Math<double>::inv_4pi();
     const __m256d inv_2pi = _mm256_set1_pd(inv_2pi_s);
-    const __m256d ax = _mm256_set1_pd(axis.x);
-    const __m256d ay = _mm256_set1_pd(axis.y);
-    const __m256d az = _mm256_set1_pd(axis.z);
     const __m256d zero = _mm256_setzero_pd();
     const __m256d tiny = _mm256_set1_pd(tenuon::core::Math<double>::eps_floor());
 
-    constexpr tenuon::core::Index kTargetTile = 32;
-    const tenuon::core::Index n_tiles = (nt + kTargetTile - 1) / kTargetTile;
+    constexpr tenuon::core::Index kMaxTargetTile = 32;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns);
+    const bool run_par = should_run_parallel(num_threads, total_pairs, 512);
+    const int eff_threads = (num_threads == 0 && total_pairs <= 65536)
+        ? std::min(effective_tile_threads(0), 4)
+        : num_threads;
+    const int tile_threads = effective_tile_threads(eff_threads);
+    const tenuon::core::Index target_tile =
+        choose_simd_target_tile(nt, tile_threads, 2, 4, kMaxTargetTile);
+    const tenuon::core::Index n_tiles = (nt + target_tile - 1) / target_tile;
 
-    run_parallel_tiles(n_tiles, nt, ns, num_threads, [&](tenuon::core::Index tile_idx) {
-        const tenuon::core::Index i_base = tile_idx * kTargetTile;
+    run_parallel_tiles(n_tiles, run_par, eff_threads, [&](tenuon::core::Index tile_idx) {
+        const tenuon::core::Index i_base = tile_idx * target_tile;
         const tenuon::core::Index tile_len =
-            (i_base + kTargetTile <= nt) ? kTargetTile : (nt - i_base);
+            (i_base + target_tile <= nt) ? target_tile : (nt - i_base);
         const tenuon::core::Index n_vec = tile_len / 4;
 
-        alignas(32) double qx[kTargetTile], qy[kTargetTile], qz[kTargetTile];
-        alignas(32) double nx[kTargetTile], ny[kTargetTile], nz[kTargetTile];
-        alignas(32) double acc[kTargetTile];
+        alignas(32) double qx[kMaxTargetTile], qy[kMaxTargetTile], qz[kMaxTargetTile];
+        alignas(32) double anx[kMaxTargetTile], any[kMaxTargetTile], anz[kMaxTargetTile];
+        alignas(32) double acc[kMaxTargetTile];
         for (tenuon::core::Index k = 0; k < tile_len; ++k) {
             const auto tgt = targets.load(i_base + k);
             qx[k] = tgt.pos.x;
             qy[k] = tgt.pos.y;
             qz[k] = tgt.pos.z;
-            nx[k] = tgt.normal.x;
-            ny[k] = tgt.normal.y;
-            nz[k] = tgt.normal.z;
+            // Scalar triple product identity: dot(cross(axis, r), n) == dot(r, cross(n, axis)).
+            const tenuon::core::Vec3<double> an = tenuon::core::cross(tgt.normal, axis);
+            anx[k] = an.x;
+            any[k] = an.y;
+            anz[k] = an.z;
             acc[k] = 0.0;
         }
 
@@ -342,11 +476,10 @@ void biot_savart_2d_proj_cpu_avx2(
                 const __m256d rx = _mm256_sub_pd(_mm256_load_pd(qx + k), px);
                 const __m256d ry = _mm256_sub_pd(_mm256_load_pd(qy + k), py);
                 const __m256d rz = _mm256_sub_pd(_mm256_load_pd(qz + k), pz);
-                __m256d vx, vy, vz;
-                avx2_cross3(ax, ay, az, rx, ry, rz, vx, vy, vz);
                 const __m256d vn = avx2_dot3(
-                    vx, vy, vz, _mm256_load_pd(nx + k), _mm256_load_pd(ny + k), _mm256_load_pd(nz + k));
-                const __m256d rc2 = avx2_load_rc2_vec(rc2_j, i_base + k, j, sources.src_group, target_core);
+                    rx, ry, rz, _mm256_load_pd(anx + k), _mm256_load_pd(any + k), _mm256_load_pd(anz + k));
+                const __m256d rc2 = avx2_load_rc2_vec(
+                    rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
                 const __m256d denom = _mm256_add_pd(avx2_dot3(rx, ry, rz, rx, ry, rz), rc2);
                 const __m256d fac = _mm256_div_pd(g_fac, _mm256_max_pd(denom, tiny));
                 const __m256d term = avx2_select(
@@ -358,19 +491,19 @@ void biot_savart_2d_proj_cpu_avx2(
                     qx[k] - sources.sources[off],
                     qy[k] - sources.sources[off + 1U],
                     qz[k] - sources.sources[off + 2U]};
-                const tenuon::core::Vec3<double> v_vec = tenuon::core::cross(axis, r);
-                const double rc2_eff = effective_rc2(rc2_j, i_base + k, j, sources.src_group, target_core);
+                const double rc2_eff = effective_rc2_any(
+                    rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
                 const double denom = tenuon::core::dot(r, r) + rc2_eff;
                 if (denom > 0.0) {
                     const double fac = inv_2pi_s * g_j / denom;
-                    acc[k] += (v_vec.x * nx[k] + v_vec.y * ny[k] + v_vec.z * nz[k]) * fac;
+                    acc[k] += (r.x * anx[k] + r.y * any[k] + r.z * anz[k]) * fac;
                 }
             }
         }
         for (tenuon::core::Index k = 0; k < tile_len; ++k) {
             out[i_base + k] = acc[k];
         }
-    });
+    }, tenuon::core::CpuSchedule::Dynamic);
 #endif
 }
 
@@ -402,17 +535,25 @@ void biot_savart_open_polyline_eval_cpu_avx2(
     }
 
     const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
-    constexpr tenuon::core::Index kTargetTile = 32;
-    const tenuon::core::Index n_tiles = (nt + kTargetTile - 1) / kTargetTile;
+    constexpr tenuon::core::Index kMaxTargetTile = 32;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns);
+    const bool run_par = should_run_parallel(num_threads, total_pairs, 1024);
+    const int eff_threads = (num_threads == 0 && total_pairs <= 40000)
+        ? std::min(effective_tile_threads(0), 8)
+        : num_threads;
+    const tenuon::core::Index target_tile =
+        choose_simd_target_tile(nt, effective_tile_threads(eff_threads), 2, 4, kMaxTargetTile);
+    const tenuon::core::Index n_tiles = (nt + target_tile - 1) / target_tile;
 
-    run_parallel_tiles(n_tiles, nt, ns, num_threads, [&](tenuon::core::Index tile_idx) {
-        const tenuon::core::Index i_base = tile_idx * kTargetTile;
+    run_parallel_tiles(n_tiles, run_par, eff_threads, [&](tenuon::core::Index tile_idx) {
+        const tenuon::core::Index i_base = tile_idx * target_tile;
         const tenuon::core::Index tile_len =
-            (i_base + kTargetTile <= nt) ? kTargetTile : (nt - i_base);
+            (i_base + target_tile <= nt) ? target_tile : (nt - i_base);
         const tenuon::core::Index n_vec = tile_len / 4;
 
-        alignas(32) double tx[kTargetTile], ty[kTargetTile], tz[kTargetTile];
-        alignas(32) double ax[kTargetTile], ay[kTargetTile], az[kTargetTile];
+        alignas(32) double tx[kMaxTargetTile], ty[kMaxTargetTile], tz[kMaxTargetTile];
+        alignas(32) double ax[kMaxTargetTile], ay[kMaxTargetTile], az[kMaxTargetTile];
         for (tenuon::core::Index k = 0; k < tile_len; ++k) {
             const auto p = targets.load(i_base + k);
             tx[k] = p.x;
@@ -423,8 +564,13 @@ void biot_savart_open_polyline_eval_cpu_avx2(
             az[k] = 0.0;
         }
 
+        double local_verts[OpenPolylineView<double>::kMaxInlineVertArrays * 3];
+        PrecomputedSegs pre{};
         for (tenuon::core::Index j = 0; j < ns; ++j) {
-            const double* verts_j = sources.vertices + static_cast<std::size_t>(j) * poly_stride;
+            const double* verts_j = load_verts_j_ptr(sources, j, poly_stride, local_verts);
+            if (include_segments) {
+                pre.fill(verts_j, sources.n_verts);
+            }
             const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
             const __m256d dx = _mm256_set1_pd(ray_d.x);
             const __m256d dy = _mm256_set1_pd(ray_d.y);
@@ -435,18 +581,20 @@ void biot_savart_open_polyline_eval_cpu_avx2(
 
             for (tenuon::core::Index v = 0; v < n_vec; ++v) {
                 const tenuon::core::Index k = v * 4;
-                const __m256d rc2 = avx2_load_rc2_vec(rc2_j, i_base + k, j, sources.src_group, target_core);
+                const __m256d rc2 = avx2_load_rc2_vec(
+                    rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
                 __m256d vx, vy, vz;
                 avx2_eval_open_polyline_scully(
                     _mm256_load_pd(tx + k), _mm256_load_pd(ty + k), _mm256_load_pd(tz + k),
-                    verts_j, sources.n_verts, dx, dy, dz, rc2, include_segments, include_rays,
+                    verts_j, sources.n_verts, pre, dx, dy, dz, rc2, include_segments, include_rays,
                     vx, vy, vz);
-                _mm256_store_pd(ax + k, _mm256_add_pd(_mm256_load_pd(ax + k), _mm256_mul_pd(vx, wv)));
-                _mm256_store_pd(ay + k, _mm256_add_pd(_mm256_load_pd(ay + k), _mm256_mul_pd(vy, wv)));
-                _mm256_store_pd(az + k, _mm256_add_pd(_mm256_load_pd(az + k), _mm256_mul_pd(vz, wv)));
+                _mm256_store_pd(ax + k, _mm256_fmadd_pd(vx, wv, _mm256_load_pd(ax + k)));
+                _mm256_store_pd(ay + k, _mm256_fmadd_pd(vy, wv, _mm256_load_pd(ay + k)));
+                _mm256_store_pd(az + k, _mm256_fmadd_pd(vz, wv, _mm256_load_pd(az + k)));
             }
             for (tenuon::core::Index k = n_vec * 4; k < tile_len; ++k) {
-                const double rc2_eff = effective_rc2(rc2_j, i_base + k, j, sources.src_group, target_core);
+                const double rc2_eff = effective_rc2_any(
+                    rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
                 const auto v_s = eval_biot_savart_open_polyline<double, Regularization::FiniteScully>(
                     {tx[k], ty[k], tz[k]}, verts_j, sources.n_verts, ray_d, rc2_eff,
                     include_segments, include_rays) * w_j;
@@ -458,7 +606,7 @@ void biot_savart_open_polyline_eval_cpu_avx2(
         for (tenuon::core::Index k = 0; k < tile_len; ++k) {
             out.store(i_base + k, {ax[k], ay[k], az[k]});
         }
-    });
+    }, tenuon::core::CpuSchedule::Dynamic);
 #endif
 }
 
@@ -482,14 +630,20 @@ void biot_savart_open_polyline_matrix_cpu_avx2(
     if (out.rows != nt) {
         throw std::invalid_argument("out.rows must match targets.size");
     }
-    const bool scatter = (sources.col_index != nullptr);
+    const bool scatter = sources.has_col_index();
     if (!scatter && out.cols != ns) {
         throw std::invalid_argument("out.cols must match sources.size when col_index is null");
     }
+    bool is_identity_map = !scatter;
     if (scatter) {
+        is_identity_map = (out.cols == ns);
         for (tenuon::core::Index j = 0; j < ns; ++j) {
-            if (sources.col_index[j] < 0 || sources.col_index[j] >= out.cols) {
+            const tenuon::core::Index c = sources.load_col_index(j);
+            if (c < 0 || c >= out.cols) {
                 throw std::invalid_argument("col_index entry is out of range for out.cols");
+            }
+            if (c != j) {
+                is_identity_map = false;
             }
         }
     }
@@ -497,36 +651,37 @@ void biot_savart_open_polyline_matrix_cpu_avx2(
         return;
     }
 
+    const bool tiled_row_major = is_identity_map && (out.layout == tenuon::core::Layout::RowMajor);
     const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
-    constexpr tenuon::core::Index kTargetTile = 32;
-    const tenuon::core::Index n_tiles = (nt + kTargetTile - 1) / kTargetTile;
+    constexpr tenuon::core::Index kMaxTargetTile = 32;
+    constexpr tenuon::core::Index kSrcTile = 16;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns);
+    const bool run_par = should_run_parallel(num_threads, total_pairs, 1024);
+    const int eff_threads = (num_threads == 0 && total_pairs <= 40000)
+        ? std::min(effective_tile_threads(0), 8)
+        : num_threads;
+    const tenuon::core::Index target_tile =
+        choose_simd_target_tile(nt, effective_tile_threads(eff_threads), 2, 4, kMaxTargetTile);
+    const tenuon::core::Index n_tiles = (nt + target_tile - 1) / target_tile;
 
-    run_parallel_tiles(n_tiles, nt, ns, num_threads, [&](tenuon::core::Index tile_idx) {
-        const tenuon::core::Index i_base = tile_idx * kTargetTile;
+    run_parallel_tiles(n_tiles, run_par, eff_threads, [&](tenuon::core::Index tile_idx) {
+        const tenuon::core::Index i_base = tile_idx * target_tile;
         const tenuon::core::Index tile_len =
-            (i_base + kTargetTile <= nt) ? kTargetTile : (nt - i_base);
+            (i_base + target_tile <= nt) ? target_tile : (nt - i_base);
         const tenuon::core::Index n_vec = tile_len / 4;
 
-        if (scatter) {
+        if (!include_segments && !include_rays) {
             for (tenuon::core::Index k = 0; k < tile_len; ++k) {
                 for (tenuon::core::Index c = 0; c < out.cols; ++c) {
                     out.at(i_base + k, c) = 0.0;
                 }
             }
-        }
-        if (!include_segments && !include_rays) {
-            if (!scatter) {
-                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-                    for (tenuon::core::Index j = 0; j < ns; ++j) {
-                        out.at(i_base + k, j) = 0.0;
-                    }
-                }
-            }
             return;
         }
 
-        alignas(32) double tx[kTargetTile], ty[kTargetTile], tz[kTargetTile];
-        alignas(32) double nx[kTargetTile], ny[kTargetTile], nz[kTargetTile];
+        alignas(32) double tx[kMaxTargetTile], ty[kMaxTargetTile], tz[kMaxTargetTile];
+        alignas(32) double nx[kMaxTargetTile], ny[kMaxTargetTile], nz[kMaxTargetTile];
         for (tenuon::core::Index k = 0; k < tile_len; ++k) {
             const auto tgt = targets.load(i_base + k);
             tx[k] = tgt.pos.x;
@@ -537,9 +692,74 @@ void biot_savart_open_polyline_matrix_cpu_avx2(
             nz[k] = tgt.normal.z;
         }
 
+        double local_verts[OpenPolylineView<double>::kMaxInlineVertArrays * 3];
+        PrecomputedSegs pre{};
+        if (tiled_row_major) {
+            alignas(32) double buf[kMaxTargetTile][kSrcTile];
+            alignas(32) double tmp[4];
+            for (tenuon::core::Index j0 = 0; j0 < ns; j0 += kSrcTile) {
+                const tenuon::core::Index j_len = (j0 + kSrcTile <= ns) ? kSrcTile : (ns - j0);
+                for (tenuon::core::Index jl = 0; jl < j_len; ++jl) {
+                    const tenuon::core::Index j = j0 + jl;
+                    const double* verts_j = load_verts_j_ptr(sources, j, poly_stride, local_verts);
+                    if (include_segments) {
+                        pre.fill(verts_j, sources.n_verts);
+                    }
+                    const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+                    const __m256d dx = _mm256_set1_pd(ray_d.x);
+                    const __m256d dy = _mm256_set1_pd(ray_d.y);
+                    const __m256d dz = _mm256_set1_pd(ray_d.z);
+                    const double rc2_j = load_source_rc2(sources.rc2_src, sources.scalar_rc2, j);
+                    const double w_j = load_source_weight(sources.weight, j);
+                    const __m256d wv = _mm256_set1_pd(w_j);
+
+                    for (tenuon::core::Index v = 0; v < n_vec; ++v) {
+                        const tenuon::core::Index k = v * 4;
+                        const __m256d rc2 = avx2_load_rc2_vec(
+                            rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
+                        __m256d vx, vy, vz;
+                        avx2_eval_open_polyline_scully(
+                            _mm256_load_pd(tx + k), _mm256_load_pd(ty + k), _mm256_load_pd(tz + k),
+                            verts_j, sources.n_verts, pre, dx, dy, dz, rc2, include_segments, include_rays,
+                            vx, vy, vz);
+                        const __m256d vn = avx2_dot3(
+                            vx, vy, vz, _mm256_load_pd(nx + k), _mm256_load_pd(ny + k), _mm256_load_pd(nz + k));
+                        _mm256_store_pd(tmp, _mm256_mul_pd(wv, vn));
+                        buf[k + 0][jl] = tmp[0];
+                        buf[k + 1][jl] = tmp[1];
+                        buf[k + 2][jl] = tmp[2];
+                        buf[k + 3][jl] = tmp[3];
+                    }
+                    for (tenuon::core::Index k = n_vec * 4; k < tile_len; ++k) {
+                        const double rc2_eff = effective_rc2_any(
+                            rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
+                        const auto v_s = eval_biot_savart_open_polyline<double, Regularization::FiniteScully>(
+                            {tx[k], ty[k], tz[k]}, verts_j, sources.n_verts, ray_d, rc2_eff,
+                            include_segments, include_rays);
+                        buf[k][jl] = w_j * (v_s.x * nx[k] + v_s.y * ny[k] + v_s.z * nz[k]);
+                    }
+                }
+                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                    double* dst = out.ptr + out.offset(i_base + k, j0);
+                    std::memcpy(dst, buf[k], static_cast<std::size_t>(j_len) * sizeof(double));
+                }
+            }
+            return;
+        }
+
+        if (scatter) {
+            for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                for (tenuon::core::Index c = 0; c < out.cols; ++c) {
+                    out.at(i_base + k, c) = 0.0;
+                }
+            }
+        }
         alignas(32) double tmp[4];
         for (tenuon::core::Index j = 0; j < ns; ++j) {
-            const double* verts_j = sources.vertices + static_cast<std::size_t>(j) * poly_stride;
+            const double* verts_j = load_verts_j_ptr(sources, j, poly_stride, local_verts);
+            if (include_segments) {
+                pre.fill(verts_j, sources.n_verts);
+            }
             const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
             const __m256d dx = _mm256_set1_pd(ray_d.x);
             const __m256d dy = _mm256_set1_pd(ray_d.y);
@@ -547,17 +767,16 @@ void biot_savart_open_polyline_matrix_cpu_avx2(
             const double rc2_j = load_source_rc2(sources.rc2_src, sources.scalar_rc2, j);
             const double w_j = load_source_weight(sources.weight, j);
             const __m256d wv = _mm256_set1_pd(w_j);
-            const tenuon::core::Index dst_col = scatter
-                ? static_cast<tenuon::core::Index>(sources.col_index[j])
-                : j;
+            const tenuon::core::Index dst_col = scatter ? sources.load_col_index(j) : j;
 
             for (tenuon::core::Index v = 0; v < n_vec; ++v) {
                 const tenuon::core::Index k = v * 4;
-                const __m256d rc2 = avx2_load_rc2_vec(rc2_j, i_base + k, j, sources.src_group, target_core);
+                const __m256d rc2 = avx2_load_rc2_vec(
+                    rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
                 __m256d vx, vy, vz;
                 avx2_eval_open_polyline_scully(
                     _mm256_load_pd(tx + k), _mm256_load_pd(ty + k), _mm256_load_pd(tz + k),
-                    verts_j, sources.n_verts, dx, dy, dz, rc2, include_segments, include_rays,
+                    verts_j, sources.n_verts, pre, dx, dy, dz, rc2, include_segments, include_rays,
                     vx, vy, vz);
                 const __m256d vn = avx2_dot3(
                     vx, vy, vz, _mm256_load_pd(nx + k), _mm256_load_pd(ny + k), _mm256_load_pd(nz + k));
@@ -575,7 +794,8 @@ void biot_savart_open_polyline_matrix_cpu_avx2(
                 }
             }
             for (tenuon::core::Index k = n_vec * 4; k < tile_len; ++k) {
-                const double rc2_eff = effective_rc2(rc2_j, i_base + k, j, sources.src_group, target_core);
+                const double rc2_eff = effective_rc2_any(
+                    rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
                 const auto v_s = eval_biot_savart_open_polyline<double, Regularization::FiniteScully>(
                     {tx[k], ty[k], tz[k]}, verts_j, sources.n_verts, ray_d, rc2_eff,
                     include_segments, include_rays);
@@ -587,7 +807,7 @@ void biot_savart_open_polyline_matrix_cpu_avx2(
                 }
             }
         }
-    });
+    }, tenuon::core::CpuSchedule::Dynamic);
 #endif
 }
 
@@ -614,26 +834,33 @@ void biot_savart_open_polyline_tensor_cpu_avx2(
 
     const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
     const std::size_t row_stride = static_cast<std::size_t>(ns) * 3U;
-    constexpr tenuon::core::Index kTargetTile = 32;
-    const tenuon::core::Index n_tiles = (nt + kTargetTile - 1) / kTargetTile;
+    constexpr tenuon::core::Index kMaxTargetTile = 32;
+    constexpr tenuon::core::Index kSrcTile = 8;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns);
+    const bool run_par = should_run_parallel(num_threads, total_pairs, 1024);
+    const int eff_threads = (num_threads == 0 && total_pairs <= 40000)
+        ? std::min(effective_tile_threads(0), 8)
+        : num_threads;
+    const tenuon::core::Index target_tile =
+        choose_simd_target_tile(nt, effective_tile_threads(eff_threads), 2, 4, kMaxTargetTile);
+    const tenuon::core::Index n_tiles = (nt + target_tile - 1) / target_tile;
 
-    run_parallel_tiles(n_tiles, nt, ns, num_threads, [&](tenuon::core::Index tile_idx) {
-        const tenuon::core::Index i_base = tile_idx * kTargetTile;
+    run_parallel_tiles(n_tiles, run_par, eff_threads, [&](tenuon::core::Index tile_idx) {
+        const tenuon::core::Index i_base = tile_idx * target_tile;
         const tenuon::core::Index tile_len =
-            (i_base + kTargetTile <= nt) ? kTargetTile : (nt - i_base);
+            (i_base + target_tile <= nt) ? target_tile : (nt - i_base);
         const tenuon::core::Index n_vec = tile_len / 4;
 
         if (!include_segments && !include_rays) {
             for (tenuon::core::Index k = 0; k < tile_len; ++k) {
                 double* row_out = out + static_cast<std::size_t>(i_base + k) * row_stride;
-                for (std::size_t c = 0; c < row_stride; ++c) {
-                    row_out[c] = 0.0;
-                }
+                std::memset(row_out, 0, row_stride * sizeof(double));
             }
             return;
         }
 
-        alignas(32) double tx[kTargetTile], ty[kTargetTile], tz[kTargetTile];
+        alignas(32) double tx[kMaxTargetTile], ty[kMaxTargetTile], tz[kMaxTargetTile];
         for (tenuon::core::Index k = 0; k < tile_len; ++k) {
             const auto p = targets.load(i_base + k);
             tx[k] = p.x;
@@ -641,48 +868,66 @@ void biot_savart_open_polyline_tensor_cpu_avx2(
             tz[k] = p.z;
         }
 
+        alignas(32) double buf[kMaxTargetTile][kSrcTile * 3];
         alignas(32) double ux[4], uy[4], uz[4];
-        for (tenuon::core::Index j = 0; j < ns; ++j) {
-            const double* verts_j = sources.vertices + static_cast<std::size_t>(j) * poly_stride;
-            const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
-            const __m256d dx = _mm256_set1_pd(ray_d.x);
-            const __m256d dy = _mm256_set1_pd(ray_d.y);
-            const __m256d dz = _mm256_set1_pd(ray_d.z);
-            const double rc2_j = load_source_rc2(sources.rc2_src, sources.scalar_rc2, j);
-            const double w_j = load_source_weight(sources.weight, j);
-            const __m256d wv = _mm256_set1_pd(w_j);
-            const std::size_t j_off = static_cast<std::size_t>(j) * 3U;
+        double local_verts[OpenPolylineView<double>::kMaxInlineVertArrays * 3];
+        PrecomputedSegs pre{};
+        for (tenuon::core::Index j0 = 0; j0 < ns; j0 += kSrcTile) {
+            const tenuon::core::Index j_len = (j0 + kSrcTile <= ns) ? kSrcTile : (ns - j0);
+            for (tenuon::core::Index jl = 0; jl < j_len; ++jl) {
+                const tenuon::core::Index j = j0 + jl;
+                const double* verts_j = load_verts_j_ptr(sources, j, poly_stride, local_verts);
+                if (include_segments) {
+                    pre.fill(verts_j, sources.n_verts);
+                }
+                const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+                const __m256d dx = _mm256_set1_pd(ray_d.x);
+                const __m256d dy = _mm256_set1_pd(ray_d.y);
+                const __m256d dz = _mm256_set1_pd(ray_d.z);
+                const double rc2_j = load_source_rc2(sources.rc2_src, sources.scalar_rc2, j);
+                const double w_j = load_source_weight(sources.weight, j);
+                const __m256d wv = _mm256_set1_pd(w_j);
+                const std::size_t buf_off = static_cast<std::size_t>(jl) * 3U;
 
-            for (tenuon::core::Index v = 0; v < n_vec; ++v) {
-                const tenuon::core::Index k = v * 4;
-                const __m256d rc2 = avx2_load_rc2_vec(rc2_j, i_base + k, j, sources.src_group, target_core);
-                __m256d vx, vy, vz;
-                avx2_eval_open_polyline_scully(
-                    _mm256_load_pd(tx + k), _mm256_load_pd(ty + k), _mm256_load_pd(tz + k),
-                    verts_j, sources.n_verts, dx, dy, dz, rc2, include_segments, include_rays,
-                    vx, vy, vz);
-                _mm256_store_pd(ux, _mm256_mul_pd(vx, wv));
-                _mm256_store_pd(uy, _mm256_mul_pd(vy, wv));
-                _mm256_store_pd(uz, _mm256_mul_pd(vz, wv));
-                for (int lane = 0; lane < 4; ++lane) {
-                    double* dst = out + static_cast<std::size_t>(i_base + k + lane) * row_stride + j_off;
-                    dst[0] = ux[lane];
-                    dst[1] = uy[lane];
-                    dst[2] = uz[lane];
+                for (tenuon::core::Index v = 0; v < n_vec; ++v) {
+                    const tenuon::core::Index k = v * 4;
+                    const __m256d rc2 = avx2_load_rc2_vec(
+                        rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
+                    __m256d vx, vy, vz;
+                    avx2_eval_open_polyline_scully(
+                        _mm256_load_pd(tx + k), _mm256_load_pd(ty + k), _mm256_load_pd(tz + k),
+                        verts_j, sources.n_verts, pre, dx, dy, dz, rc2, include_segments, include_rays,
+                        vx, vy, vz);
+                    _mm256_store_pd(ux, _mm256_mul_pd(vx, wv));
+                    _mm256_store_pd(uy, _mm256_mul_pd(vy, wv));
+                    _mm256_store_pd(uz, _mm256_mul_pd(vz, wv));
+                    for (int lane = 0; lane < 4; ++lane) {
+                        double* dst = buf[k + lane] + buf_off;
+                        dst[0] = ux[lane];
+                        dst[1] = uy[lane];
+                        dst[2] = uz[lane];
+                    }
+                }
+                for (tenuon::core::Index k = n_vec * 4; k < tile_len; ++k) {
+                    const double rc2_eff = effective_rc2_any(
+                        rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
+                    const auto v_s = eval_biot_savart_open_polyline<double, Regularization::FiniteScully>(
+                        {tx[k], ty[k], tz[k]}, verts_j, sources.n_verts, ray_d, rc2_eff,
+                        include_segments, include_rays) * w_j;
+                    double* dst = buf[k] + buf_off;
+                    dst[0] = v_s.x;
+                    dst[1] = v_s.y;
+                    dst[2] = v_s.z;
                 }
             }
-            for (tenuon::core::Index k = n_vec * 4; k < tile_len; ++k) {
-                const double rc2_eff = effective_rc2(rc2_j, i_base + k, j, sources.src_group, target_core);
-                const auto v_s = eval_biot_savart_open_polyline<double, Regularization::FiniteScully>(
-                    {tx[k], ty[k], tz[k]}, verts_j, sources.n_verts, ray_d, rc2_eff,
-                    include_segments, include_rays) * w_j;
-                double* dst = out + static_cast<std::size_t>(i_base + k) * row_stride + j_off;
-                dst[0] = v_s.x;
-                dst[1] = v_s.y;
-                dst[2] = v_s.z;
+            const std::size_t j_bytes = static_cast<std::size_t>(j_len) * 3U * sizeof(double);
+            const std::size_t j_col_off = static_cast<std::size_t>(j0) * 3U;
+            for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                double* row_dst = out + static_cast<std::size_t>(i_base + k) * row_stride + j_col_off;
+                std::memcpy(row_dst, buf[k], j_bytes);
             }
         }
-    });
+    }, tenuon::core::CpuSchedule::Dynamic);
 #endif
 }
 

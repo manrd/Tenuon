@@ -1,0 +1,53 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
+#pragma once
+
+// Runtime-dispatched AVX2+FMA3 kernels for FP64 planar polygon Laplace potentials.
+// Near-field evaluation falls back to the exact scalar routines in laplace_polygon.cuh.
+
+#include "tenuon/core/config.hpp"
+#include "tenuon/core/views.hpp"
+#include "tenuon/ops/laplace_polygon.cuh"
+
+namespace tenuon::ops::detail {
+
+/// AVX2+FMA3 far-field dual-matrix assembly (FP64 compute, OutReal storage).
+template <typename OutReal>
+void laplace_polygon_matrices_cpu_avx2(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    tenuon::core::MatrixView<OutReal> out_single,
+    int num_threads = 0);
+
+/// AVX2+FMA3 far-field matrix-free single-layer product R = B @ sigma (shape N_t x K).
+void laplace_polygon_single_matvec_cpu_avx2(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    int num_threads = 0);
+
+/// AVX2+FMA3 far-field fused paired double-layer matrix and single-layer RHS evaluation.
+template <typename OutReal>
+void laplace_polygon_pair_system_cpu_avx2(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* out_rhs,
+    int num_threads = 0);
+
+}  // namespace tenuon::ops::detail

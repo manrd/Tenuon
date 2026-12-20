@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from tenuon import ops
+import atexit
+
+from tenuon import _tenuon, ops
 from tenuon._tenuon import (
     DeviceBuffer,
     Stream,
@@ -12,6 +14,8 @@ from tenuon._tenuon import (
     cuda_compiled,
     cusolver_compiled,
 )
+
+atexit.register(_tenuon._shutdown_cpu_pool)
 
 __version__ = "0.1.0"
 

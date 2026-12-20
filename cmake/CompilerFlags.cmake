@@ -41,7 +41,13 @@ function(tenuon_apply_cxx_flags target_name)
     endif()
 
     if(OpenMP_CXX_FOUND)
-        target_link_libraries(${target_name} PUBLIC OpenMP::OpenMP_CXX)
+        if(MSVC AND TENUON_MSVC_OPENMP_LLVM)
+            target_compile_options(${target_name} PUBLIC
+                $<$<COMPILE_LANGUAGE:CXX>:/openmp:llvm>
+            )
+        else()
+            target_link_libraries(${target_name} PUBLIC OpenMP::OpenMP_CXX)
+        endif()
     endif()
 endfunction()
 
@@ -70,9 +76,15 @@ function(tenuon_apply_cuda_flags target_name allow_fast_math)
             $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc>
         )
         if(OpenMP_CXX_FOUND)
-            target_compile_options(${target_name} PRIVATE
-                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/openmp>
-            )
+            if(TENUON_MSVC_OPENMP_LLVM)
+                target_compile_options(${target_name} PRIVATE
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/openmp:llvm>
+                )
+            else()
+                target_compile_options(${target_name} PRIVATE
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/openmp>
+                )
+            endif()
         endif()
     else()
         target_compile_options(${target_name} PRIVATE

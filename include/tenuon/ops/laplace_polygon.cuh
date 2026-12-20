@@ -34,6 +34,7 @@
 #include <type_traits>
 
 #include "tenuon/core/config.hpp"
+#include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/stream.hpp"
@@ -41,6 +42,7 @@
 #include "tenuon/interact/tiled_assemble.cuh"
 #include "tenuon/interact/tiled_reduce.cuh"
 #include "tenuon/ops/biot_savart.cuh"
+#include "tenuon/ops/cpu_tile_utils.hpp"
 
 namespace tenuon::ops {
 
@@ -311,20 +313,12 @@ void precompute_polygons_3d_from_corners_cpu(
         const tenuon::core::Vec3<Real> p3{corners[base + 9U], corners[base + 10U], corners[base + 11U]};
         out[m] = build_polygon3d_element(p0, p1, p2, p3);
     };
-    if (num_threads == 1) {
-        for (tenuon::core::Index m = 0; m < n_polys; ++m) {
-            run_m(m);
-        }
-    } else if (num_threads > 1) {
-        #pragma omp parallel for num_threads(num_threads) schedule(static)
+    if (num_threads == 1 || n_polys < 512) {
         for (tenuon::core::Index m = 0; m < n_polys; ++m) {
             run_m(m);
         }
     } else {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index m = 0; m < n_polys; ++m) {
-            run_m(m);
-        }
+        tenuon::core::parallel_for(n_polys, num_threads, run_m);
     }
 }
 
@@ -1143,9 +1137,15 @@ void laplace_polygon_pair_system_cpu_impl(
     (void)sigma;
     (void)out_double;
     (void)out_rhs;
-    constexpr tenuon::core::Index kTargetTile = 32;
+    constexpr tenuon::core::Index kMaxTargetTile = 32;
     constexpr tenuon::core::Index kRegCols = 6;
-    const tenuon::core::Index n_tiles = (nt + kTargetTile - 1) / kTargetTile;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(np) * (HAS_B ? 2 : 1);
+    const bool run_par = should_run_parallel(num_threads, total_pairs, 1024);
+    const int eff_threads = effective_tile_threads(num_threads);
+    const tenuon::core::Index target_tile =
+        choose_simd_target_tile(nt, eff_threads, 3, 4, kMaxTargetTile);
+    const tenuon::core::Index n_tiles = (nt + target_tile - 1) / target_tile;
     const std::size_t col_stride =
         (out_double.layout == tenuon::core::Layout::ColMajor)
             ? 1U
@@ -1153,16 +1153,16 @@ void laplace_polygon_pair_system_cpu_impl(
     [[maybe_unused]] const bool use_reg_acc = WANT_RHS && (n_cols <= kRegCols);
 
     auto run_tile = [&](tenuon::core::Index tile_idx) {
-        const tenuon::core::Index i_base = tile_idx * kTargetTile;
+        const tenuon::core::Index i_base = tile_idx * target_tile;
         const tenuon::core::Index tile_len =
-            (i_base + kTargetTile <= nt) ? kTargetTile : (nt - i_base);
+            (i_base + target_tile <= nt) ? target_tile : (nt - i_base);
 
-        tenuon::core::Vec3<double> xp_tile[kTargetTile];
+        tenuon::core::Vec3<double> xp_tile[kMaxTargetTile];
         for (tenuon::core::Index k = 0; k < tile_len; ++k) {
             xp_tile[k] = targets.load(i_base + k);
         }
 
-        [[maybe_unused]] double acc[kTargetTile][kRegCols];
+        [[maybe_unused]] double acc[kMaxTargetTile][kRegCols];
         if constexpr (WANT_RHS) {
             if (use_reg_acc) {
                 for (tenuon::core::Index k = 0; k < tile_len; ++k) {
@@ -1246,7 +1246,7 @@ void laplace_polygon_pair_system_cpu_impl(
         }
     };
 
-    if (num_threads == 1) {
+    if (!run_par || n_tiles <= 1) {
         for (tenuon::core::Index t = 0; t < n_tiles; ++t) {
             run_tile(t);
         }

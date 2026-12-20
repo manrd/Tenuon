@@ -16,6 +16,7 @@ option(TENUON_ENABLE_CUSOLVER "Enable optional cuSOLVER dense LU wrapper" OFF)
 option(TENUON_INTERACT_FAST_MATH "Enable --use_fast_math strictly on interact/ops CUDA targets" OFF)
 option(TENUON_PTXAS_VERBOSE "Pass --ptxas-options=-v to nvcc for register/spill auditing" OFF)
 option(TENUON_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Tenuon targets" OFF)
+option(TENUON_MSVC_OPENMP_LLVM "Use MSVC /openmp:llvm runtime (libomp140) instead of legacy vcomp140" OFF)
 option(TENUON_BUILD_PYTHON "Build nanobind Python extension (_tenuon)" ON)
 option(TENUON_BUILD_TESTS "Build C++ unit tests" ON)
 option(TENUON_BUILD_BENCHMARKS "Build C++/CUDA microbenchmarks" ON)
@@ -40,6 +41,7 @@ if(TENUON_ENABLE_CUDA)
 endif()
 
 find_package(OpenMP)
+find_package(Threads REQUIRED)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerFlags)
@@ -55,7 +57,7 @@ foreach(src_file IN LISTS TENUON_CORE_SOURCES)
     tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
 endforeach()
 
-add_library(tenuon_core STATIC ${TENUON_CORE_SOURCES})
+add_library(tenuon_core STATIC ${TENUON_CORE_SOURCES} src/core/cpu_pool.cpp)
 add_library(tenuon::core ALIAS tenuon_core)
 
 target_include_directories(tenuon_core PUBLIC
@@ -70,6 +72,7 @@ target_compile_definitions(tenuon_core PUBLIC
 
 tenuon_apply_cxx_flags(tenuon_core)
 tenuon_apply_cuda_flags(tenuon_core OFF)
+target_link_libraries(tenuon_core PUBLIC Threads::Threads)
 
 if(TENUON_CUDA_ACTIVE)
     target_link_libraries(tenuon_core PUBLIC CUDA::cudart)
@@ -88,6 +91,7 @@ set(TENUON_DENSE_LU_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dense_lu.cu")
 set(TENUON_OPS_CPU_SOURCES
     src/ops/dispatch_cpu.cpp
     src/ops/biot_savart_avx2.cpp
+    src/ops/laplace_polygon_avx2.cpp
 )
 if(NOT TENUON_CUDA_ACTIVE)
     tenuon_configure_cu_source("${TENUON_DENSE_LU_SRC}")
@@ -98,12 +102,16 @@ set(TENUON_ENABLE_AVX2_DISPATCH OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
     set(TENUON_ENABLE_AVX2_DISPATCH ON)
     if(MSVC)
-        set_source_files_properties(src/ops/biot_savart_avx2.cpp PROPERTIES
-            COMPILE_OPTIONS "/arch:AVX2"
+        set_source_files_properties(
+            src/ops/biot_savart_avx2.cpp
+            src/ops/laplace_polygon_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
         )
     else()
-        set_source_files_properties(src/ops/biot_savart_avx2.cpp PROPERTIES
-            COMPILE_OPTIONS "-mavx2;-ffp-contract=off"
+        set_source_files_properties(
+            src/ops/biot_savart_avx2.cpp
+            src/ops/laplace_polygon_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off"
         )
     endif()
 endif()
@@ -213,6 +221,21 @@ if(TENUON_BUILD_TESTS)
     tenuon_add_cpp_test(test_biot_savart tests/cpp/test_biot_savart.cu)
     tenuon_add_cpp_test(test_vec_ops tests/cpp/test_vec_ops.cu)
     tenuon_add_cpp_test(test_laplace_polygon tests/cpp/test_laplace_polygon.cu)
+
+    add_executable(test_simd_math tests/cpp/test_simd_math.cpp)
+    target_link_libraries(test_simd_math PRIVATE tenuon_ops)
+    target_compile_definitions(test_simd_math PRIVATE
+        TENUON_HAVE_AVX2_DISPATCH=$<BOOL:${TENUON_ENABLE_AVX2_DISPATCH}>
+    )
+    tenuon_apply_cxx_flags(test_simd_math)
+    if(TENUON_ENABLE_AVX2_DISPATCH)
+        if(MSVC)
+            target_compile_options(test_simd_math PRIVATE "/arch:AVX2")
+        else()
+            target_compile_options(test_simd_math PRIVATE "-mavx2" "-mfma" "-ffp-contract=off")
+        endif()
+    endif()
+    add_test(NAME test_simd_math COMMAND test_simd_math)
 endif()
 
 # ---------------------------------------------------------------------------

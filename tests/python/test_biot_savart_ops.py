@@ -356,3 +356,62 @@ def test_open_polyline_and_2d_proj_parity_with_ventorum():
         src_group=src_group, target_group=tg_group, target_rc2=tg_rc2, use_cross_group=True,
     )
     assert np.allclose(got_tr, ref_tr, rtol=1e-13, atol=1e-14)
+
+
+def test_open_polyline_tuple_vertices_and_int64_indices():
+    rng = np.random.default_rng(77)
+    nt, ns = 35, 29
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    normals = rng.normal(size=(nt, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    v0 = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    v1 = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    v2 = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    v3 = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    packed = np.ascontiguousarray(np.stack([v0, v1, v2, v3], axis=1))
+    ray_dir = np.tile(np.array([1.0, 0.0, 0.02], dtype=np.float64), (ns, 1))
+    ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+    rc2 = rng.uniform(1e-4, 1e-2, size=ns)
+    strength = rng.normal(size=ns)
+    src_g64 = (np.arange(ns) % 3).astype(np.int64)
+    tg_g64 = (np.arange(nt) % 3).astype(np.int64)
+    col_i64 = (np.arange(ns) % 11).astype(np.int64)
+    tg_rc2 = np.full(nt, 0.005, dtype=np.float64)
+
+    for fn_name in ("eval", "matrix", "tensor"):
+        if fn_name == "eval":
+            ref = ops.biot_savart_open_polyline_eval(
+                targets, packed, ray_dir=ray_dir, strength=strength, rc2=rc2,
+                src_group=src_g64.astype(np.int32), target_group=tg_g64.astype(np.int32),
+                target_rc2=tg_rc2, use_cross_group=True,
+            )
+            got = ops.biot_savart_open_polyline_eval(
+                targets, (v0, v1, v2, v3), ray_dir=ray_dir, strength=strength, rc2=rc2,
+                src_group=src_g64, target_group=tg_g64,
+                target_rc2=tg_rc2, use_cross_group=True,
+            )
+        elif fn_name == "matrix":
+            ref = ops.biot_savart_open_polyline_matrix(
+                targets, normals, packed, ray_dir=ray_dir, scale=strength, rc2=rc2,
+                src_group=src_g64.astype(np.int32), col_index=col_i64.astype(np.int32),
+                n_cols=11, target_group=tg_g64.astype(np.int32),
+                target_rc2=tg_rc2, use_cross_group=True,
+            )
+            got = ops.biot_savart_open_polyline_matrix(
+                targets, normals, (v0, v1, v2, v3), ray_dir=ray_dir, scale=strength, rc2=rc2,
+                src_group=src_g64, col_index=col_i64,
+                n_cols=11, target_group=tg_g64,
+                target_rc2=tg_rc2, use_cross_group=True,
+            )
+        else:
+            ref = ops.biot_savart_open_polyline_tensor(
+                targets, packed, ray_dir=ray_dir, scale=strength, rc2=rc2,
+                src_group=src_g64.astype(np.int32), target_group=tg_g64.astype(np.int32),
+                target_rc2=tg_rc2, use_cross_group=True,
+            )
+            got = ops.biot_savart_open_polyline_tensor(
+                targets, (v0, v1, v2, v3), ray_dir=ray_dir, scale=strength, rc2=rc2,
+                src_group=src_g64, target_group=tg_g64,
+                target_rc2=tg_rc2, use_cross_group=True,
+            )
+        assert np.array_equal(got, ref), f"Mismatch in {fn_name} for tuple vertices + int64"

@@ -10,7 +10,9 @@
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon/ops/biot_savart.cuh"
+#include "tenuon/ops/dispatch.hpp"
 #include "tenuon/ops/laplace_polygon.cuh"
+#include "tenuon/ops/laplace_polygon_avx2.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
     do {                                                                        \
@@ -596,6 +598,105 @@ void test_pair_system_operator() {
     }
 }
 
+void test_laplace_avx2_matches_scalar() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+
+    if (!cpu_avx2_enabled()) {
+        std::cout << "test_laplace_avx2_matches_scalar: skipped (AVX2+FMA3 disabled)\n";
+        return;
+    }
+
+    const Index n_polys = 45;
+    const Index n_targets = 67;  // Exercises 4-lane SIMD body + scalar tail + mixed far/near lanes.
+    const Index n_cols = 6;
+    std::vector<double> corners_a(static_cast<std::size_t>(n_polys) * 12U);
+    std::vector<double> corners_b(static_cast<std::size_t>(n_polys) * 12U);
+    for (Index j = 0; j < n_polys; ++j) {
+        const double x0 = static_cast<double>(j % 9) * 0.6;
+        const double y0 = static_cast<double>(j / 9) * 0.7;
+        const double z0 = 0.05 * static_cast<double>(j % 5);
+        const std::size_t base = static_cast<std::size_t>(j) * 12U;
+        const double q[12] = {
+            x0, y0, z0,
+            x0 + 0.45, y0 + 0.05, z0,
+            x0 + 0.4, y0 + 0.42, z0 + 0.03,
+            x0 - 0.02, y0 + 0.38, z0 + 0.03,
+        };
+        for (int k = 0; k < 12; ++k) {
+            corners_a[base + k] = q[k];
+            corners_b[base + k] = (k % 3 == 2) ? (-q[k] - 1.5) : q[k];
+        }
+    }
+    std::vector<Polygon3DElement<double>> elems_a(static_cast<std::size_t>(n_polys));
+    std::vector<Polygon3DElement<double>> elems_b(static_cast<std::size_t>(n_polys));
+    precompute_polygons_3d_from_corners_cpu<double>(corners_a.data(), n_polys, elems_a.data());
+    precompute_polygons_3d_from_corners_cpu<double>(corners_b.data(), n_polys, elems_b.data());
+
+    std::vector<double> targets(static_cast<std::size_t>(n_targets) * 3U);
+    for (Index i = 0; i < n_targets; ++i) {
+        targets[static_cast<std::size_t>(i) * 3U + 0U] = 0.25 + static_cast<double>(i % 11) * 0.55;
+        targets[static_cast<std::size_t>(i) * 3U + 1U] = -0.3 + static_cast<double>(i / 11) * 0.75;
+        targets[static_cast<std::size_t>(i) * 3U + 2U] = 0.15 * static_cast<double>((i % 7) - 2);
+    }
+    std::vector<double> sigma(static_cast<std::size_t>(n_polys) * static_cast<std::size_t>(n_cols));
+    for (std::size_t k = 0; k < sigma.size(); ++k) {
+        sigma[k] = 0.1 * static_cast<double>(static_cast<int>(k % 13) - 6);
+    }
+
+    const std::size_t mat_sz = static_cast<std::size_t>(n_targets) * static_cast<std::size_t>(n_polys);
+    const std::size_t rhs_sz = static_cast<std::size_t>(n_targets) * static_cast<std::size_t>(n_cols);
+    const Stream cpu_st(Backend::Cpu);
+
+    for (FarFieldMode mode : {FarFieldMode::Quadrupole, FarFieldMode::Monopole}) {
+        std::vector<double> ref_d(mat_sz), ref_s(mat_sz), avx_d(mat_sz), avx_s(mat_sz);
+        laplace_polygon_matrices<double>(
+            {targets.data(), n_targets}, {elems_a.data(), n_polys},
+            PlaneLimit::MinusNormal, 3.0, mode,
+            MatrixView<double>::make(ref_d.data(), n_targets, n_polys, Layout::RowMajor),
+            MatrixView<double>::make(ref_s.data(), n_targets, n_polys, Layout::RowMajor),
+            Backend::Cpu, cpu_st);
+        tenuon::ops::detail::laplace_polygon_matrices_cpu_avx2<double>(
+            {targets.data(), n_targets}, {elems_a.data(), n_polys},
+            PlaneLimit::MinusNormal, 3.0, mode,
+            MatrixView<double>::make(avx_d.data(), n_targets, n_polys, Layout::RowMajor),
+            MatrixView<double>::make(avx_s.data(), n_targets, n_polys, Layout::RowMajor));
+        for (std::size_t k = 0; k < mat_sz; ++k) {
+            TENUON_TEST_CHECK(std::abs(avx_d[k] - ref_d[k]) <= 1e-13 * (1.0 + std::abs(ref_d[k])));
+            TENUON_TEST_CHECK(std::abs(avx_s[k] - ref_s[k]) <= 1e-13 * (1.0 + std::abs(ref_s[k])));
+        }
+
+        std::vector<double> ref_mv(rhs_sz), avx_mv(rhs_sz);
+        laplace_polygon_single_matvec_cpu(
+            {targets.data(), n_targets}, {elems_a.data(), n_polys},
+            sigma.data(), n_cols, PlaneLimit::MinusNormal, 3.0, mode, ref_mv.data());
+        tenuon::ops::detail::laplace_polygon_single_matvec_cpu_avx2(
+            {targets.data(), n_targets}, {elems_a.data(), n_polys},
+            sigma.data(), n_cols, PlaneLimit::MinusNormal, 3.0, mode, avx_mv.data());
+        for (std::size_t k = 0; k < rhs_sz; ++k) {
+            TENUON_TEST_CHECK(std::abs(avx_mv[k] - ref_mv[k]) <= 1e-13 * (1.0 + std::abs(ref_mv[k])));
+        }
+
+        std::vector<double> ref_pd(mat_sz), ref_pr(rhs_sz), avx_pd(mat_sz), avx_pr(rhs_sz);
+        laplace_polygon_pair_system_cpu<double>(
+            {targets.data(), n_targets}, {elems_a.data(), n_polys}, {elems_b.data(), n_polys},
+            -1.0, sigma.data(), n_cols, PlaneLimit::MinusNormal, 3.0, mode,
+            MatrixView<double>::make(ref_pd.data(), n_targets, n_polys, Layout::RowMajor),
+            ref_pr.data());
+        tenuon::ops::detail::laplace_polygon_pair_system_cpu_avx2<double>(
+            {targets.data(), n_targets}, {elems_a.data(), n_polys}, {elems_b.data(), n_polys},
+            -1.0, sigma.data(), n_cols, PlaneLimit::MinusNormal, 3.0, mode,
+            MatrixView<double>::make(avx_pd.data(), n_targets, n_polys, Layout::RowMajor),
+            avx_pr.data());
+        for (std::size_t k = 0; k < mat_sz; ++k) {
+            TENUON_TEST_CHECK(std::abs(avx_pd[k] - ref_pd[k]) <= 1e-13 * (1.0 + std::abs(ref_pd[k])));
+        }
+        for (std::size_t k = 0; k < rhs_sz; ++k) {
+            TENUON_TEST_CHECK(std::abs(avx_pr[k] - ref_pr[k]) <= 1e-13 * (1.0 + std::abs(ref_pr[k])));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -604,6 +705,7 @@ int main() {
     test_far_field_monotonic_convergence();
     test_closed_sphere_greens_identity();
     test_pair_system_operator();
+    test_laplace_avx2_matches_scalar();
     std::cout << "test_laplace_polygon: passed\n";
     return 0;
 }
