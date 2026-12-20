@@ -6,16 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Added
 
 - Read-only `nanobind` input views (`nb::ndarray<nb::ro>`) across operator bindings so callers can pass immutable arrays without copying.
 - Optional CPU `num_threads` parameter across `tenuon.ops` entry points.
-- Fused cache-tiled `laplace_polygon_pair_system` operator (CPU OpenMP and CUDA shared-memory kernels) and `eval_laplace_polygon_double_potential`.
+- Fused cache-tiled `laplace_polygon_pair_system` operator (CPU and CUDA shared-memory kernels) and `eval_laplace_polygon_double_potential`.
 - Domain-neutral `biot_savart_2d_proj` and `biot_savart_open_polyline_{eval,matrix,tensor}` operators with shared vertex norms, cross-group regularization radii, and optional direct column scatter.
-- Runtime-dispatched strict IEEE-754 AVX2 SIMD kernels (no FMA) for `double` open-polyline and 2-D projected Biot-Savart operators, with `TENUON_DISABLE_AVX2=1` override and `tenuon.cpu_has_avx2()`.
+- Zero-pack open-polyline vertex tuple input (`2` to `8` separate `(N, 3)` arrays) and zero-copy `int32`/`int64` index array support.
+- Clean-room C++20 `tenuon::core::CpuPool` with per-worker cache-line-aligned slots, static and dynamic scheduling, zero-spin default (`TENUON_CPU_SPIN_US` override), and idempotent shutdown via `atexit`.
+- Runtime-dispatched IEEE-754 AVX2+FMA3 SIMD kernels for `double` open-polyline Biot-Savart, 2-D projected Biot-Savart (with precomputed `cross(n, axis)`), and 3-D planar polygon Laplace operators (compact hot far-field quadrupole path, dedicated single-layer matvec path, and vectorized near-field path).
+- Clean-room zero-dependency AVX2+FMA3 `log` and `atan2` helpers (`simd_math_avx2.hpp`) verified to `<= 2 ULP` across 10,000,000 samples plus IEEE-754 special values.
+- Opt-in `TENUON_MSVC_OPENMP_LLVM` CMake option (default `OFF`) for Windows MSVC builds.
 
 ### Changed
 
+- Switched hot CPU Biot-Savart and 3-D Laplace tile loops from OpenMP to `tenuon::core::CpuPool` to eliminate spin-wait contention with external BLAS solvers.
+- Added adaptive SIMD-aligned target tile sizing, coherence fast paths in Biot-Savart segment and ray kernels, and source-tiled contiguous output buffers for `tensor` and row-major `matrix` outputs.
+- Updated CPUID dispatch to check AVX2, FMA3, and OS XCR0 state, with `TENUON_DISABLE_AVX2=1` scalar fallback and `tenuon.cpu_has_avx2()`.
 - Marked internal conditional accumulator flags with `[[maybe_unused]]` for warning-clean builds under GCC `-Werror`.
 - Extracted explicit template helpers for CPU open-polyline regularization dispatch to support MSVC 19.38.
 
