@@ -10,6 +10,7 @@ import sys
 import numpy as np
 import pytest
 
+import tenuon
 from tenuon import ops
 
 
@@ -168,7 +169,16 @@ def test_block3_schur_solve_replay_singular_and_residual():
     rhs2 = rng.standard_normal(rhs.shape)
     b2 = ops.block3_schur_rhs_reduce(jac, rhs2, order, parents, b, bad, pivots, scale)
     _, b2_fresh, _, _, _ = ops.block3_schur_reduce(jac, rhs2, order, parents)
-    assert np.array_equal(b2, b2_fresh)
+    if not np.array_equal(b2, b2_fresh):
+        diff = np.abs(b2 - b2_fresh)
+        flat_idx = int(np.argmax(diff))
+        idx = np.unravel_index(flat_idx, b2.shape)
+        diffs = int(np.sum(b2 != b2_fresh))
+        raise AssertionError(
+            f"RHS replay mismatch: max_abs={diff[idx]!r}, idx={idx}, "
+            f"b2={b2[idx]!r}, b2_fresh={b2_fresh[idx]!r}, "
+            f"diffs={diffs}, avx2={tenuon.cpu_has_avx2()}"
+        )
 
     # Singular pivot marks bad[k] cleanly without NaNs.
     jac_sing = jac.copy()

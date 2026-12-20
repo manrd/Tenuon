@@ -149,6 +149,39 @@ TENUON_HD TENUON_FORCEINLINE void block3_apply_rhs_step(
 }
 
 template <typename Real>
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void block3_reduce_node_rhs_scalar(
+    const Real* jk,
+    const Real* rk,
+    Real* b,
+    tenuon::core::Index k,
+    tenuon::core::Index n,
+    tenuon::core::Index n3,
+    tenuon::core::Index b_plane,
+    tenuon::core::Index g,
+    std::int64_t p_u,
+    std::int64_t q_u,
+    std::int64_t p0,
+    std::int64_t p1,
+    const Real* sg) noexcept {
+    Real w0 = Real(0);
+    Real w1 = Real(0);
+    Real w2 = Real(0);
+    block3_init_rhs_with_parents(
+        jk, rk, b, k, n, n3, b_plane, g, p_u, q_u, w0, w1, w2);
+    block3_apply_rhs_step(
+        w0, w1, w2, p0, p1,
+        sg[0], sg[1], sg[2], sg[3], sg[4], sg[5]);
+    b[k * n + g] = w0;
+    b[b_plane + k * n + g] = w1;
+    b[2 * b_plane + k * n + g] = w2;
+}
+
+template <typename Real>
 TENUON_HD TENUON_FORCEINLINE bool block3_check_row(
     const Real* jac_row,
     Real rhs_val,
@@ -308,18 +341,9 @@ inline void block3_schur_reduce_cpu(
                     break;
                 }
 
-                Real w0 = Real(0);
-                Real w1 = Real(0);
-                Real w2 = Real(0);
-                detail::block3_init_rhs_with_parents(
-                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u, w0, w1, w2);
-                const Real* sg = sclk + 6 * g;
-                detail::block3_apply_rhs_step(
-                    w0, w1, w2, pivk[2 * g], pivk[2 * g + 1],
-                    sg[0], sg[1], sg[2], sg[3], sg[4], sg[5]);
-                b[k * n + g] = w0;
-                b[b_plane + k * n + g] = w1;
-                b[2 * b_plane + k * n + g] = w2;
+                detail::block3_reduce_node_rhs_scalar<Real>(
+                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u,
+                    pivk[2 * g], pivk[2 * g + 1], sclk + 6 * g);
 
                 for (int r = 0; r < 3; ++r) {
                     const Real* wr = w + r * w_stride;
@@ -378,18 +402,9 @@ inline void block3_schur_rhs_reduce_cpu(
                 const auto g = static_cast<tenuon::core::Index>(ok[i]);
                 const std::int64_t p_u = pk[2 * g];
                 const std::int64_t q_u = pk[2 * g + 1];
-                Real w0 = Real(0);
-                Real w1 = Real(0);
-                Real w2 = Real(0);
-                detail::block3_init_rhs_with_parents(
-                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u, w0, w1, w2);
-                const Real* sg = sclk + 6 * g;
-                detail::block3_apply_rhs_step(
-                    w0, w1, w2, pivk[2 * g], pivk[2 * g + 1],
-                    sg[0], sg[1], sg[2], sg[3], sg[4], sg[5]);
-                b[k * n + g] = w0;
-                b[b_plane + k * n + g] = w1;
-                b[2 * b_plane + k * n + g] = w2;
+                detail::block3_reduce_node_rhs_scalar<Real>(
+                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u,
+                    pivk[2 * g], pivk[2 * g + 1], sclk + 6 * g);
             }
         },
         tenuon::core::CpuSchedule::Static);
