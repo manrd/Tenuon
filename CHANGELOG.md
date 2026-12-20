@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- `laplace_polygon_double_sets` operator for left-to-right weighted sums of double-layer 3-D planar polygon matrices without materializing intermediate arrays (CPU scalar, AVX2+FMA3, and zero-spill CUDA).
+- `laplace_polygon_velocity_single` and `laplace_polygon_velocity_double` gradient tensor operators (`+grad(Phi_S)` and `+grad(Phi_D)`) with strict IEEE-754 near-field AVX2+FMA3 vectorization (exact cutoff path) and zero-spill CUDA shared-memory kernels.
+- `matrix_copy_layout` and `matrix_add_layout` cache-tiled operators across all `RowMajor`/`ColMajor` combinations for `float32` and `float64` (CPU scalar, AVX2 4x4 in-register transpose with disjoint static column/row-tile scheduling, and bank-conflict-free `32x33` shared-memory CUDA kernels).
+- C++ and Python unit/parity tests covering multi-set sums, velocity gradients (finite differences, AVX2 vs scalar, CUDA blocks, degenerate triangles), and bit-exact layout copy/add operations.
+
+### Fixed
+
+- Used `validate_far_field_ratio` directly inside CUDA launch helpers in `laplace_polygon.cuh` and replaced `std::vector<__m256d>` with `std::vector<double>` in `laplace_polygon_avx2.cpp` to eliminate GCC `-Werror=ignored-attributes`.
+- Matched strict IEEE-754 `add`/`mul` rounding in `avx2_near_double_grad_cutoff_4` and `r2` threshold checks so AVX2 agrees with scalar near-edge gradients to machine precision across MSVC and GCC.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
