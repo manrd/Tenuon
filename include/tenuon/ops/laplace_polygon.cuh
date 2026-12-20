@@ -2166,6 +2166,55 @@ __global__ void laplace_polygon_velocity_double_tiled_kernel(
     }
 }
 
+/// Flat velocity tensor kernel: one thread per (target, polygon) pair.
+/// The polygon index runs fastest, so a warp writes 96 contiguous output values.
+/// Each pair is independent and costs hundreds of FP64 operations, so this
+/// mapping fills every multiprocessor also when the target count is small.
+/// The polygon element is read from global memory through the L1 cache.
+template <typename OutReal, int BLOCK_SIZE, bool DOUBLE_LAYER>
+__global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_velocity_flat_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* TENUON_RESTRICT out) {
+    const std::int64_t np = polys.size;
+    const std::int64_t total = static_cast<std::int64_t>(targets.size) * np;
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        const auto i = static_cast<tenuon::core::Index>(idx / np);
+        const auto j = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(i) * np);
+        const tenuon::core::Vec3<double> xp = targets.load(i);
+        tenuon::core::Vec3<double> v{};
+        if constexpr (DOUBLE_LAYER) {
+            (void)plane_limit;
+            v = eval_laplace_polygon_double_grad<double>(
+                xp, polys.at_ref(j), reg_radius, far_field_ratio, far_mode);
+        } else {
+            (void)reg_radius;
+            v = eval_laplace_polygon_single_grad<double>(
+                xp, polys.at_ref(j), plane_limit, far_field_ratio, far_mode);
+        }
+        const std::size_t off = static_cast<std::size_t>(idx) * 3U;
+        out[off + 0U] = static_cast<OutReal>(v.x);
+        out[off + 1U] = static_cast<OutReal>(v.y);
+        out[off + 2U] = static_cast<OutReal>(v.z);
+    }
+}
+
+/// Grid size of a flat pair kernel: enough blocks for every pair, capped at
+/// a few waves of resident blocks (the kernel uses a grid-stride loop).
+inline int flat_pair_grid(std::int64_t total, int block_size) {
+    const std::int64_t want = (total + block_size - 1) / block_size;
+    const std::int64_t cap =
+        static_cast<std::int64_t>(tenuon::core::current_device_sm_count()) * 32;
+    return static_cast<int>(want < cap ? want : cap);
+}
+
 }  // namespace detail
 
 /// Evaluate left-to-right weighted sum of double-layer matrices on CUDA (zero-spill tiled).
@@ -2224,11 +2273,10 @@ void laplace_polygon_velocity_single_cuda(
         throw std::invalid_argument("velocity_single output pointer must not be null.");
     }
     constexpr int kBlock = 128;
-    constexpr int kTile = 16;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
-    detail::laplace_polygon_velocity_single_tiled_kernel<OutReal, kBlock, kTile>
-        <<<grid, kBlock, 0, stream.native_handle()>>>(
-            targets, polys, plane_limit, far_field_ratio, far_mode, out);
+    const std::int64_t total = static_cast<std::int64_t>(targets.size) * polys.size;
+    detail::laplace_polygon_velocity_flat_kernel<OutReal, kBlock, false>
+        <<<detail::flat_pair_grid(total, kBlock), kBlock, 0, stream.native_handle()>>>(
+            targets, polys, plane_limit, 0.0, far_field_ratio, far_mode, out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
@@ -2251,11 +2299,10 @@ void laplace_polygon_velocity_double_cuda(
         throw std::invalid_argument("velocity_double output pointer must not be null.");
     }
     constexpr int kBlock = 128;
-    constexpr int kTile = 16;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
-    detail::laplace_polygon_velocity_double_tiled_kernel<OutReal, kBlock, kTile>
-        <<<grid, kBlock, 0, stream.native_handle()>>>(
-            targets, polys, reg_radius, far_field_ratio, far_mode, out);
+    const std::int64_t total = static_cast<std::int64_t>(targets.size) * polys.size;
+    detail::laplace_polygon_velocity_flat_kernel<OutReal, kBlock, true>
+        <<<detail::flat_pair_grid(total, kBlock), kBlock, 0, stream.native_handle()>>>(
+            targets, polys, PlaneLimit::MinusNormal, reg_radius, far_field_ratio, far_mode, out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 #endif
