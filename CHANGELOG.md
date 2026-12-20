@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- Clean-room AVX2+FMA3 `avx2_log1p_pd` SIMD math helper (`<= 2 ULP` overall, `<= 1 ULP` for `|x| <= 0.25`, exact identity blend for `|x| < 5e-17` preserving subnormals and `-0.0`) with 10M-sample ULP tests in `test_simd_math`.
+- 2-D straight-segment Laplace layer potential operators: `laplace_2d_segment_stream_linear`, `laplace_2d_segment_stream_const` (`neg_normal`, `pos_tangent`, `global_neg_y` branches), `laplace_2d_segment_velocity_linear`, `laplace_2d_segment_velocity_const`, and `laplace_2d_segment_velocity_eval` (with optional mirror symmetry, zero-skip on `const_strength`, register-streaming AVX2 fast path for `n_t <= 2`, and `thread_local` SoA segment precomputation without `atan2`/`hypot` for `n_t > 2`).
+- Structured 3-DOF block-DAG Schur elimination and sparse-dense update operators: `block3_schur_reduce`, `block3_schur_rhs_reduce` (bitwise identical RHS replay via shared `noinline` helpers), `block3_schur_recover`, `sparse_dense_chain_update` (`thread_local` scratch on CPU, two-pass `ScratchArena` on CUDA), and `linear_residual_check` (2x-unrolled AVX2 with lock-free atomic failure flags).
+- Zero-spill CUDA kernels for all 10 new operators, verified across `sm_75`, `sm_80`, and `sm_89` (`894` audited kernel compilations, `0 bytes` stack/local memory/spill).
+- C++ and Python unit tests covering 2-D stream continuity, curl vs central finite differences, mirror symmetry, `float32`/`float64`, block-DAG solve/replay/singularity handling, sparse-dense chain updates, residual checks, and AVX2 vs scalar agreement.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added
