@@ -1150,7 +1150,7 @@ void laplace_polygon_pair_system_cpu_impl(
         (out_double.layout == tenuon::core::Layout::ColMajor)
             ? 1U
             : static_cast<std::size_t>(out_double.ld);
-    const bool use_reg_acc = WANT_RHS && (n_cols <= kRegCols);
+    [[maybe_unused]] const bool use_reg_acc = WANT_RHS && (n_cols <= kRegCols);
 
     auto run_tile = [&](tenuon::core::Index tile_idx) {
         const tenuon::core::Index i_base = tile_idx * kTargetTile;
