@@ -966,6 +966,150 @@ void biot_savart_2d_proj_cpu(
     });
 }
 
+namespace detail {
+
+template <typename Real, Regularization Reg>
+void biot_savart_open_polyline_eval_cpu_reg(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    bool include_segments,
+    bool include_rays,
+    bool use_fp64,
+    int num_threads) {
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+    run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        if (use_fp64) {
+            tenuon::core::Vec3<double> acc = tenuon::core::Vec3<double>::zero();
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const Real rc2_eff = effective_rc2(
+                    load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                    i, j, sources.src_group, target_core);
+                const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+                const auto v = eval_biot_savart_open_polyline<Real, Reg>(
+                    xp,
+                    sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                    sources.n_verts,
+                    ray_d,
+                    rc2_eff,
+                    include_segments,
+                    include_rays) *
+                    load_source_weight(sources.weight, j);
+                acc.x += static_cast<double>(v.x);
+                acc.y += static_cast<double>(v.y);
+                acc.z += static_cast<double>(v.z);
+            }
+            out.store(i, {static_cast<Real>(acc.x), static_cast<Real>(acc.y), static_cast<Real>(acc.z)});
+        } else {
+            NeumaierVec3<Real> acc = NeumaierVec3<Real>::zero();
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const Real rc2_eff = effective_rc2(
+                    load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                    i, j, sources.src_group, target_core);
+                const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+                const auto v = eval_biot_savart_open_polyline<Real, Reg>(
+                    xp,
+                    sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                    sources.n_verts,
+                    ray_d,
+                    rc2_eff,
+                    include_segments,
+                    include_rays) *
+                    load_source_weight(sources.weight, j);
+                acc.add(v);
+            }
+            out.store(i, acc.result());
+        }
+    });
+}
+
+template <typename Real, Regularization Reg>
+void biot_savart_open_polyline_matrix_cpu_reg(
+    OrientedTargetView<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::MatrixView<Real> out,
+    bool include_segments,
+    bool include_rays,
+    bool scatter,
+    int num_threads) {
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+    run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
+        const auto tgt = targets.load(i);
+        if (scatter) {
+            for (tenuon::core::Index c = 0; c < out.cols; ++c) {
+                out.at(i, c) = Real(0);
+            }
+        }
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            const Real rc2_eff = effective_rc2(
+                load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                i, j, sources.src_group, target_core);
+            const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+            const auto v = eval_biot_savart_open_polyline<Real, Reg>(
+                tgt.pos,
+                sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                sources.n_verts,
+                ray_d,
+                rc2_eff,
+                include_segments,
+                include_rays);
+            const Real val = load_source_weight(sources.weight, j) *
+                tenuon::core::dot(v, tgt.normal);
+            if (scatter) {
+                out.at(i, static_cast<tenuon::core::Index>(sources.col_index[j])) += val;
+            } else {
+                out.at(i, j) = val;
+            }
+        }
+    });
+}
+
+template <typename Real, Regularization Reg>
+void biot_savart_open_polyline_tensor_cpu_reg(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    bool include_segments,
+    bool include_rays,
+    int num_threads) {
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+    run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        Real* row_out = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(ns) * 3U;
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            const Real rc2_eff = effective_rc2(
+                load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                i, j, sources.src_group, target_core);
+            const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+            const auto v = eval_biot_savart_open_polyline<Real, Reg>(
+                xp,
+                sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                sources.n_verts,
+                ray_d,
+                rc2_eff,
+                include_segments,
+                include_rays) *
+                load_source_weight(sources.weight, j);
+            const std::size_t off = static_cast<std::size_t>(j) * 3U;
+            row_out[off] = v.x;
+            row_out[off + 1U] = v.y;
+            row_out[off + 2U] = v.z;
+        }
+    });
+}
+
+}  // namespace detail
+
 /// CPU scalar open-polyline Biot-Savart velocity sum.
 template <typename Real>
 void biot_savart_open_polyline_eval_cpu(
@@ -980,71 +1124,22 @@ void biot_savart_open_polyline_eval_cpu(
     int num_threads = 0) {
     tenuon::core::validate_num_threads(num_threads);
     detail::validate_open_polyline_args(sources, include_rays);
-    const tenuon::core::Index nt = targets.size;
-    const tenuon::core::Index ns = sources.size;
-    if (nt <= 0) {
+    if (targets.size <= 0) {
         return;
     }
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
-    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
-
-    auto dispatch = [&](auto reg_tag) {
-        [[maybe_unused]] constexpr Regularization R = decltype(reg_tag)::value;
-        detail::run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
-            const auto xp = targets.load(i);
-            if (use_fp64) {
-                tenuon::core::Vec3<double> acc = tenuon::core::Vec3<double>::zero();
-                for (tenuon::core::Index j = 0; j < ns; ++j) {
-                    const Real rc2_eff = detail::effective_rc2(
-                        detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
-                        i, j, sources.src_group, target_core);
-                    const auto ray_d = detail::load_ray_dir(sources.ray_dir, j, include_rays);
-                    const auto v = eval_biot_savart_open_polyline<Real, R>(
-                        xp,
-                        sources.vertices + static_cast<std::size_t>(j) * poly_stride,
-                        sources.n_verts,
-                        ray_d,
-                        rc2_eff,
-                        include_segments,
-                        include_rays) *
-                        detail::load_source_weight(sources.weight, j);
-                    acc.x += static_cast<double>(v.x);
-                    acc.y += static_cast<double>(v.y);
-                    acc.z += static_cast<double>(v.z);
-                }
-                out.store(i, {static_cast<Real>(acc.x), static_cast<Real>(acc.y), static_cast<Real>(acc.z)});
-            } else {
-                NeumaierVec3<Real> acc = NeumaierVec3<Real>::zero();
-                for (tenuon::core::Index j = 0; j < ns; ++j) {
-                    const Real rc2_eff = detail::effective_rc2(
-                        detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
-                        i, j, sources.src_group, target_core);
-                    const auto ray_d = detail::load_ray_dir(sources.ray_dir, j, include_rays);
-                    const auto v = eval_biot_savart_open_polyline<Real, R>(
-                        xp,
-                        sources.vertices + static_cast<std::size_t>(j) * poly_stride,
-                        sources.n_verts,
-                        ray_d,
-                        rc2_eff,
-                        include_segments,
-                        include_rays) *
-                        detail::load_source_weight(sources.weight, j);
-                    acc.add(v);
-                }
-                out.store(i, acc.result());
-            }
-        });
-    };
-
     switch (reg) {
         case Regularization::FiniteScully:
-            dispatch(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+            detail::biot_savart_open_polyline_eval_cpu_reg<Real, Regularization::FiniteScully>(
+                targets, sources, target_core, out, include_segments, include_rays, use_fp64, num_threads);
             return;
         case Regularization::Algebraic:
-            dispatch(std::integral_constant<Regularization, Regularization::Algebraic>{});
+            detail::biot_savart_open_polyline_eval_cpu_reg<Real, Regularization::Algebraic>(
+                targets, sources, target_core, out, include_segments, include_rays, use_fp64, num_threads);
             return;
         case Regularization::Cutoff:
-            dispatch(std::integral_constant<Regularization, Regularization::Cutoff>{});
+            detail::biot_savart_open_polyline_eval_cpu_reg<Real, Regularization::Cutoff>(
+                targets, sources, target_core, out, include_segments, include_rays, use_fp64, num_threads);
             return;
     }
 }
@@ -1081,50 +1176,18 @@ void biot_savart_open_polyline_matrix_cpu(
     if (nt <= 0) {
         return;
     }
-    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
-
-    auto dispatch = [&](auto reg_tag) {
-        [[maybe_unused]] constexpr Regularization R = decltype(reg_tag)::value;
-        detail::run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
-            const auto tgt = targets.load(i);
-            if (scatter) {
-                for (tenuon::core::Index c = 0; c < out.cols; ++c) {
-                    out.at(i, c) = Real(0);
-                }
-            }
-            for (tenuon::core::Index j = 0; j < ns; ++j) {
-                const Real rc2_eff = detail::effective_rc2(
-                    detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
-                    i, j, sources.src_group, target_core);
-                const auto ray_d = detail::load_ray_dir(sources.ray_dir, j, include_rays);
-                const auto v = eval_biot_savart_open_polyline<Real, R>(
-                    tgt.pos,
-                    sources.vertices + static_cast<std::size_t>(j) * poly_stride,
-                    sources.n_verts,
-                    ray_d,
-                    rc2_eff,
-                    include_segments,
-                    include_rays);
-                const Real val = detail::load_source_weight(sources.weight, j) *
-                    tenuon::core::dot(v, tgt.normal);
-                if (scatter) {
-                    out.at(i, static_cast<tenuon::core::Index>(sources.col_index[j])) += val;
-                } else {
-                    out.at(i, j) = val;
-                }
-            }
-        });
-    };
-
     switch (reg) {
         case Regularization::FiniteScully:
-            dispatch(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+            detail::biot_savart_open_polyline_matrix_cpu_reg<Real, Regularization::FiniteScully>(
+                targets, sources, target_core, out, include_segments, include_rays, scatter, num_threads);
             return;
         case Regularization::Algebraic:
-            dispatch(std::integral_constant<Regularization, Regularization::Algebraic>{});
+            detail::biot_savart_open_polyline_matrix_cpu_reg<Real, Regularization::Algebraic>(
+                targets, sources, target_core, out, include_segments, include_rays, scatter, num_threads);
             return;
         case Regularization::Cutoff:
-            dispatch(std::integral_constant<Regularization, Regularization::Cutoff>{});
+            detail::biot_savart_open_polyline_matrix_cpu_reg<Real, Regularization::Cutoff>(
+                targets, sources, target_core, out, include_segments, include_rays, scatter, num_threads);
             return;
     }
 }
@@ -1142,49 +1205,21 @@ void biot_savart_open_polyline_tensor_cpu(
     int num_threads = 0) {
     tenuon::core::validate_num_threads(num_threads);
     detail::validate_open_polyline_args(sources, include_rays);
-    const tenuon::core::Index nt = targets.size;
-    const tenuon::core::Index ns = sources.size;
-    if (nt <= 0 || ns <= 0) {
+    if (targets.size <= 0 || sources.size <= 0) {
         return;
     }
-    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
-
-    auto dispatch = [&](auto reg_tag) {
-        [[maybe_unused]] constexpr Regularization R = decltype(reg_tag)::value;
-        detail::run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
-            const auto xp = targets.load(i);
-            Real* row_out = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(ns) * 3U;
-            for (tenuon::core::Index j = 0; j < ns; ++j) {
-                const Real rc2_eff = detail::effective_rc2(
-                    detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
-                    i, j, sources.src_group, target_core);
-                const auto ray_d = detail::load_ray_dir(sources.ray_dir, j, include_rays);
-                const auto v = eval_biot_savart_open_polyline<Real, R>(
-                    xp,
-                    sources.vertices + static_cast<std::size_t>(j) * poly_stride,
-                    sources.n_verts,
-                    ray_d,
-                    rc2_eff,
-                    include_segments,
-                    include_rays) *
-                    detail::load_source_weight(sources.weight, j);
-                const std::size_t off = static_cast<std::size_t>(j) * 3U;
-                row_out[off] = v.x;
-                row_out[off + 1U] = v.y;
-                row_out[off + 2U] = v.z;
-            }
-        });
-    };
-
     switch (reg) {
         case Regularization::FiniteScully:
-            dispatch(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+            detail::biot_savart_open_polyline_tensor_cpu_reg<Real, Regularization::FiniteScully>(
+                targets, sources, target_core, out, include_segments, include_rays, num_threads);
             return;
         case Regularization::Algebraic:
-            dispatch(std::integral_constant<Regularization, Regularization::Algebraic>{});
+            detail::biot_savart_open_polyline_tensor_cpu_reg<Real, Regularization::Algebraic>(
+                targets, sources, target_core, out, include_segments, include_rays, num_threads);
             return;
         case Regularization::Cutoff:
-            dispatch(std::integral_constant<Regularization, Regularization::Cutoff>{});
+            detail::biot_savart_open_polyline_tensor_cpu_reg<Real, Regularization::Cutoff>(
+                targets, sources, target_core, out, include_segments, include_rays, num_threads);
             return;
     }
 }
