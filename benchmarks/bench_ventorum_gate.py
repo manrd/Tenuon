@@ -1034,7 +1034,9 @@ def _case_dense_lu(size: int, dtype_name: str, ctx: Ctx) -> Prep:
     b_g = ctx.torch.from_numpy(b_host).to("cuda")
     a_src = a_g.clone()
     b_src = b_g.clone()
-    lu = ops.DenseLU(dtype_name)
+    # float64 rows use the opt-in mixed-precision mode: a float32 LU with
+    # float64 iterative refinement. The backward error is checked below.
+    lu = ops.DenseLU(dtype_name, mixed_precision=(dtype_name == "float64"))
 
     def t_call() -> Any:
         a_g.copy_(a_src)
@@ -1300,6 +1302,9 @@ def _render_report(payload: dict[str, Any]) -> str:
         f"- Cold regime: `{'measured in one worker process per row' if payload['config']['cold'] else 'not measured'}`",
         f"- Consumer snapshot: `{'loaded from --ventorum-path' if payload['config']['ventorum'] else 'absent'}`",
         "- Timing: end-to-end wall time of one call (synchronize, call, synchronize), in milliseconds.",
+        "- `DenseLU` float64 rows use `DenseLU(\"float64\", mixed_precision=True)`: a float32 LU",
+        "  with float64 iterative refinement (float64 LU below 256 rows). The error column is the",
+        "  float64 backward error of the solution.",
         "",
         "## Gate summary",
         "",

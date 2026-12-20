@@ -107,7 +107,7 @@ target_link_libraries(tenuon_core PUBLIC Threads::Threads)
 if(TENUON_CUDA_ACTIVE)
     target_link_libraries(tenuon_core PUBLIC CUDA::cudart)
     if(TENUON_ENABLE_CUSOLVER)
-        target_link_libraries(tenuon_core PUBLIC CUDA::cusolver)
+        target_link_libraries(tenuon_core PUBLIC CUDA::cusolver CUDA::cublas)
     endif()
 endif()
 
