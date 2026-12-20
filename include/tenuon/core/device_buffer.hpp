@@ -99,7 +99,8 @@ public:
           size_(std::exchange(other.size_, 0U)),
           capacity_(std::exchange(other.capacity_, 0U)),
           backend_(other.backend_),
-          device_id_(other.device_id_) {}
+          device_id_(other.device_id_),
+          alloc_stream_(std::exchange(other.alloc_stream_, nullptr)) {}
 
     DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
         if (this != &other) {
@@ -109,6 +110,7 @@ public:
             capacity_ = std::exchange(other.capacity_, 0U);
             backend_ = other.backend_;
             device_id_ = other.device_id_;
+            alloc_stream_ = std::exchange(other.alloc_stream_, nullptr);
         }
         return *this;
     }
@@ -126,6 +128,7 @@ public:
         deallocate(&stream);
         ptr_ = new_ptr;
         capacity_ = new_capacity;
+        alloc_stream_ = stream.native_handle();
     }
 
     /// Resize logical element count. Never reallocates when new_size <= capacity().
@@ -292,16 +295,23 @@ private:
             detail::aligned_host_free(ptr_);
         } else {
 #if TENUON_GPU_ENABLED
+            // Every GPU allocation is made with cudaMallocAsync. It must be
+            // released with cudaFreeAsync, on the stream that owns it, or the
+            // memory pool bookkeeping is corrupted. A plain cudaFree on pool
+            // memory is undefined behavior.
             if (stream != nullptr && stream->is_valid_gpu() && stream->backend() == backend_) {
                 (void)cudaFreeAsync(ptr_, stream->native_handle());
+            } else if (alloc_stream_ != nullptr) {
+                (void)cudaFreeAsync(ptr_, alloc_stream_);
             } else {
-                (void)cudaFree(ptr_);
+                (void)cudaFreeAsync(ptr_, nullptr);
             }
 #else
             (void)stream;
 #endif
         }
         ptr_ = nullptr;
+        alloc_stream_ = nullptr;
     }
 
     T* ptr_ = nullptr;
@@ -309,6 +319,7 @@ private:
     std::size_t capacity_ = 0U;
     Backend backend_ = Backend::Cpu;
     int device_id_ = 0;
+    Stream::NativeHandle alloc_stream_ = nullptr;
 };
 
 }  // namespace tenuon::core
