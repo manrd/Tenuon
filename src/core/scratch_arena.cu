@@ -28,13 +28,16 @@ void* ScratchArena::allocate_raw(
         }
         return ptr;
     }
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
     void* ptr = nullptr;
-    TENUON_CUDA_CHECK(cudaMallocAsync(&ptr, padded, stream_handle));
+    TENUON_GPU_CHECK(cudaMallocAsync(&ptr, padded, stream_handle));
     return ptr;
 #else
     (void)stream_handle;
-    throw std::runtime_error("CUDA backend is not enabled in this build");
+    throw std::runtime_error(
+        backend == Backend::Rocm
+            ? "ROCm backend is not enabled in this build"
+            : "CUDA backend is not enabled in this build");
 #endif
 }
 
@@ -51,7 +54,7 @@ void ScratchArena::free_raw(
 #endif
         return;
     }
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
     (void)cudaFreeAsync(ptr, stream_handle);
 #else
     (void)stream_handle;

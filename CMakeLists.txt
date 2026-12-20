@@ -13,13 +13,20 @@ include(CMakePackageConfigHelpers)
 # Build options
 option(TENUON_ENABLE_CUDA "Enable NVIDIA CUDA backend" OFF)
 option(TENUON_ENABLE_CUSOLVER "Enable optional cuSOLVER dense LU wrapper" OFF)
+option(TENUON_ENABLE_ROCM "Enable AMD ROCm/HIP backend" OFF)
+option(TENUON_ENABLE_ROCSOLVER "Enable optional rocSOLVER dense LU wrapper" OFF)
 option(TENUON_INTERACT_FAST_MATH "Enable --use_fast_math strictly on interact/ops CUDA targets" OFF)
 option(TENUON_PTXAS_VERBOSE "Pass --ptxas-options=-v to nvcc for register/spill auditing" OFF)
+option(TENUON_HIP_SPILL_VERBOSE "Pass -Rpass-analysis=amdgpu-resource-usage to hipcc for spill auditing" OFF)
 option(TENUON_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Tenuon targets" OFF)
 option(TENUON_MSVC_OPENMP_LLVM "Use MSVC /openmp:llvm runtime (libomp140) instead of legacy vcomp140" OFF)
 option(TENUON_BUILD_PYTHON "Build nanobind Python extension (_tenuon)" ON)
 option(TENUON_BUILD_TESTS "Build C++ unit tests" ON)
 option(TENUON_BUILD_BENCHMARKS "Build C++/CUDA microbenchmarks" ON)
+
+if(TENUON_ENABLE_CUDA AND TENUON_ENABLE_ROCM)
+    message(FATAL_ERROR "TENUON_ENABLE_CUDA and TENUON_ENABLE_ROCM cannot both be ON.")
+endif()
 
 set(TENUON_CUDA_ACTIVE OFF)
 if(TENUON_ENABLE_CUDA)
@@ -37,6 +44,26 @@ if(TENUON_ENABLE_CUDA)
         set(TENUON_CUDA_ACTIVE ON)
     else()
         message(FATAL_ERROR "TENUON_ENABLE_CUDA=ON was requested, but no CUDA compiler (nvcc) was found.")
+    endif()
+endif()
+
+set(TENUON_ROCM_ACTIVE OFF)
+if(TENUON_ENABLE_ROCM)
+    include(CheckLanguage)
+    check_language(HIP)
+    if(CMAKE_HIP_COMPILER)
+        enable_language(HIP)
+        set(CMAKE_HIP_STANDARD 20)
+        set(CMAKE_HIP_STANDARD_REQUIRED ON)
+        set(CMAKE_HIP_EXTENSIONS OFF)
+        find_package(hip REQUIRED)
+        if(TENUON_ENABLE_ROCSOLVER)
+            find_package(rocblas REQUIRED)
+            find_package(rocsolver REQUIRED)
+        endif()
+        set(TENUON_ROCM_ACTIVE ON)
+    else()
+        message(FATAL_ERROR "TENUON_ENABLE_ROCM=ON was requested, but no HIP compiler (hipcc) was found.")
     endif()
 endif()
 
@@ -68,16 +95,26 @@ target_include_directories(tenuon_core PUBLIC
 target_compile_definitions(tenuon_core PUBLIC
     TENUON_ENABLE_CUDA=$<BOOL:${TENUON_CUDA_ACTIVE}>
     TENUON_ENABLE_CUSOLVER=$<AND:$<BOOL:${TENUON_CUDA_ACTIVE}>,$<BOOL:${TENUON_ENABLE_CUSOLVER}>>
+    TENUON_ENABLE_ROCM=$<BOOL:${TENUON_ROCM_ACTIVE}>
+    TENUON_ENABLE_ROCSOLVER=$<AND:$<BOOL:${TENUON_ROCM_ACTIVE}>,$<BOOL:${TENUON_ENABLE_ROCSOLVER}>>
 )
 
 tenuon_apply_cxx_flags(tenuon_core)
 tenuon_apply_cuda_flags(tenuon_core OFF)
+tenuon_apply_hip_flags(tenuon_core OFF)
 target_link_libraries(tenuon_core PUBLIC Threads::Threads)
 
 if(TENUON_CUDA_ACTIVE)
     target_link_libraries(tenuon_core PUBLIC CUDA::cudart)
     if(TENUON_ENABLE_CUSOLVER)
         target_link_libraries(tenuon_core PUBLIC CUDA::cusolver)
+    endif()
+endif()
+
+if(TENUON_ROCM_ACTIVE)
+    target_link_libraries(tenuon_core PUBLIC hip::host)
+    if(TENUON_ENABLE_ROCSOLVER)
+        target_link_libraries(tenuon_core PUBLIC roc::rocblas roc::rocsolver)
     endif()
 endif()
 
@@ -103,7 +140,7 @@ set(TENUON_OPS_CPU_SOURCES
     src/ops/block_elim_avx2.cpp
     src/ops/matrix_layout_avx2.cpp
 )
-if(NOT TENUON_CUDA_ACTIVE)
+if(NOT TENUON_CUDA_ACTIVE AND NOT TENUON_ROCM_ACTIVE)
     tenuon_configure_cu_source("${TENUON_DENSE_LU_SRC}")
     list(APPEND TENUON_OPS_CPU_SOURCES src/ops/dense_lu.cu)
 endif()
@@ -182,6 +219,21 @@ if(TENUON_CUDA_ACTIVE)
     list(APPEND TENUON_EXPORT_TARGETS tenuon_ops_cuda)
 endif()
 
+if(TENUON_ROCM_ACTIVE)
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda.cu")
+    tenuon_configure_cu_source("${TENUON_DENSE_LU_SRC}")
+    add_library(tenuon_ops_rocm STATIC
+        src/ops/dispatch_cuda.cu
+        src/ops/dense_lu.cu
+    )
+    target_link_libraries(tenuon_ops_rocm PUBLIC tenuon_core)
+    tenuon_apply_cxx_flags(tenuon_ops_rocm)
+    tenuon_apply_hip_flags(tenuon_ops_rocm ON)
+    set_target_properties(tenuon_ops_rocm PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(tenuon_ops INTERFACE tenuon_ops_rocm)
+    list(APPEND TENUON_EXPORT_TARGETS tenuon_ops_rocm)
+endif()
+
 # ---------------------------------------------------------------------------
 # C++ package installation and find_package(Tenuon) support
 # ---------------------------------------------------------------------------
@@ -253,6 +305,7 @@ if(TENUON_BUILD_TESTS)
         target_link_libraries(${test_name} PRIVATE tenuon_ops)
         tenuon_apply_cxx_flags(${test_name})
         tenuon_apply_cuda_flags(${test_name} OFF)
+        tenuon_apply_hip_flags(${test_name} OFF)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endfunction()
 
@@ -312,6 +365,7 @@ if(TENUON_BUILD_BENCHMARKS)
         target_link_libraries(${bench_name} PRIVATE tenuon_ops)
         tenuon_apply_cxx_flags(${bench_name})
         tenuon_apply_cuda_flags(${bench_name} OFF)
+        tenuon_apply_hip_flags(${bench_name} OFF)
     endfunction()
 
     tenuon_add_benchmark(bench_stream_triad benchmarks/bench_stream_triad.cu)

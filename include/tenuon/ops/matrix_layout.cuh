@@ -198,7 +198,7 @@ void matrix_add_layout_cpu(
     }
 }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
 template <typename Real>
@@ -280,7 +280,7 @@ void matrix_copy_layout_cuda(
     tenuon::core::MatrixView<const Real> src,
     tenuon::core::MatrixView<Real> dst,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "matrix_copy_layout_cuda");
+    tenuon::core::require_gpu_stream(stream, "matrix_copy_layout_cuda");
     detail::validate_matrix_layout_shape(dst, "out", src.rows, src.cols);
     if (src.rows <= 0 || src.cols <= 0) {
         return;
@@ -305,7 +305,7 @@ void matrix_copy_layout_cuda(
         detail::matrix_copy_tiled_transpose_kernel<Real, kTile>
             <<<grid, block, 0, stream.native_handle()>>>(src, dst);
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 /// Add matrices `a + b` into `dst` on CUDA using bank-conflict-free shared-memory tiles.
@@ -315,7 +315,7 @@ void matrix_add_layout_cuda(
     tenuon::core::MatrixView<const Real> b,
     tenuon::core::MatrixView<Real> dst,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "matrix_add_layout_cuda");
+    tenuon::core::require_gpu_stream(stream, "matrix_add_layout_cuda");
     detail::validate_matrix_layout_shape(dst, "out", a.rows, a.cols);
     detail::validate_const_matrix_layout_shape(b, "b", a.rows, a.cols);
     if (a.rows <= 0 || a.cols <= 0) {
@@ -341,7 +341,7 @@ void matrix_add_layout_cuda(
         detail::matrix_add_tiled_kernel<Real, kTile>
             <<<grid, block, 0, stream.native_handle()>>>(a, b, dst);
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 #endif
 

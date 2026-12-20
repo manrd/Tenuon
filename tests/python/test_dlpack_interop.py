@@ -11,6 +11,15 @@ def test_available_backends_contains_cpu():
     assert "cpu" in backends
     assert isinstance(tenuon.cuda_compiled(), bool)
     assert isinstance(tenuon.cusolver_compiled(), bool)
+    assert isinstance(tenuon.rocm_compiled(), bool)
+    assert isinstance(tenuon.rocsolver_compiled(), bool)
+
+
+def test_rocm_stream_raises_when_not_compiled():
+    if tenuon.rocm_compiled():
+        pytest.skip("ROCm backend is compiled in this build")
+    with pytest.raises(RuntimeError, match="ROCm"):
+        tenuon.Stream("rocm")
 
 
 def test_stream_lifecycle_cpu():
@@ -87,3 +96,34 @@ def test_cuda_dlpack_interop_torch():
     src = torch.arange(64 * 3, dtype=torch.float64, device="cuda").reshape(64, 3)
     buf.copy_from(src)
     assert torch.equal(t, src)
+
+
+@pytest.mark.skipif(not tenuon.rocm_compiled(), reason="ROCm backend not enabled in this build")
+def test_rocm_dlpack_interop_torch():
+    if "rocm" not in tenuon.available_backends():
+        pytest.skip("ROCm GPU device not available")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or getattr(torch.version, "hip", None) is None:
+        pytest.skip("PyTorch ROCm runtime not available")
+
+    buf = tenuon.DeviceBuffer((64, 3), dtype="float64", capacity=512, backend="rocm")
+    assert buf.backend == "rocm"
+    assert buf.data_ptr() % 128 == 0
+    assert buf.__dlpack_device__()[0] == 10
+
+    t = torch.from_dlpack(buf)
+    assert t.shape == (64, 3)
+    assert t.data_ptr() == buf.data_ptr()
+
+    src = torch.arange(64 * 3, dtype=torch.float64, device="cuda").reshape(64, 3)
+    buf.copy_from(src)
+    assert torch.equal(t, src)
+
+    # Verify operator parity between ROCm (kDLROCM) and CPU reference.
+    x_cpu = np.linspace(-1.0, 2.0, 192, dtype=np.float64)
+    y_cpu = np.linspace(0.5, -1.5, 192, dtype=np.float64)
+    x_gpu = torch.from_numpy(x_cpu.copy()).to("cuda")
+    y_gpu = torch.from_numpy(y_cpu.copy()).to("cuda")
+    tenuon.ops.axpby(2.5, x_gpu, -0.75, y_gpu)
+    tenuon.ops.axpby(2.5, x_cpu, -0.75, y_cpu)
+    np.testing.assert_allclose(y_gpu.cpu().numpy(), y_cpu, rtol=1e-13, atol=1e-13)

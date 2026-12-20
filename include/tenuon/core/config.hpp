@@ -20,7 +20,9 @@
     #define TENUON_CUDA_DEVICE_COMPILATION 0
 #endif
 
-#if defined(__CUDACC__)
+#include "tenuon/core/gpu_compat.hpp"
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
     #define TENUON_HD __host__ __device__
     #define TENUON_HOST __host__
     #define TENUON_DEVICE __device__
@@ -38,20 +40,32 @@
     #endif
 #endif
 
-#if defined(_MSC_VER) && !defined(__CUDACC__)
+#if defined(_MSC_VER) && !defined(__CUDACC__) && !defined(__HIPCC__)
     #define TENUON_RESTRICT __restrict
 #else
     #define TENUON_RESTRICT __restrict__
 #endif
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     #define TENUON_UNROLL _Pragma("unroll")
 #else
     #define TENUON_UNROLL
 #endif
 
-#if TENUON_CUDA_ENABLED
-    #define TENUON_CUDA_CHECK(call)                                                     \
+#if TENUON_ROCM_ENABLED
+    #define TENUON_GPU_CHECK(call)                                                      \
+        do {                                                                            \
+            const hipError_t tenuon_err_ = (call);                                      \
+            if (tenuon_err_ != hipSuccess) {                                            \
+                throw std::runtime_error(                                               \
+                    std::string("HIP error at ") + __FILE__ + ":" +                     \
+                    std::to_string(__LINE__) + " (" #call "): " +                       \
+                    hipGetErrorString(tenuon_err_));                                    \
+            }                                                                           \
+        } while (0)
+    #define TENUON_CUDA_CHECK(call) TENUON_GPU_CHECK(call)
+#elif TENUON_CUDA_ENABLED
+    #define TENUON_GPU_CHECK(call)                                                      \
         do {                                                                            \
             const cudaError_t tenuon_err_ = (call);                                     \
             if (tenuon_err_ != cudaSuccess) {                                           \
@@ -61,7 +75,9 @@
                     cudaGetErrorString(tenuon_err_));                                   \
             }                                                                           \
         } while (0)
+    #define TENUON_CUDA_CHECK(call) TENUON_GPU_CHECK(call)
 #else
+    #define TENUON_GPU_CHECK(call) ((void)0)
     #define TENUON_CUDA_CHECK(call) ((void)0)
 #endif
 
@@ -78,7 +94,13 @@ enum class Backend : std::uint8_t {
     Auto = 0,
     Cpu = 1,
     Cuda = 2,
+    Rocm = 3,
 };
+
+/// Return true when backend targets a GPU (CUDA or ROCm).
+[[nodiscard]] inline constexpr bool is_gpu_backend(Backend b) noexcept {
+    return (b == Backend::Cuda) || (b == Backend::Rocm);
+}
 
 /// Validate optional CPU OpenMP thread count (0 = runtime default, >= 1 = explicit count).
 inline void validate_num_threads(int num_threads) {
@@ -129,19 +151,37 @@ inline void validate_num_threads(int num_threads) {
 #endif
 }
 
-/// Resolve Backend::Auto to a concrete execution backend.
+/// Return true when Tenuon was compiled with ROCm support and detects a HIP device.
+[[nodiscard]] inline bool has_rocm_backend() noexcept {
+#if TENUON_ROCM_ENABLED
+    int count = 0;
+    const hipError_t err = hipGetDeviceCount(&count);
+    return (err == hipSuccess) && (count > 0);
+#else
+    return false;
+#endif
+}
+
+/// Resolve Backend::Auto to a concrete execution backend (CUDA -> ROCm -> CPU).
 [[nodiscard]] inline Backend resolve_backend(Backend requested) noexcept {
     if (requested == Backend::Auto) {
-        return has_cuda_backend() ? Backend::Cuda : Backend::Cpu;
+        if (has_cuda_backend()) {
+            return Backend::Cuda;
+        }
+        if (has_rocm_backend()) {
+            return Backend::Rocm;
+        }
+        return Backend::Cpu;
     }
     return requested;
 }
 
-/// Require an explicit concrete backend (Cpu or Cuda); rejects Backend::Auto.
+/// Require an explicit concrete backend (Cpu, Cuda, or Rocm); rejects Backend::Auto.
 inline void require_concrete_backend(Backend backend, const char* caller) {
     if (backend == Backend::Auto) {
         throw std::invalid_argument(
-            std::string(caller) + " requires a concrete Backend (Cpu or Cuda), not Backend::Auto");
+            std::string(caller) +
+            " requires a concrete Backend (Cpu, Cuda, or Rocm), not Backend::Auto");
     }
 }
 

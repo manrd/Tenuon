@@ -11,7 +11,7 @@
 
 namespace tenuon::interact {
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
 template <typename Real>
@@ -140,8 +140,8 @@ void axpby(
         return;
     }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
-    tenuon::core::require_cuda_stream(stream, "axpby");
+#if TENUON_GPU_DEVICE_COMPILATION
+    tenuon::core::require_gpu_stream(stream, "axpby");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((y.size + kBlock - 1) / kBlock);
     if (aliased) {
@@ -149,7 +149,7 @@ void axpby(
     } else {
         detail::axpby_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(alpha, x, beta, y);
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 #else
     (void)stream;
     throw std::runtime_error("axpby: CUDA backend requested, but CUDA is disabled");
@@ -204,13 +204,13 @@ void axpbypcz(
         return;
     }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
-    tenuon::core::require_cuda_stream(stream, "axpbypcz");
+#if TENUON_GPU_DEVICE_COMPILATION
+    tenuon::core::require_gpu_stream(stream, "axpbypcz");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((w.size + kBlock - 1) / kBlock);
     detail::axpbypcz_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(
         alpha, x, beta, y, gamma, z, delta, w);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 #else
     (void)stream;
     throw std::runtime_error("axpbypcz: CUDA backend requested, but CUDA is disabled");
@@ -272,13 +272,13 @@ void fused_update_vec3(
         return;
     }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
-    tenuon::core::require_cuda_stream(stream, "fused_update_vec3");
+#if TENUON_GPU_DEVICE_COMPILATION
+    tenuon::core::require_gpu_stream(stream, "fused_update_vec3");
     constexpr int kBlock = 256;
     const int grid = static_cast<int>((x.size + kBlock - 1) / kBlock);
     detail::fused_update_vec3_kernel<Real, XView, V1View, V2View>
         <<<grid, kBlock, 0, stream.native_handle()>>>(x, c1, v1, c2, v2, c0);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 #else
     (void)stream;
     throw std::runtime_error("fused_update_vec3: CUDA backend requested, but CUDA is disabled");

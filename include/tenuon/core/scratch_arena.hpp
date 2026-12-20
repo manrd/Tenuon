@@ -75,7 +75,7 @@ private:
 };
 
 /// Stream-ordered temporary scratch memory pool.
-/// Uses cudaMallocAsync/cudaFreeAsync on CUDA and 128-byte-aligned allocation on CPU.
+/// Uses cudaMallocAsync/hipMallocAsync on GPU and 128-byte-aligned allocation on CPU.
 class ScratchArena {
 public:
     explicit ScratchArena(Backend backend = Backend::Auto) noexcept
@@ -94,8 +94,8 @@ public:
         if (count == 0U) {
             return {};
         }
-        if (backend_ == Backend::Cuda) {
-            require_cuda_stream(stream, "ScratchArena::allocate");
+        if (is_gpu_backend(backend_)) {
+            require_gpu_stream(stream, "ScratchArena::allocate");
         }
         const std::size_t raw_bytes = checked_byte_size(count, sizeof(T));
         const std::size_t bytes = align_up(raw_bytes, kAlignmentBytes);

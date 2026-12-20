@@ -106,9 +106,42 @@ function(tenuon_apply_cuda_flags target_name allow_fast_math)
     endif()
 endfunction()
 
+function(tenuon_apply_hip_flags target_name allow_fast_math)
+    if(NOT TENUON_ROCM_ACTIVE)
+        return()
+    endif()
+
+    target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:HIP>:-Wall>
+        $<$<COMPILE_LANGUAGE:HIP>:-Wextra>
+    )
+
+    if(TENUON_PTXAS_VERBOSE OR TENUON_HIP_SPILL_VERBOSE)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:HIP>:-Rpass-analysis=amdgpu-resource-usage>
+        )
+    endif()
+
+    if(OpenMP_CXX_FOUND)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:HIP>:-fopenmp>
+        )
+    endif()
+
+    # Fast math is opt-in and scoped strictly to interact/ops HIP targets.
+    if(allow_fast_math AND TENUON_INTERACT_FAST_MATH)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:HIP>:-ffast-math>
+        )
+    endif()
+endfunction()
+
 function(tenuon_configure_cu_source file_path)
-    # When CUDA is disabled, compile .cu files as standard C++20 translation units.
-    if(NOT TENUON_CUDA_ACTIVE)
+    # When ROCm is enabled, compile .cu files as HIP translation units.
+    # When neither CUDA nor ROCm is enabled, compile .cu files as standard C++20.
+    if(TENUON_ROCM_ACTIVE)
+        set_source_files_properties(${file_path} PROPERTIES LANGUAGE HIP)
+    elseif(NOT TENUON_CUDA_ACTIVE)
         set_source_files_properties(${file_path} PROPERTIES LANGUAGE CXX)
         if(MSVC)
             set_source_files_properties(${file_path} PROPERTIES COMPILE_OPTIONS "/TP")

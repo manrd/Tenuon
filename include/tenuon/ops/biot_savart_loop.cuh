@@ -536,7 +536,7 @@ void biot_savart_polyline_diff_tensor_cpu(
     }
 }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
 template <typename Real, int BLOCK = 128>
@@ -674,7 +674,7 @@ void biot_savart_closed_loop_eval_cuda(
     ClosedLoopView<Real> loops,
     tenuon::core::Vec3AoS<Real> out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_closed_loop_eval_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_closed_loop_eval_cuda");
     if (targets.size <= 0) {
         return;
     }
@@ -682,7 +682,7 @@ void biot_savart_closed_loop_eval_cuda(
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_closed_loop_eval_kernel<Real, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -691,7 +691,7 @@ void biot_savart_closed_loop_matrix_cuda(
     ClosedLoopView<Real> loops,
     tenuon::core::MatrixView<Real> out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_closed_loop_matrix_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_closed_loop_matrix_cuda");
     if (targets.size <= 0 || loops.size <= 0) {
         return;
     }
@@ -699,7 +699,7 @@ void biot_savart_closed_loop_matrix_cuda(
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_closed_loop_matrix_kernel<Real, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -708,7 +708,7 @@ void biot_savart_closed_loop_tensor_cuda(
     ClosedLoopView<Real> loops,
     Real* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_closed_loop_tensor_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_closed_loop_tensor_cuda");
     if (targets.size <= 0 || loops.size <= 0) {
         return;
     }
@@ -716,7 +716,7 @@ void biot_savart_closed_loop_tensor_cuda(
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_closed_loop_tensor_kernel<Real, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -726,7 +726,7 @@ void biot_savart_polyline_diff_eval_cuda(
     TargetCoreView<Real> target_core,
     tenuon::core::Vec3AoS<Real> out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_polyline_diff_eval_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_polyline_diff_eval_cuda");
     if (targets.size <= 0) {
         return;
     }
@@ -734,7 +734,7 @@ void biot_savart_polyline_diff_eval_cuda(
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_polyline_diff_eval_kernel<Real, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(targets, src, target_core, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -744,7 +744,7 @@ void biot_savart_polyline_diff_tensor_cuda(
     TargetCoreView<Real> target_core,
     Real* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_polyline_diff_tensor_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_polyline_diff_tensor_cuda");
     if (targets.size <= 0 || src.size <= 0) {
         return;
     }
@@ -752,7 +752,7 @@ void biot_savart_polyline_diff_tensor_cuda(
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_polyline_diff_tensor_kernel<Real, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(targets, src, target_core, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 #endif
 

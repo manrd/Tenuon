@@ -10,7 +10,7 @@
 
 namespace tenuon::interact {
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
 /// ColMajor coalesced kernel: threadIdx.x maps to target row i, sources j are tiled in shared memory.
@@ -314,8 +314,8 @@ void tiled_assemble(
         return;
     }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
-    tenuon::core::require_cuda_stream(stream, "tiled_assemble");
+#if TENUON_GPU_DEVICE_COMPILATION
+    tenuon::core::require_gpu_stream(stream, "tiled_assemble");
     if (out.layout == tenuon::core::Layout::ColMajor) {
         const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
         detail::tiled_assemble_colmajor_kernel<
@@ -327,7 +327,7 @@ void tiled_assemble(
             TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
             <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 #else
     (void)stream;
     throw std::runtime_error("tiled_assemble: CUDA backend requested, but CUDA is disabled");
@@ -472,8 +472,8 @@ void tiled_assemble_dual(
         return;
     }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
-    tenuon::core::require_cuda_stream(stream, "tiled_assemble_dual");
+#if TENUON_GPU_DEVICE_COMPILATION
+    tenuon::core::require_gpu_stream(stream, "tiled_assemble_dual");
     const tenuon::core::Layout layout =
         (out_a.ptr != nullptr) ? out_a.layout : out_b.layout;
     if (layout == tenuon::core::Layout::ColMajor) {
@@ -487,7 +487,7 @@ void tiled_assemble_dual(
             TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
             <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out_a, out_b, functor);
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 #else
     (void)stream;
     throw std::runtime_error("tiled_assemble_dual: CUDA backend requested, but CUDA is disabled");

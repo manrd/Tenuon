@@ -10,7 +10,7 @@
 
 namespace tenuon::interact {
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
 template <typename TargetView, typename SourceView, typename OutputView,
@@ -170,14 +170,14 @@ void tiled_reduce(
         return;
     }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
-    tenuon::core::require_cuda_stream(stream, "tiled_reduce");
+#if TENUON_GPU_DEVICE_COMPILATION
+    tenuon::core::require_gpu_stream(stream, "tiled_reduce");
     const int targets_per_block = BLOCK_SIZE * TARGETS_PER_THREAD;
     const int grid = static_cast<int>((targets.size + targets_per_block - 1) / targets_per_block);
     detail::tiled_reduce_kernel<
         TargetView, SourceView, OutputView, Functor, BLOCK_SIZE, TARGETS_PER_THREAD, TILE_SIZE>
         <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 #else
     (void)stream;
     throw std::runtime_error("tiled_reduce: CUDA backend requested, but CUDA is disabled");

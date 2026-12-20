@@ -322,7 +322,7 @@ void precompute_polygons_3d_from_corners_cpu(
     }
 }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
 template <typename Real>
@@ -350,7 +350,7 @@ void precompute_polygons_3d_from_corners_cuda(
     tenuon::core::Index n_polys,
     Polygon3DElement<Real>* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "precompute_polygons_3d_from_corners_cuda");
+    tenuon::core::require_gpu_stream(stream, "precompute_polygons_3d_from_corners_cuda");
     if (n_polys <= 0) {
         return;
     }
@@ -358,7 +358,7 @@ void precompute_polygons_3d_from_corners_cuda(
     const int grid = static_cast<int>((n_polys + kBlock - 1) / kBlock);
     detail::precompute_polygons_3d_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(
         corners, n_polys, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 #endif
@@ -1639,7 +1639,7 @@ void laplace_polygon_velocity_double_cpu(
     }
 }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
 /// Tiled single-layer multi-column matvec kernel (K <= 6 fast path in registers, zero global RMW).
@@ -1728,7 +1728,7 @@ inline void laplace_polygon_single_matvec_cuda(
     double* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
     validate_far_field_ratio(far_field_ratio);
-    tenuon::core::require_cuda_stream(stream, "laplace_polygon_single_matvec_cuda");
+    tenuon::core::require_gpu_stream(stream, "laplace_polygon_single_matvec_cuda");
     if (targets.size <= 0 || polys.size <= 0 || n_cols <= 0) {
         return;
     }
@@ -1738,7 +1738,7 @@ inline void laplace_polygon_single_matvec_cuda(
     detail::laplace_polygon_single_matvec_tiled_kernel<kBlock, kPolygonTileSize, kRegCols>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 namespace detail {
@@ -1978,7 +1978,7 @@ void laplace_polygon_pair_system_cuda(
     tenuon::core::MatrixView<OutReal> out_double,
     double* TENUON_RESTRICT out_rhs,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "laplace_polygon_pair_system_cuda");
+    tenuon::core::require_gpu_stream(stream, "laplace_polygon_pair_system_cuda");
     const bool want_double = (out_double.ptr != nullptr);
     bool has_b = false;
     bool want_rhs = false;
@@ -2029,7 +2029,7 @@ void laplace_polygon_pair_system_cuda(
             launch_dual(std::false_type{}, std::true_type{});
         }
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 namespace detail {
@@ -2172,7 +2172,7 @@ void laplace_polygon_double_sets_cuda(
     FarFieldMode far_mode,
     tenuon::core::MatrixView<OutReal> out_double,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "laplace_polygon_double_sets_cuda");
+    tenuon::core::require_gpu_stream(stream, "laplace_polygon_double_sets_cuda");
     detail::validate_double_sets_args(
         targets.size, sets, n_sets, far_field_ratio,
         out_double.rows, out_double.cols, out_double.ptr == nullptr);
@@ -2193,7 +2193,7 @@ void laplace_polygon_double_sets_cuda(
                 <<<grid, kBlock, 0, stream.native_handle()>>>(
                     targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
         }
-        TENUON_CUDA_CHECK(cudaGetLastError());
+        TENUON_GPU_CHECK(cudaGetLastError());
     }
 }
 
@@ -2207,7 +2207,7 @@ void laplace_polygon_velocity_single_cuda(
     FarFieldMode far_mode,
     OutReal* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "laplace_polygon_velocity_single_cuda");
+    tenuon::core::require_gpu_stream(stream, "laplace_polygon_velocity_single_cuda");
     validate_far_field_ratio(far_field_ratio);
     if (targets.size <= 0 || polys.size <= 0) {
         return;
@@ -2221,7 +2221,7 @@ void laplace_polygon_velocity_single_cuda(
     detail::laplace_polygon_velocity_single_tiled_kernel<OutReal, kBlock, kTile>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             targets, polys, plane_limit, far_field_ratio, far_mode, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 /// Evaluate double-layer velocity tensor +grad(Phi_D) on CUDA (zero-spill tiled).
@@ -2234,7 +2234,7 @@ void laplace_polygon_velocity_double_cuda(
     FarFieldMode far_mode,
     OutReal* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "laplace_polygon_velocity_double_cuda");
+    tenuon::core::require_gpu_stream(stream, "laplace_polygon_velocity_double_cuda");
     validate_far_field_ratio(far_field_ratio);
     if (targets.size <= 0 || polys.size <= 0) {
         return;
@@ -2248,7 +2248,7 @@ void laplace_polygon_velocity_double_cuda(
     detail::laplace_polygon_velocity_double_tiled_kernel<OutReal, kBlock, kTile>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             targets, polys, reg_radius, far_field_ratio, far_mode, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 #endif
 

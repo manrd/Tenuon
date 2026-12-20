@@ -54,12 +54,13 @@ struct PyDenseLU {
         if (layout != tenuon::core::Layout::ColMajor) {
             throw nb::value_error("DenseLU.factorize requires a ColMajor (F-contiguous) square matrix");
         }
-        if (backend_from_dlpack(mat, "matrix") != tenuon::core::Backend::Cuda) {
-            throw nb::value_error("DenseLU.factorize requires a CUDA array");
+        const auto backend = backend_from_dlpack(mat, "matrix");
+        if (!tenuon::core::is_gpu_backend(backend)) {
+            throw nb::value_error("DenseLU.factorize requires a GPU array (CUDA or ROCm)");
         }
         const auto rows = tenuon::core::checked_index(mat.shape(0), "matrix.rows");
         const auto cols = tenuon::core::checked_index(mat.shape(1), "matrix.cols");
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "DenseLU.factorize");
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "DenseLU.factorize");
 
         if (dtype_name == "float64") {
             if (!is_float64(mat.dtype())) {
@@ -85,12 +86,13 @@ struct PyDenseLU {
         if (layout != tenuon::core::Layout::ColMajor) {
             throw nb::value_error("DenseLU.solve requires a ColMajor (F-contiguous) rhs matrix");
         }
-        if (backend_from_dlpack(rhs, "rhs") != tenuon::core::Backend::Cuda) {
-            throw nb::value_error("DenseLU.solve requires a CUDA array");
+        const auto backend = backend_from_dlpack(rhs, "rhs");
+        if (!tenuon::core::is_gpu_backend(backend)) {
+            throw nb::value_error("DenseLU.solve requires a GPU array (CUDA or ROCm)");
         }
         const auto rows = tenuon::core::checked_index(rhs.shape(0), "rhs.rows");
         const auto cols = tenuon::core::checked_index(rhs.shape(1), "rhs.cols");
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "DenseLU.solve");
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "DenseLU.solve");
 
         if (dtype_name == "float64") {
             if (!is_float64(rhs.dtype())) {
@@ -180,13 +182,13 @@ void dispatch_laplace_matrices_impl(
         tenuon::ops::launch_laplace_polygon_matrices_cpu<OutReal>(
             t_view, p_view, plane_limit, far_field_ratio, far_mode, m_d, m_s, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "laplace_polygon_matrices");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "laplace_polygon_matrices");
         tenuon::ops::launch_laplace_polygon_matrices_cuda<OutReal>(
             t_view, p_view, plane_limit, far_field_ratio, far_mode, m_d, m_s, st);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -229,14 +231,14 @@ void dispatch_laplace_pair_system_impl(
             t_view, pa_view, pb_view, pair_scale, sig_ptr, n_cols,
             plane_limit, far_field_ratio, far_mode, m_d, rhs_ptr, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "laplace_polygon_pair_system");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "laplace_polygon_pair_system");
         tenuon::ops::launch_laplace_polygon_pair_system_cuda<OutReal>(
             t_view, pa_view, pb_view, pair_scale, sig_ptr, n_cols,
             plane_limit, far_field_ratio, far_mode, m_d, rhs_ptr, st);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -278,8 +280,8 @@ void bind_laplace(nb::module_& m) {
 
             nb::gil_scoped_release release;
             tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
-            const tenuon::core::Stream& st = (backend == tenuon::core::Backend::Cuda)
-                ? resolve_cuda_stream_for_py(stream, "precompute_polygons_3d")
+            const tenuon::core::Stream& st = tenuon::core::is_gpu_backend(backend)
+                ? resolve_gpu_stream_for_py(stream, backend, "precompute_polygons_3d")
                 : cpu_st;
 
             tenuon::core::DeviceBuffer<tenuon::ops::Polygon3DElement<double>> buf(
@@ -288,11 +290,11 @@ void bind_laplace(nb::module_& m) {
                 tenuon::ops::precompute_polygons_3d_from_corners_cpu<double>(
                     static_cast<const double*>(corners.data()), n_polys, buf.data(), num_threads);
             } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                 tenuon::ops::launch_precompute_polygons_3d_cuda(
                     static_cast<const double*>(corners.data()), n_polys, buf.data(), st);
 #else
-                throw std::runtime_error("CUDA backend is not enabled in this build");
+                throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
             }
 
@@ -497,13 +499,13 @@ void bind_laplace(nb::module_& m) {
                 tenuon::ops::launch_laplace_polygon_eval_cpu(
                     t_view, p_view, reg_radius, pl, far_field_ratio, fm, o_view, num_threads);
             } else {
-#if TENUON_CUDA_ENABLED
-                const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_eval");
+#if TENUON_GPU_ENABLED
+                const auto& st = resolve_gpu_stream_for_py(stream, backend, "laplace_polygon_eval");
                 tenuon::ops::launch_laplace_polygon_eval_cuda(
                     t_view, p_view, reg_radius, pl, far_field_ratio, fm, o_view, st);
 #else
                 (void)stream;
-                throw std::runtime_error("CUDA backend is not enabled in this build");
+                throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
             }
         },
@@ -566,14 +568,14 @@ void bind_laplace(nb::module_& m) {
                     t_view, p_view, static_cast<const double*>(sigma.data()), n_cols,
                     pl, far_field_ratio, fm, static_cast<double*>(out.data()), num_threads);
             } else {
-#if TENUON_CUDA_ENABLED
-                const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_single_matvec");
+#if TENUON_GPU_ENABLED
+                const auto& st = resolve_gpu_stream_for_py(stream, backend, "laplace_polygon_single_matvec");
                 tenuon::ops::launch_laplace_polygon_single_matvec_cuda(
                     t_view, p_view, static_cast<const double*>(sigma.data()), n_cols,
                     pl, far_field_ratio, fm, static_cast<double*>(out.data()), st);
 #else
                 (void)stream;
-                throw std::runtime_error("CUDA backend is not enabled in this build");
+                throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
             }
         },
@@ -787,14 +789,14 @@ void bind_laplace(nb::module_& m) {
                         tgt_view, views.data(), w_ptr, n_sets, pl, far_field_ratio, fm,
                         out_view, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_double_sets");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "laplace_polygon_double_sets");
                     tenuon::ops::launch_laplace_polygon_double_sets_cuda<OutReal>(
                         tgt_view, views.data(), w_ptr, n_sets, pl, far_field_ratio, fm,
                         out_view, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build.");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build.");
 #endif
                 }
             };
@@ -862,14 +864,14 @@ void bind_laplace(nb::module_& m) {
                         tgt_view, poly_view, pl, far_field_ratio, fm,
                         static_cast<OutReal*>(out.data()), num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_velocity_single");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "laplace_polygon_velocity_single");
                     tenuon::ops::launch_laplace_polygon_velocity_single_cuda<OutReal>(
                         tgt_view, poly_view, pl, far_field_ratio, fm,
                         static_cast<OutReal*>(out.data()), st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build.");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build.");
 #endif
                 }
             };
@@ -935,14 +937,14 @@ void bind_laplace(nb::module_& m) {
                         tgt_view, poly_view, reg_radius, far_field_ratio, fm,
                         static_cast<OutReal*>(out.data()), num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_velocity_double");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "laplace_polygon_velocity_double");
                     tenuon::ops::launch_laplace_polygon_velocity_double_cuda<OutReal>(
                         tgt_view, poly_view, reg_radius, far_field_ratio, fm,
                         static_cast<OutReal*>(out.data()), st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build.");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build.");
 #endif
                 }
             };
@@ -994,12 +996,12 @@ void bind_laplace(nb::module_& m) {
                 if (backend == tenuon::core::Backend::Cpu) {
                     tenuon::ops::launch_matrix_copy_layout_cpu<Real>(src, dst, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "matrix_copy_layout");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "matrix_copy_layout");
                     tenuon::ops::launch_matrix_copy_layout_cuda<Real>(src, dst, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build.");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build.");
 #endif
                 }
             };
@@ -1054,12 +1056,12 @@ void bind_laplace(nb::module_& m) {
                 if (backend == tenuon::core::Backend::Cpu) {
                     tenuon::ops::launch_matrix_add_layout_cpu<Real>(va, vb, dst, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "matrix_add_layout");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "matrix_add_layout");
                     tenuon::ops::launch_matrix_add_layout_cuda<Real>(va, vb, dst, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build.");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build.");
 #endif
                 }
             };

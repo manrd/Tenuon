@@ -115,12 +115,12 @@ void dispatch_segment_eval_impl(
         tenuon::ops::launch_biot_savart_segment_eval_cpu<Real>(
             t_view, s_view, o_view, reg, acc_mode, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_segment_eval");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "biot_savart_segment_eval");
         tenuon::ops::launch_biot_savart_segment_eval_cuda<Real>(t_view, s_view, o_view, reg, st, acc_mode);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -162,12 +162,12 @@ void dispatch_segment_matrix_impl(
         tenuon::ops::launch_biot_savart_segment_matrix_cpu<Real>(
             t_view, s_view, m_view, reg, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_segment_matrix");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "biot_savart_segment_matrix");
         tenuon::ops::launch_biot_savart_segment_matrix_cuda<Real>(t_view, s_view, m_view, reg, st);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -204,12 +204,12 @@ void dispatch_ray_eval_impl(
         tenuon::ops::launch_biot_savart_ray_eval_cpu<Real>(
             t_view, s_view, o_view, reg, acc_mode, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_ray_eval");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "biot_savart_ray_eval");
         tenuon::ops::launch_biot_savart_ray_eval_cuda<Real>(t_view, s_view, o_view, reg, st, acc_mode);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -251,12 +251,12 @@ void dispatch_ray_matrix_impl(
         tenuon::ops::launch_biot_savart_ray_matrix_cpu<Real>(
             t_view, s_view, m_view, reg, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_ray_matrix");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "biot_savart_ray_matrix");
         tenuon::ops::launch_biot_savart_ray_matrix_cuda<Real>(t_view, s_view, m_view, reg, st);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -326,13 +326,13 @@ void dispatch_2d_proj_impl(
         tenuon::ops::launch_biot_savart_2d_proj_cpu<Real>(
             t_view, s_view, axis, tc_view, static_cast<Real*>(out.data()), num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_2d_proj");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "biot_savart_2d_proj");
         tenuon::ops::launch_biot_savart_2d_proj_cuda<Real>(
             t_view, s_view, axis, tc_view, static_cast<Real*>(out.data()), st);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -502,13 +502,13 @@ void dispatch_polyline_eval_impl(
         tenuon::ops::launch_biot_savart_open_polyline_eval_cpu<Real>(
             t_view, s_view, tc_view, o_view, include_segments, include_rays, reg, acc_mode, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_open_polyline_eval");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "biot_savart_open_polyline_eval");
         tenuon::ops::launch_biot_savart_open_polyline_eval_cuda<Real>(
             t_view, s_view, tc_view, o_view, include_segments, include_rays, reg, st, acc_mode);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -560,13 +560,13 @@ void dispatch_polyline_matrix_impl(
         tenuon::ops::launch_biot_savart_open_polyline_matrix_cpu<Real>(
             t_view, s_view, tc_view, m_view, include_segments, include_rays, reg, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_open_polyline_matrix");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "biot_savart_open_polyline_matrix");
         tenuon::ops::launch_biot_savart_open_polyline_matrix_cuda<Real>(
             t_view, s_view, tc_view, m_view, include_segments, include_rays, reg, st);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -609,14 +609,14 @@ void dispatch_polyline_tensor_impl(
             t_view, s_view, tc_view, static_cast<Real*>(out.data()),
             include_segments, include_rays, reg, num_threads);
     } else {
-#if TENUON_CUDA_ENABLED
-        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_open_polyline_tensor");
+#if TENUON_GPU_ENABLED
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "biot_savart_open_polyline_tensor");
         tenuon::ops::launch_biot_savart_open_polyline_tensor_cuda<Real>(
             t_view, s_view, tc_view, static_cast<Real*>(out.data()),
             include_segments, include_rays, reg, st);
 #else
         (void)stream_ptr;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
     }
 }
@@ -939,12 +939,12 @@ void bind_ops(nb::module_& m) {
                 if (backend == tenuon::core::Backend::Cpu) {
                     tenuon::ops::launch_axpby_cpu<double>(alpha, sx, beta, sy, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "axpby");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "axpby");
                     tenuon::ops::launch_axpby_cuda<double>(alpha, sx, beta, sy, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             } else if (is_float32(dt)) {
@@ -954,13 +954,13 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_axpby_cpu<float>(
                         static_cast<float>(alpha), sx, static_cast<float>(beta), sy, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "axpby");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "axpby");
                     tenuon::ops::launch_axpby_cuda<float>(
                         static_cast<float>(alpha), sx, static_cast<float>(beta), sy, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             } else {
@@ -1014,13 +1014,13 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_axpbypcz_cpu<double>(
                         alpha, sx, beta, sy, gamma, sz, delta, sw, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "axpbypcz");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "axpbypcz");
                     tenuon::ops::launch_axpbypcz_cuda<double>(
                         alpha, sx, beta, sy, gamma, sz, delta, sw, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             } else if (is_float32(dt)) {
@@ -1033,14 +1033,14 @@ void bind_ops(nb::module_& m) {
                         static_cast<float>(alpha), sx, static_cast<float>(beta), sy,
                         static_cast<float>(gamma), sz, static_cast<float>(delta), sw, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "axpbypcz");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "axpbypcz");
                     tenuon::ops::launch_axpbypcz_cuda<float>(
                         static_cast<float>(alpha), sx, static_cast<float>(beta), sy,
                         static_cast<float>(gamma), sz, static_cast<float>(delta), sw, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             } else {
@@ -1093,12 +1093,12 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_fused_update_vec3_cpu<double>(
                         sx, c1, sv1, c2, sv2, sc0, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "fused_update_vec3");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "fused_update_vec3");
                     tenuon::ops::launch_fused_update_vec3_cuda<double>(sx, c1, sv1, c2, sv2, sc0, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             } else if (is_float32(dt)) {
@@ -1114,13 +1114,13 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_fused_update_vec3_cpu<float>(
                         sx, static_cast<float>(c1), sv1, static_cast<float>(c2), sv2, sc0, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "fused_update_vec3");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "fused_update_vec3");
                     tenuon::ops::launch_fused_update_vec3_cuda<float>(
                         sx, static_cast<float>(c1), sv1, static_cast<float>(c2), sv2, sc0, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             } else {
@@ -1661,12 +1661,12 @@ void bind_ops(nb::module_& m) {
                 if (backend == tenuon::core::Backend::Cpu) {
                     tenuon::ops::launch_biot_savart_closed_loop_eval_cpu<Real>(tv, lv, ov, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_closed_loop_eval");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "biot_savart_closed_loop_eval");
                     tenuon::ops::launch_biot_savart_closed_loop_eval_cuda<Real>(tv, lv, ov, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -1751,12 +1751,12 @@ void bind_ops(nb::module_& m) {
                 if (backend == tenuon::core::Backend::Cpu) {
                     tenuon::ops::launch_biot_savart_closed_loop_matrix_cpu<Real>(tv, lv, ov, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_closed_loop_matrix");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "biot_savart_closed_loop_matrix");
                     tenuon::ops::launch_biot_savart_closed_loop_matrix_cuda<Real>(tv, lv, ov, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -1831,13 +1831,13 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_biot_savart_closed_loop_tensor_cpu<Real>(
                         tv, lv, static_cast<Real*>(out.data()), num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_closed_loop_tensor");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "biot_savart_closed_loop_tensor");
                     tenuon::ops::launch_biot_savart_closed_loop_tensor_cuda<Real>(
                         tv, lv, static_cast<Real*>(out.data()), st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -1971,12 +1971,12 @@ void bind_ops(nb::module_& m) {
                 if (backend == tenuon::core::Backend::Cpu) {
                     tenuon::ops::launch_biot_savart_polyline_diff_eval_cpu<Real>(tv, sv, tcv, ov, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_polyline_diff_eval");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "biot_savart_polyline_diff_eval");
                     tenuon::ops::launch_biot_savart_polyline_diff_eval_cuda<Real>(tv, sv, tcv, ov, st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -2079,13 +2079,13 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_biot_savart_polyline_diff_tensor_cpu<Real>(
                         tv, sv, tcv, static_cast<Real*>(out.data()), num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
-                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_polyline_diff_tensor");
+#if TENUON_GPU_ENABLED
+                    const auto& st = resolve_gpu_stream_for_py(stream, backend, "biot_savart_polyline_diff_tensor");
                     tenuon::ops::launch_biot_savart_polyline_diff_tensor_cuda<Real>(
                         tv, sv, tcv, static_cast<Real*>(out.data()), st);
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -2368,15 +2368,15 @@ void bind_ops(nb::module_& m) {
                         matrix_mode ? nullptr : out_ptr,
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_biot_savart_open_polyline_masked_forward_cuda<Real>(
                         tv, sv, n_cols, matrix_mode,
                         matrix_mode ? out_ptr : nullptr,
                         matrix_mode ? nullptr : out_ptr,
-                        resolve_cuda_stream_for_py(stream, "biot_savart_open_polyline_masked_forward"));
+                        resolve_gpu_stream_for_py(stream, backend, "biot_savart_open_polyline_masked_forward"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -2691,13 +2691,13 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_biot_savart_open_polyline_vjp_cpu<Real>(
                         tv, sv, adj_ptr, n_cols, has_adj, vo, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_biot_savart_open_polyline_vjp_cuda<Real>(
                         tv, sv, adj_ptr, n_cols, has_adj, vo,
-                        resolve_cuda_stream_for_py(stream, "biot_savart_open_polyline_vjp"));
+                        resolve_gpu_stream_for_py(stream, backend, "biot_savart_open_polyline_vjp"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -2869,13 +2869,13 @@ void bind_ops(nb::module_& m) {
                     tenuon::ops::launch_biot_savart_2d_proj_vjp_cpu<Real>(
                         tv, sv, ax, tcv, static_cast<const Real*>(adj_out.data()), vo, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_biot_savart_2d_proj_vjp_cuda<Real>(
                         tv, sv, ax, tcv, static_cast<const Real*>(adj_out.data()), vo,
-                        resolve_cuda_stream_for_py(stream, "biot_savart_2d_proj_vjp"));
+                        resolve_gpu_stream_for_py(stream, backend, "biot_savart_2d_proj_vjp"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -2995,7 +2995,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(out_2.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_laplace_2d_segment_stream_linear_cuda<Real>(
                         static_cast<const Real*>(targets.data()), nt,
                         static_cast<const Real*>(seg_start.data()),
@@ -3004,10 +3004,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real>(clean_eta_tol),
                         static_cast<Real*>(out_1.data()),
                         static_cast<Real*>(out_2.data()),
-                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_stream_linear"));
+                        resolve_gpu_stream_for_py(stream, backend, "laplace_2d_segment_stream_linear"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3074,7 +3074,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(out.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_laplace_2d_segment_stream_const_cuda<Real>(
                         static_cast<const Real*>(targets.data()), nt,
                         static_cast<const Real*>(seg_start.data()),
@@ -3083,10 +3083,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real>(mirror_y_sign),
                         static_cast<Real>(clean_eta_tol),
                         static_cast<Real*>(out.data()),
-                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_stream_const"));
+                        resolve_gpu_stream_for_py(stream, backend, "laplace_2d_segment_stream_const"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3157,7 +3157,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(out_2.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_laplace_2d_segment_velocity_linear_cuda<Real>(
                         static_cast<const Real*>(targets.data()), nt,
                         static_cast<const Real*>(seg_start.data()),
@@ -3165,10 +3165,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real>(mirror_y_sign),
                         static_cast<Real*>(out_1.data()),
                         static_cast<Real*>(out_2.data()),
-                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_velocity_linear"));
+                        resolve_gpu_stream_for_py(stream, backend, "laplace_2d_segment_velocity_linear"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3230,7 +3230,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(out.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_laplace_2d_segment_velocity_const_cuda<Real>(
                         static_cast<const Real*>(targets.data()), nt,
                         static_cast<const Real*>(seg_start.data()),
@@ -3238,10 +3238,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real>(mirror_y_sign),
                         static_cast<Real>(clean_eta_tol),
                         static_cast<Real*>(out.data()),
-                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_velocity_const"));
+                        resolve_gpu_stream_for_py(stream, backend, "laplace_2d_segment_velocity_const"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3329,7 +3329,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(out.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_laplace_2d_segment_velocity_eval_cuda<Real>(
                         static_cast<const Real*>(targets.data()), nt,
                         static_cast<const Real*>(seg_start.data()),
@@ -3339,10 +3339,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real>(mirror_y_const_sign),
                         static_cast<Real>(clean_eta_tol),
                         static_cast<Real*>(out.data()),
-                        resolve_cuda_stream_for_py(stream, "laplace_2d_segment_velocity_eval"));
+                        resolve_gpu_stream_for_py(stream, backend, "laplace_2d_segment_velocity_eval"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3449,7 +3449,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(scale.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_block3_schur_reduce_cuda<Real>(
                         static_cast<const Real*>(jac.data()),
                         static_cast<const Real*>(rhs.data()),
@@ -3461,10 +3461,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<bool*>(bad.data()),
                         static_cast<std::int64_t*>(pivots.data()),
                         static_cast<Real*>(scale.data()),
-                        resolve_cuda_stream_for_py(stream, "block3_schur_reduce"));
+                        resolve_gpu_stream_for_py(stream, backend, "block3_schur_reduce"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3568,7 +3568,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(b.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_block3_schur_rhs_reduce_cuda<Real>(
                         static_cast<const Real*>(jac.data()),
                         static_cast<const Real*>(rhs.data()),
@@ -3580,10 +3580,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<const Real*>(scale.data()),
                         batch, n,
                         static_cast<Real*>(b.data()),
-                        resolve_cuda_stream_for_py(stream, "block3_schur_rhs_reduce"));
+                        resolve_gpu_stream_for_py(stream, backend, "block3_schur_rhs_reduce"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3663,7 +3663,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(out.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_block3_schur_recover_cuda<Real>(
                         static_cast<const Real*>(a.data()),
                         static_cast<const Real*>(b.data()),
@@ -3671,10 +3671,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<const bool*>(bad.data()),
                         batch, n,
                         static_cast<Real*>(out.data()),
-                        resolve_cuda_stream_for_py(stream, "block3_schur_recover"));
+                        resolve_gpu_stream_for_py(stream, backend, "block3_schur_recover"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3753,7 +3753,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<const Real*>(mat_m.data()),
                         batch, n, num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_sparse_dense_chain_update_cuda<Real>(
                         static_cast<Real*>(jac.data()),
                         static_cast<const Real*>(ju.data()),
@@ -3761,10 +3761,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<const Real*>(dd_du.data()),
                         static_cast<const Real*>(mat_m.data()),
                         batch, n,
-                        resolve_cuda_stream_for_py(stream, "sparse_dense_chain_update"));
+                        resolve_gpu_stream_for_py(stream, backend, "sparse_dense_chain_update"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3828,17 +3828,17 @@ void bind_ops(nb::module_& m) {
                         static_cast<bool*>(ok.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_linear_residual_check_cuda<Real>(
                         static_cast<const Real*>(jac.data()),
                         static_cast<const Real*>(rhs.data()),
                         static_cast<const Real*>(step.data()),
                         batch, n3,
                         static_cast<bool*>(ok.data()),
-                        resolve_cuda_stream_for_py(stream, "linear_residual_check"));
+                        resolve_gpu_stream_for_py(stream, backend, "linear_residual_check"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };
@@ -3903,7 +3903,7 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real*>(out.data()),
                         num_threads);
                 } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
                     tenuon::ops::launch_laplace_line_singularity_eval_cuda<Real>(
                         static_cast<const Real*>(targets.data()),
                         n_t,
@@ -3912,10 +3912,10 @@ void bind_ops(nb::module_& m) {
                         static_cast<const Real*>(dipole.data()),
                         n_s,
                         static_cast<Real*>(out.data()),
-                        resolve_cuda_stream_for_py(stream, "laplace_line_singularity_eval"));
+                        resolve_gpu_stream_for_py(stream, backend, "laplace_line_singularity_eval"));
 #else
                     (void)stream;
-                    throw std::runtime_error("CUDA backend is not enabled in this build");
+                    throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
                 }
             };

@@ -60,17 +60,21 @@ __all__ = [
 
 
 def _coerce_stream(stream):
-    """Wrap external PyTorch or CuPy CUDA stream objects into a non-owning tenuon.Stream."""
+    """Wrap external PyTorch or CuPy GPU stream objects into a non-owning tenuon.Stream."""
     if stream is None:
         return None
     if isinstance(stream, _tenuon.Stream):
         return stream
+    gpu_backend = "rocm" if _tenuon.rocm_compiled() else "cuda"
+    if hasattr(stream, "hip_stream"):
+        raw = int(stream.hip_stream)
+        return None if raw == 0 else _tenuon.Stream.from_raw_handle(raw, "rocm")
     if hasattr(stream, "cuda_stream"):
         raw = int(stream.cuda_stream)
-        return None if raw == 0 else _tenuon.Stream.from_raw_handle(raw, "cuda")
+        return None if raw == 0 else _tenuon.Stream.from_raw_handle(raw, gpu_backend)
     if hasattr(stream, "ptr"):
         raw = int(stream.ptr)
-        return None if raw == 0 else _tenuon.Stream.from_raw_handle(raw, "cuda")
+        return None if raw == 0 else _tenuon.Stream.from_raw_handle(raw, gpu_backend)
     raise TypeError(f"Unsupported stream object of type {type(stream).__name__}.")
 
 

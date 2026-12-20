@@ -8,5 +8,13 @@ if(@TENUON_CUDA_ACTIVE@)
     find_dependency(CUDAToolkit)
 endif()
 
+if(@TENUON_ROCM_ACTIVE@)
+    find_dependency(hip)
+    if(@TENUON_ENABLE_ROCSOLVER@)
+        find_dependency(rocblas)
+        find_dependency(rocsolver)
+    endif()
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/TenuonTargets.cmake")
 check_required_components(Tenuon)

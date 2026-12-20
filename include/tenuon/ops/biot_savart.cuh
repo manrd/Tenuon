@@ -863,7 +863,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
         acc -= eval_biot_savart_ray_from_r<Real, Reg>(r_prev, d_prev, n_prev, ray_dir_j, rc2_eff);
     }
 
-    #if defined(__CUDA_ARCH__)
+    #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     #pragma unroll 1
     #endif
     for (tenuon::core::Index m = 1; m < n_verts; ++m) {
@@ -936,7 +936,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
         acc -= eval_biot_savart_ray_from_r<Real, Reg>(r_prev, d_prev, n_prev, ray_dir_j, rc2_eff);
     }
 
-    #if defined(__CUDA_ARCH__)
+    #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     #pragma unroll 1
     #endif
     for (tenuon::core::Index m = 1; m < n_verts; ++m) {
@@ -1344,7 +1344,7 @@ void biot_savart_open_polyline_tensor_cpu(
     }
 }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
 template <typename Real>
@@ -1563,7 +1563,7 @@ void biot_savart_2d_proj_cuda(
     TargetCoreView<Real> target_core,
     Real* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_2d_proj_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_2d_proj_cuda");
     if (targets.size <= 0) {
         return;
     }
@@ -1572,7 +1572,7 @@ void biot_savart_2d_proj_cuda(
     detail::biot_savart_2d_proj_tiled_kernel<Real, kBlock, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             targets, sources, axis, target_core, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1586,7 +1586,7 @@ void biot_savart_open_polyline_eval_cuda(
     Regularization reg,
     const tenuon::core::Stream& stream,
     AccumulateMode acc_mode = AccumulateMode::Auto) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_open_polyline_eval_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_open_polyline_eval_cuda");
     detail::validate_open_polyline_args(sources, include_rays);
     if (targets.size <= 0) {
         return;
@@ -1617,7 +1617,7 @@ void biot_savart_open_polyline_eval_cuda(
             run(std::integral_constant<Regularization, Regularization::Cutoff>{});
             break;
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1630,7 +1630,7 @@ void biot_savart_open_polyline_matrix_cuda(
     bool include_rays,
     Regularization reg,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_open_polyline_matrix_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_open_polyline_matrix_cuda");
     detail::validate_open_polyline_args(sources, include_rays);
     if (out.rows != targets.size) {
         throw std::invalid_argument("out.rows must match targets.size");
@@ -1660,7 +1660,7 @@ void biot_savart_open_polyline_matrix_cuda(
                     targets, sources, target_core, out, include_segments, include_rays);
             break;
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1673,7 +1673,7 @@ void biot_savart_open_polyline_tensor_cuda(
     bool include_rays,
     Regularization reg,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_open_polyline_tensor_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_open_polyline_tensor_cuda");
     detail::validate_open_polyline_args(sources, include_rays);
     if (targets.size <= 0 || sources.size <= 0) {
         return;
@@ -1697,7 +1697,7 @@ void biot_savart_open_polyline_tensor_cuda(
                     targets, sources, target_core, out, include_segments, include_rays);
             break;
     }
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 #endif
 

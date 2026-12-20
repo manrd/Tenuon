@@ -5,7 +5,7 @@
 
 namespace tenuon::ops {
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
 
 template <typename Real>
 void launch_biot_savart_segment_eval_cuda(
@@ -15,7 +15,7 @@ void launch_biot_savart_segment_eval_cuda(
     Regularization reg,
     const tenuon::core::Stream& stream,
     AccumulateMode acc_mode) {
-    biot_savart_segment_eval<Real>(targets, sources, out, reg, tenuon::core::Backend::Cuda, stream, acc_mode);
+    biot_savart_segment_eval<Real>(targets, sources, out, reg, stream.backend(), stream, acc_mode);
 }
 
 template <typename Real>
@@ -25,7 +25,7 @@ void launch_biot_savart_segment_matrix_cuda(
     tenuon::core::MatrixView<Real> out,
     Regularization reg,
     const tenuon::core::Stream& stream) {
-    biot_savart_segment_matrix<Real>(targets, sources, out, reg, tenuon::core::Backend::Cuda, stream);
+    biot_savart_segment_matrix<Real>(targets, sources, out, reg, stream.backend(), stream);
 }
 
 template <typename Real>
@@ -36,7 +36,7 @@ void launch_biot_savart_ray_eval_cuda(
     Regularization reg,
     const tenuon::core::Stream& stream,
     AccumulateMode acc_mode) {
-    biot_savart_ray_eval<Real>(targets, sources, out, reg, tenuon::core::Backend::Cuda, stream, acc_mode);
+    biot_savart_ray_eval<Real>(targets, sources, out, reg, stream.backend(), stream, acc_mode);
 }
 
 template <typename Real>
@@ -46,7 +46,7 @@ void launch_biot_savart_ray_matrix_cuda(
     tenuon::core::MatrixView<Real> out,
     Regularization reg,
     const tenuon::core::Stream& stream) {
-    biot_savart_ray_matrix<Real>(targets, sources, out, reg, tenuon::core::Backend::Cuda, stream);
+    biot_savart_ray_matrix<Real>(targets, sources, out, reg, stream.backend(), stream);
 }
 
 template <typename Real>
@@ -110,7 +110,7 @@ void launch_axpby_cuda(
     Real beta,
     tenuon::core::Span<Real> y,
     const tenuon::core::Stream& stream) {
-    tenuon::interact::axpby<Real>(alpha, x, beta, y, tenuon::core::Backend::Cuda, stream);
+    tenuon::interact::axpby<Real>(alpha, x, beta, y, stream.backend(), stream);
 }
 
 template <typename Real>
@@ -125,7 +125,7 @@ void launch_axpbypcz_cuda(
     tenuon::core::Span<Real> w,
     const tenuon::core::Stream& stream) {
     tenuon::interact::axpbypcz<Real>(
-        alpha, x, beta, y, gamma, z, delta, w, tenuon::core::Backend::Cuda, stream);
+        alpha, x, beta, y, gamma, z, delta, w, stream.backend(), stream);
 }
 
 template <typename Real>
@@ -138,7 +138,7 @@ void launch_fused_update_vec3_cuda(
     tenuon::core::Vec3<Real> c0,
     const tenuon::core::Stream& stream) {
     tenuon::interact::fused_update_vec3<Real>(
-        x, c1, v1, c2, v2, c0, tenuon::core::Backend::Cuda, stream);
+        x, c1, v1, c2, v2, c0, stream.backend(), stream);
 }
 
 void launch_precompute_polygons_3d_cuda(
@@ -161,7 +161,7 @@ void launch_laplace_polygon_matrices_cuda(
     const tenuon::core::Stream& stream) {
     laplace_polygon_matrices<OutReal>(
         targets, polys, plane_limit, far_field_ratio, far_mode,
-        out_double, out_single, tenuon::core::Backend::Cuda, stream);
+        out_double, out_single, stream.backend(), stream);
 }
 
 void launch_laplace_polygon_eval_cuda(
@@ -175,7 +175,7 @@ void launch_laplace_polygon_eval_cuda(
     const tenuon::core::Stream& stream) {
     laplace_polygon_eval(
         targets, polys, reg_radius, plane_limit, far_field_ratio, far_mode,
-        out, tenuon::core::Backend::Cuda, stream);
+        out, stream.backend(), stream);
 }
 
 void launch_laplace_polygon_single_matvec_cuda(

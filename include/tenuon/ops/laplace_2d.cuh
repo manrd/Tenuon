@@ -637,7 +637,7 @@ inline void laplace_2d_segment_velocity_eval_cpu(
 // ---------------------------------------------------------------------------
 // CUDA kernels and launchers (0-spill scalar register discipline)
 // ---------------------------------------------------------------------------
-#if TENUON_ENABLE_CUDA && defined(__CUDACC__)
+#if TENUON_GPU_DEVICE_COMPILATION
 
 namespace detail {
 
@@ -824,7 +824,7 @@ inline void laplace_2d_segment_stream_linear_cuda(
     detail::laplace_2d_stream_linear_kernel<Real>
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -851,7 +851,7 @@ inline void laplace_2d_segment_stream_const_cuda(
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, branch, include_theta,
             mirror_y_sign, clean_eta_tol, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -875,7 +875,7 @@ inline void laplace_2d_segment_velocity_linear_cuda(
     detail::laplace_2d_vel_linear_kernel<Real>
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -899,7 +899,7 @@ inline void laplace_2d_segment_velocity_const_cuda(
     detail::laplace_2d_vel_const_kernel<Real>
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -927,7 +927,7 @@ inline void laplace_2d_segment_velocity_eval_cuda(
             targets, n_t, seg_start, seg_end, n_s,
             strength_1, strength_2, const_strength,
             mirror_y_linear_sign, mirror_y_const_sign, clean_eta_tol, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 #endif

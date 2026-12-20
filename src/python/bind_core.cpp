@@ -66,8 +66,8 @@ struct PyDeviceBuffer {
         const std::size_t cap = (init_capacity > numel) ? init_capacity : numel;
 
         tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
-        const tenuon::core::Stream& st = (backend == tenuon::core::Backend::Cuda)
-            ? resolve_cuda_stream_for_py(stream_ptr, "DeviceBuffer::__init__")
+        const tenuon::core::Stream& st = tenuon::core::is_gpu_backend(backend)
+            ? resolve_gpu_stream_for_py(stream_ptr, backend, "DeviceBuffer::__init__")
             : cpu_st;
 
         if (dtype == "float32" || dtype == "f32") {
@@ -137,15 +137,19 @@ struct PyDeviceBuffer {
     }
 
     [[nodiscard]] int dlpack_device_type() const noexcept {
-        return (backend == tenuon::core::Backend::Cuda)
-            ? nb::device::cuda::value
-            : nb::device::cpu::value;
+        if (backend == tenuon::core::Backend::Cuda) {
+            return nb::device::cuda::value;
+        }
+        if (backend == tenuon::core::Backend::Rocm) {
+            return nb::device::rocm::value;
+        }
+        return nb::device::cpu::value;
     }
 
     void reserve(std::size_t new_cap, const tenuon::core::Stream* stream_ptr) {
         tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
-        const tenuon::core::Stream& st = (backend == tenuon::core::Backend::Cuda)
-            ? resolve_cuda_stream_for_py(stream_ptr, "DeviceBuffer::reserve")
+        const tenuon::core::Stream& st = tenuon::core::is_gpu_backend(backend)
+            ? resolve_gpu_stream_for_py(stream_ptr, backend, "DeviceBuffer::reserve")
             : cpu_st;
         std::visit([&](auto& buf) { buf.reserve(new_cap, st); }, *storage);
     }
@@ -153,8 +157,8 @@ struct PyDeviceBuffer {
     void resize(const std::vector<std::size_t>& new_shape, const tenuon::core::Stream* stream_ptr) {
         const std::size_t new_numel = compute_numel(new_shape);
         tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
-        const tenuon::core::Stream& st = (backend == tenuon::core::Backend::Cuda)
-            ? resolve_cuda_stream_for_py(stream_ptr, "DeviceBuffer::resize")
+        const tenuon::core::Stream& st = tenuon::core::is_gpu_backend(backend)
+            ? resolve_gpu_stream_for_py(stream_ptr, backend, "DeviceBuffer::resize")
             : cpu_st;
         std::visit([&](auto& buf) { buf.resize(new_numel, st); }, *storage);
         shape = new_shape;
@@ -172,11 +176,13 @@ struct PyDeviceBuffer {
         }
         const std::size_t numel = src.size();
 
-        const bool involves_cuda =
-            (backend == tenuon::core::Backend::Cuda) || (src_backend == tenuon::core::Backend::Cuda);
+        const bool dst_gpu = tenuon::core::is_gpu_backend(backend);
+        const bool src_gpu = tenuon::core::is_gpu_backend(src_backend);
+        const bool involves_gpu = dst_gpu || src_gpu;
+        const auto gpu_backend = dst_gpu ? backend : src_backend;
         tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
-        const tenuon::core::Stream& st = involves_cuda
-            ? resolve_cuda_stream_for_py(stream_ptr, "DeviceBuffer::copy_from")
+        const tenuon::core::Stream& st = involves_gpu
+            ? resolve_gpu_stream_for_py(stream_ptr, gpu_backend, "DeviceBuffer::copy_from")
             : cpu_st;
 
         if (src_backend == tenuon::core::Backend::Cpu) {
@@ -188,32 +194,31 @@ struct PyDeviceBuffer {
             std::visit([&](auto& buf) {
                 using T = typename std::decay_t<decltype(buf)>::value_type;
                 buf.resize(numel, st);
-#if TENUON_CUDA_ENABLED
-                const cudaMemcpyKind kind = (backend == tenuon::core::Backend::Cuda)
+#if TENUON_GPU_ENABLED
+                const cudaMemcpyKind kind = dst_gpu
                     ? cudaMemcpyDeviceToDevice
                     : cudaMemcpyDeviceToHost;
                 if (numel > 0U) {
                     const std::size_t bytes = tenuon::core::checked_byte_size(numel, sizeof(T));
-                    TENUON_CUDA_CHECK(cudaMemcpyAsync(
+                    TENUON_GPU_CHECK(cudaMemcpyAsync(
                         buf.data(), src.data(), bytes, kind, st.native_handle()));
                 }
 #else
-                throw std::runtime_error("CUDA backend is not enabled in this build");
+                throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
             }, *storage);
         }
         shape = std::move(new_shape);
-        // When copying into a CPU buffer from CUDA without an explicit stream, synchronize so host
+        // When copying into a CPU buffer from GPU without an explicit stream, synchronize so host
         // reads observe completed transfer data.
-        if (backend == tenuon::core::Backend::Cpu && src_backend == tenuon::core::Backend::Cuda &&
-            stream_ptr == nullptr) {
+        if (backend == tenuon::core::Backend::Cpu && src_gpu && stream_ptr == nullptr) {
             st.synchronize();
         }
     }
 
     void sync_for_dlpack_consumer(nb::object stream_obj) const {
-#if TENUON_CUDA_ENABLED
-        if (backend != tenuon::core::Backend::Cuda || stream_obj.is_none()) {
+#if TENUON_GPU_ENABLED
+        if (!tenuon::core::is_gpu_backend(backend) || stream_obj.is_none()) {
             return;
         }
         const std::int64_t raw_val = nb::cast<std::int64_t>(stream_obj);
@@ -221,7 +226,7 @@ struct PyDeviceBuffer {
             // DLPack sentinel: no synchronization requested.
             return;
         }
-        const auto& prod_stream = tenuon::core::Stream::thread_blocking_cuda();
+        const auto& prod_stream = tenuon::core::Stream::thread_blocking_gpu(backend);
         cudaStream_t consumer_stream = nullptr;
         if (raw_val == 1) {
             consumer_stream = cudaStreamLegacy;
@@ -234,12 +239,12 @@ struct PyDeviceBuffer {
         }
         if (consumer_stream != prod_stream.native_handle()) {
             cudaEvent_t ev = nullptr;
-            TENUON_CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            TENUON_GPU_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             const cudaError_t rec_err = cudaEventRecord(ev, prod_stream.native_handle());
             const cudaError_t wait_err =
                 (rec_err == cudaSuccess) ? cudaStreamWaitEvent(consumer_stream, ev, 0) : rec_err;
             (void)cudaEventDestroy(ev);
-            TENUON_CUDA_CHECK(wait_err);
+            TENUON_GPU_CHECK(wait_err);
         }
 #else
         (void)stream_obj;
@@ -273,6 +278,9 @@ void bind_core(nb::module_& m) {
         if (tenuon::core::has_cuda_backend()) {
             list.emplace_back("cuda");
         }
+        if (tenuon::core::has_rocm_backend()) {
+            list.emplace_back("rocm");
+        }
         return list;
     }, "Return list of available compute backends in this build.");
 
@@ -287,6 +295,18 @@ void bind_core(nb::module_& m) {
         return false;
 #endif
     }, "Return True if Tenuon was compiled with cuSOLVER support.");
+
+    m.def("rocm_compiled", []() -> bool {
+        return TENUON_ROCM_ENABLED != 0;
+    }, "Return True if Tenuon was compiled with ROCm/HIP support.");
+
+    m.def("rocsolver_compiled", []() -> bool {
+#if defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
+        return true;
+#else
+        return false;
+#endif
+    }, "Return True if Tenuon was compiled with rocSOLVER support.");
 
     nb::class_<tenuon::core::Stream>(m, "Stream")
         .def("__init__", [](tenuon::core::Stream* self, const std::string& backend, bool blocking) {

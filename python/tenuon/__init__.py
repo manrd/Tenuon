@@ -14,6 +14,8 @@ from tenuon._tenuon import (
     cpu_has_avx512,
     cuda_compiled,
     cusolver_compiled,
+    rocm_compiled,
+    rocsolver_compiled,
 )
 
 atexit.register(_tenuon._shutdown_cpu_pool)
@@ -29,5 +31,7 @@ __all__ = [
     "cpu_has_avx512",
     "cuda_compiled",
     "cusolver_compiled",
+    "rocm_compiled",
+    "rocsolver_compiled",
     "ops",
 ]

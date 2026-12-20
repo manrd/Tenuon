@@ -71,7 +71,9 @@ inline tenuon::core::Layout require_2d_contiguous_layout(
 template <typename... Args>
 inline tenuon::core::Backend backend_from_dlpack(const nb::ndarray<Args...>& arr, const char* name) {
     const int dev = arr.device_type();
-    if (dev == nb::device::cpu::value || dev == nb::device::cuda_host::value) {
+    if (dev == nb::device::cpu::value ||
+        dev == nb::device::cuda_host::value ||
+        dev == nb::device::rocm_host::value) {
         return tenuon::core::Backend::Cpu;
     }
     if (dev == nb::device::cuda::value || dev == nb::device::cuda_managed::value) {
@@ -82,19 +84,37 @@ inline tenuon::core::Backend backend_from_dlpack(const nb::ndarray<Args...>& arr
         }
         return tenuon::core::Backend::Cuda;
     }
+    if (dev == nb::device::rocm::value) {
+        if (!tenuon::core::has_rocm_backend()) {
+            throw nb::value_error(
+                (std::string(name) + " resides on ROCm, but Tenuon was built without ROCm support")
+                    .c_str());
+        }
+        return tenuon::core::Backend::Rocm;
+    }
     throw nb::value_error((std::string(name) + " resides on an unsupported DLPack device").c_str());
 }
 
-/// Resolve an optional user stream for a CUDA op.
-/// If stream_ptr is provided, validates it is a non-null CUDA stream (rejecting CPU/moved-from streams).
-/// If stream_ptr is null, returns the per-thread cached blocking CUDA stream for safe default-stream ordering.
-inline const tenuon::core::Stream& resolve_cuda_stream_for_py(
-    const tenuon::core::Stream* stream_ptr, const char* caller) {
+/// Resolve an optional user stream for a GPU op (CUDA or ROCm).
+/// If stream_ptr is provided, validates it is a non-null stream matching backend.
+/// If stream_ptr is null, returns the per-thread cached blocking stream for that backend.
+inline const tenuon::core::Stream& resolve_gpu_stream_for_py(
+    const tenuon::core::Stream* stream_ptr, tenuon::core::Backend backend, const char* caller) {
     if (stream_ptr != nullptr) {
-        tenuon::core::require_cuda_stream(*stream_ptr, caller);
+        if (backend == tenuon::core::Backend::Rocm) {
+            tenuon::core::require_rocm_stream(*stream_ptr, caller);
+        } else {
+            tenuon::core::require_cuda_stream(*stream_ptr, caller);
+        }
         return *stream_ptr;
     }
-    return tenuon::core::Stream::thread_blocking_cuda();
+    return tenuon::core::Stream::thread_blocking_gpu(backend);
+}
+
+/// Resolve an optional user stream for a CUDA op.
+inline const tenuon::core::Stream& resolve_cuda_stream_for_py(
+    const tenuon::core::Stream* stream_ptr, const char* caller) {
+    return resolve_gpu_stream_for_py(stream_ptr, tenuon::core::Backend::Cuda, caller);
 }
 
 inline bool is_float32(const nb::dlpack::dtype& dt) noexcept {
@@ -127,7 +147,11 @@ inline tenuon::core::Backend parse_backend_name(const std::string& name) {
     if (name == "cuda") {
         return tenuon::core::Backend::Cuda;
     }
-    throw nb::value_error(("Unknown backend '" + name + "'; expected 'auto', 'cpu', or 'cuda'").c_str());
+    if (name == "rocm") {
+        return tenuon::core::Backend::Rocm;
+    }
+    throw nb::value_error(
+        ("Unknown backend '" + name + "'; expected 'auto', 'cpu', 'cuda', or 'rocm'").c_str());
 }
 
 inline std::string backend_name(tenuon::core::Backend b) {
@@ -136,6 +160,8 @@ inline std::string backend_name(tenuon::core::Backend b) {
             return "cpu";
         case tenuon::core::Backend::Cuda:
             return "cuda";
+        case tenuon::core::Backend::Rocm:
+            return "rocm";
         case tenuon::core::Backend::Auto:
             return "auto";
     }

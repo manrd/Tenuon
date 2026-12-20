@@ -1248,7 +1248,7 @@ void biot_savart_2d_proj_vjp_cpu(
     out.g_axis[2] = d2;
 }
 
-#if TENUON_CUDA_DEVICE_COMPILATION
+#if TENUON_GPU_DEVICE_COMPILATION
 
 namespace detail {
 
@@ -1460,7 +1460,7 @@ void biot_savart_open_polyline_masked_forward_cuda(
     Real* TENUON_RESTRICT out_matrix,
     Real* TENUON_RESTRICT out_eval,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_open_polyline_masked_forward_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_open_polyline_masked_forward_cuda");
     if (targets.size <= 0) {
         return;
     }
@@ -1469,7 +1469,7 @@ void biot_savart_open_polyline_masked_forward_cuda(
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_masked_forward_kernel<Real><<<grid, kBlock, 0, cs>>>(
         targets, sources, n_cols, matrix_mode, matrix_mode ? out_matrix : out_eval);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1481,7 +1481,7 @@ void biot_savart_open_polyline_vjp_cuda(
     bool has_adj_matrix,
     PolylineVjpOut<Real> out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_open_polyline_vjp_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_open_polyline_vjp_cuda");
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
     if (nt <= 0 || ns <= 0) {
@@ -1494,24 +1494,24 @@ void biot_savart_open_polyline_vjp_cuda(
     const std::size_t s_stride = vjp_src_block_stride(has_nodes, has_chain);
     const std::size_t buf_count =
         static_cast<std::size_t>(nb) * static_cast<std::size_t>(ns) * s_stride;
-    tenuon::core::ScratchArena arena(tenuon::core::Backend::Cuda);
+    tenuon::core::ScratchArena arena(stream.backend());
     auto block_buf = arena.allocate<Real>(buf_count, stream);
 
     constexpr int kZeroBlock = 256;
     const int zgrid = static_cast<int>((buf_count + kZeroBlock - 1) / kZeroBlock);
     detail::zero_buffer_kernel<Real><<<zgrid, kZeroBlock, 0, cs>>>(block_buf.data(), buf_count);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 
     detail::biot_savart_masked_vjp_blocks_kernel<Real><<<static_cast<int>(nb), 1, 0, cs>>>(
         targets, sources, adj_matrix, n_cols, has_adj_matrix, nb,
         out.g_targets, out.g_vec, out.g_target_rc2, block_buf.data());
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 
     constexpr int kRedBlock = 128;
     const int rgrid = static_cast<int>((ns + kRedBlock - 1) / kRedBlock);
     detail::biot_savart_masked_vjp_reduce_kernel<Real><<<rgrid, kRedBlock, 0, cs>>>(
         ns, nb, has_nodes, has_chain, block_buf.data(), out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1523,7 +1523,7 @@ void biot_savart_2d_proj_vjp_cuda(
     const Real* TENUON_RESTRICT adj_out,
     Proj2DVjpOut<Real> out,
     const tenuon::core::Stream& stream) {
-    tenuon::core::require_cuda_stream(stream, "biot_savart_2d_proj_vjp_cuda");
+    tenuon::core::require_gpu_stream(stream, "biot_savart_2d_proj_vjp_cuda");
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
     if (nt <= 0 || ns <= 0) {
@@ -1535,27 +1535,27 @@ void biot_savart_2d_proj_vjp_cuda(
     const std::size_t buf_count =
         static_cast<std::size_t>(nb) * static_cast<std::size_t>(ns) * kSrcStride;
     const std::size_t axis_count = static_cast<std::size_t>(nb) * 3U;
-    tenuon::core::ScratchArena arena(tenuon::core::Backend::Cuda);
+    tenuon::core::ScratchArena arena(stream.backend());
     auto block_buf = arena.allocate<Real>(buf_count, stream);
     auto block_axis = arena.allocate<Real>(axis_count, stream);
 
     constexpr int kZeroBlock = 256;
     const int zgrid = static_cast<int>((buf_count + kZeroBlock - 1) / kZeroBlock);
     detail::zero_buffer_kernel<Real><<<zgrid, kZeroBlock, 0, cs>>>(block_buf.data(), buf_count);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 
     detail::biot_savart_2d_proj_vjp_blocks_kernel<Real><<<static_cast<int>(nb), 1, 0, cs>>>(
         targets, sources, axis, target_core, adj_out, nb,
         out.g_targets, out.g_normals, out.g_target_rc2, block_buf.data(), block_axis.data());
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 
     constexpr int kRedBlock = 128;
     const int rgrid = static_cast<int>((ns + kRedBlock - 1) / kRedBlock);
     detail::biot_savart_2d_proj_vjp_reduce_kernel<Real><<<rgrid, kRedBlock, 0, cs>>>(
         ns, nb, block_buf.data(), block_axis.data(), out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
-#endif  // TENUON_CUDA_DEVICE_COMPILATION
+#endif  // TENUON_GPU_DEVICE_COMPILATION
 
 }  // namespace tenuon::ops

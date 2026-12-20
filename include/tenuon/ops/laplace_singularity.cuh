@@ -16,7 +16,7 @@
 //     University Press, 2001, chapter 3 (3D point source and doublet potentials).
 //   - O. D. Kellogg, Foundations of Potential Theory, Springer, 1929.
 
-#if !defined(__CUDACC__)
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
 #include <atomic>
 #endif
 #include <cmath>
@@ -39,7 +39,7 @@ TENUON_HD TENUON_FORCEINLINE constexpr Real laplace_singularity_inv_4pi() noexce
     return Real(0.07957747154594766788444188168626);
 }
 
-#if TENUON_CUDA_ENABLED && defined(__CUDACC__)
+#if TENUON_GPU_DEVICE_COMPILATION
 
 template <typename Real, int kTile = 128>
 __global__ void laplace_line_singularity_eval_kernel(
@@ -144,7 +144,7 @@ __global__ void laplace_line_singularity_eval_kernel(
 
 }  // namespace detail
 
-#if !defined(__CUDACC__)
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
 
 /// Scalar C++20/CpuPool evaluation of 3D line-singularity monopole and dipole sums.
 /// Throws std::invalid_argument after the parallel loop if any pair has r^2 == 0.
@@ -227,7 +227,7 @@ inline void laplace_line_singularity_eval_cpu(
 
 #endif
 
-#if TENUON_CUDA_ENABLED && defined(__CUDACC__)
+#if TENUON_GPU_DEVICE_COMPILATION
 
 /// Shared-memory-tiled CUDA evaluation of 3D line-singularity monopole and dipole sums.
 /// Accumulates quiet NaN if any target-source pair has r^2 == 0 (no host sync).
@@ -251,7 +251,7 @@ inline void laplace_line_singularity_eval_cuda(
     detail::laplace_line_singularity_eval_kernel<Real, kTile>
         <<<grid, kTile, 0, stream.native_handle()>>>(
             targets, n_t, sources, monopole, dipole, n_s, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 #endif

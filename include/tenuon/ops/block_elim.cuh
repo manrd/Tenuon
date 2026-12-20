@@ -576,7 +576,7 @@ inline void linear_residual_check_cpu(
 // ---------------------------------------------------------------------------
 // CUDA kernels and launchers (0-spill register & shared-memory discipline)
 // ---------------------------------------------------------------------------
-#if TENUON_ENABLE_CUDA && defined(__CUDACC__)
+#if TENUON_GPU_DEVICE_COMPILATION
 
 namespace detail {
 
@@ -1042,12 +1042,12 @@ inline void block3_schur_reduce_cuda(
     }
     const std::size_t ws_count =
         static_cast<std::size_t>(batch) * 3U * static_cast<std::size_t>(n + 3);
-    tenuon::core::ScratchArena arena(tenuon::core::Backend::Cuda);
+    tenuon::core::ScratchArena arena(stream.backend());
     auto ws = arena.allocate<Real>(ws_count, stream);
     detail::block3_schur_reduce_kernel<Real>
         <<<static_cast<unsigned int>(batch), 128, 0, stream.native_handle()>>>(
             jac, rhs, order, parents, ws.data(), batch, n, a, b, bad, pivots, scale);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1072,7 +1072,7 @@ inline void block3_schur_rhs_reduce_cuda(
     detail::block3_schur_rhs_reduce_kernel<Real>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             jac, rhs, order, parents, b0, bad, pivots, scale, batch, n, b);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1093,7 +1093,7 @@ inline void block3_schur_recover_cuda(
     const unsigned int grid = static_cast<unsigned int>((total + kBlock - 1) / kBlock);
     detail::block3_schur_recover_kernel<Real>
         <<<grid, kBlock, 0, stream.native_handle()>>>(a, b, x1, bad, batch, n, out);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1112,14 +1112,14 @@ inline void sparse_dense_chain_update_cuda(
     const unsigned int grid = static_cast<unsigned int>(batch * 3 * n);
     const std::size_t g_count =
         static_cast<std::size_t>(batch) * static_cast<std::size_t>(3 * n) * static_cast<std::size_t>(n);
-    tenuon::core::ScratchArena arena(tenuon::core::Backend::Cuda);
+    tenuon::core::ScratchArena arena(stream.backend());
     auto g_buf = arena.allocate<Real>(g_count, stream);
     detail::sparse_dense_chain_gather_kernel<Real>
         <<<grid, 128, 0, stream.native_handle()>>>(jac, ju, dd_du, batch, n, g_buf.data());
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
     detail::sparse_dense_chain_update_kernel<Real>
         <<<grid, 128, 0, stream.native_handle()>>>(jac, g_buf.data(), dd_dx, mat_m, batch, n);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 template <typename Real>
@@ -1137,7 +1137,7 @@ inline void linear_residual_check_cuda(
     detail::linear_residual_check_kernel<Real>
         <<<static_cast<unsigned int>(batch), 128, 0, stream.native_handle()>>>(
             jac, rhs, step, batch, n3, ok);
-    TENUON_CUDA_CHECK(cudaGetLastError());
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 #endif

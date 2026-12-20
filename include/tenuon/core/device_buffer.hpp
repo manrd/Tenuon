@@ -53,10 +53,14 @@ inline void aligned_host_free(void* ptr) noexcept {
     if (backend == Backend::Cpu) {
         return 0;
     }
-#if TENUON_CUDA_ENABLED
-    int dev = 0;
-    TENUON_CUDA_CHECK(cudaGetDevice(&dev));
-    return dev;
+#if TENUON_GPU_ENABLED
+    if ((backend == Backend::Cuda && TENUON_CUDA_ENABLED) ||
+        (backend == Backend::Rocm && TENUON_ROCM_ENABLED)) {
+        int dev = 0;
+        TENUON_GPU_CHECK(cudaGetDevice(&dev));
+        return dev;
+    }
+    return 0;
 #else
     return 0;
 #endif
@@ -64,7 +68,7 @@ inline void aligned_host_free(void* ptr) noexcept {
 
 }  // namespace detail
 
-/// Move-only RAII 128-byte-aligned buffer supporting CPU and CUDA backends.
+/// Move-only RAII 128-byte-aligned buffer supporting CPU, CUDA, and ROCm backends.
 /// Supports reserve() and resize() without reallocating while new_size <= capacity().
 template <typename T>
 class DeviceBuffer {
@@ -153,13 +157,16 @@ public:
         if (backend_ == Backend::Cpu) {
             std::memcpy(ptr_, src, bytes);
         } else {
-#if TENUON_CUDA_ENABLED
-            require_cuda_stream(stream, "DeviceBuffer::copy_from_host");
-            TENUON_CUDA_CHECK(cudaMemcpyAsync(
+#if TENUON_GPU_ENABLED
+            require_gpu_stream(stream, "DeviceBuffer::copy_from_host");
+            TENUON_GPU_CHECK(cudaMemcpyAsync(
                 ptr_, src, bytes, cudaMemcpyHostToDevice, stream.native_handle()));
 #else
             (void)stream;
-            throw std::runtime_error("CUDA backend is not enabled in this build");
+            throw std::runtime_error(
+                backend_ == Backend::Rocm
+                    ? "ROCm backend is not enabled in this build"
+                    : "CUDA backend is not enabled in this build");
 #endif
         }
     }
@@ -179,13 +186,16 @@ public:
         if (backend_ == Backend::Cpu) {
             std::memcpy(dst, ptr_, bytes);
         } else {
-#if TENUON_CUDA_ENABLED
-            require_cuda_stream(stream, "DeviceBuffer::copy_to_host");
-            TENUON_CUDA_CHECK(cudaMemcpyAsync(
+#if TENUON_GPU_ENABLED
+            require_gpu_stream(stream, "DeviceBuffer::copy_to_host");
+            TENUON_GPU_CHECK(cudaMemcpyAsync(
                 dst, ptr_, bytes, cudaMemcpyDeviceToHost, stream.native_handle()));
 #else
             (void)stream;
-            throw std::runtime_error("CUDA backend is not enabled in this build");
+            throw std::runtime_error(
+                backend_ == Backend::Rocm
+                    ? "ROCm backend is not enabled in this build"
+                    : "CUDA backend is not enabled in this build");
 #endif
         }
     }
@@ -199,12 +209,15 @@ public:
         if (backend_ == Backend::Cpu) {
             std::memset(ptr_, 0, bytes);
         } else {
-#if TENUON_CUDA_ENABLED
-            require_cuda_stream(stream, "DeviceBuffer::zero");
-            TENUON_CUDA_CHECK(cudaMemsetAsync(ptr_, 0, bytes, stream.native_handle()));
+#if TENUON_GPU_ENABLED
+            require_gpu_stream(stream, "DeviceBuffer::zero");
+            TENUON_GPU_CHECK(cudaMemsetAsync(ptr_, 0, bytes, stream.native_handle()));
 #else
             (void)stream;
-            throw std::runtime_error("CUDA backend is not enabled in this build");
+            throw std::runtime_error(
+                backend_ == Backend::Rocm
+                    ? "ROCm backend is not enabled in this build"
+                    : "CUDA backend is not enabled in this build");
 #endif
         }
     }
@@ -240,14 +253,17 @@ private:
         if (backend_ == Backend::Cpu) {
             return static_cast<T*>(detail::aligned_host_alloc(bytes, kAlignmentBytes));
         }
-#if TENUON_CUDA_ENABLED
-        require_cuda_stream(stream, "DeviceBuffer::allocate");
+#if TENUON_GPU_ENABLED
+        require_gpu_stream(stream, "DeviceBuffer::allocate");
         void* raw = nullptr;
-        TENUON_CUDA_CHECK(cudaMallocAsync(&raw, bytes, stream.native_handle()));
+        TENUON_GPU_CHECK(cudaMallocAsync(&raw, bytes, stream.native_handle()));
         return static_cast<T*>(raw);
 #else
         (void)stream;
-        throw std::runtime_error("CUDA backend is not enabled in this build");
+        throw std::runtime_error(
+            backend_ == Backend::Rocm
+                ? "ROCm backend is not enabled in this build"
+                : "CUDA backend is not enabled in this build");
 #endif
     }
 
@@ -256,9 +272,9 @@ private:
         if (backend_ == Backend::Cpu) {
             std::memcpy(dst, src, bytes);
         } else {
-#if TENUON_CUDA_ENABLED
-            require_cuda_stream(stream, "DeviceBuffer::copy_internal");
-            TENUON_CUDA_CHECK(cudaMemcpyAsync(
+#if TENUON_GPU_ENABLED
+            require_gpu_stream(stream, "DeviceBuffer::copy_internal");
+            TENUON_GPU_CHECK(cudaMemcpyAsync(
                 dst, src, bytes, cudaMemcpyDeviceToDevice, stream.native_handle()));
 #else
             (void)dst;
@@ -275,8 +291,8 @@ private:
         if (backend_ == Backend::Cpu) {
             detail::aligned_host_free(ptr_);
         } else {
-#if TENUON_CUDA_ENABLED
-            if (stream != nullptr && stream->is_valid_cuda()) {
+#if TENUON_GPU_ENABLED
+            if (stream != nullptr && stream->is_valid_gpu() && stream->backend() == backend_) {
                 (void)cudaFreeAsync(ptr_, stream->native_handle());
             } else {
                 (void)cudaFree(ptr_);

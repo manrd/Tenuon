@@ -437,7 +437,7 @@ void launch_laplace_line_singularity_eval_cpu(
     Real* out,
     int num_threads = 0);
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
 // ---------------------------------------------------------------------------
 // Biot-Savart and vec_ops CUDA entry points
 // ---------------------------------------------------------------------------
