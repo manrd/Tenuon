@@ -14,9 +14,14 @@ __all__ = [
     "axpby",
     "axpbypcz",
     "biot_savart_2d_proj",
+    "biot_savart_closed_loop_eval",
+    "biot_savart_closed_loop_matrix",
+    "biot_savart_closed_loop_tensor",
     "biot_savart_open_polyline_eval",
     "biot_savart_open_polyline_matrix",
     "biot_savart_open_polyline_tensor",
+    "biot_savart_polyline_diff_eval",
+    "biot_savart_polyline_diff_tensor",
     "biot_savart_ray_eval",
     "biot_savart_ray_matrix",
     "biot_savart_segment_eval",
@@ -1489,5 +1494,336 @@ def matrix_add_layout(
         out = _alloc_like(a, (int(a.shape[0]), int(a.shape[1])), order=order)
     _tenuon.matrix_add_layout_into(
         a, b, out, _coerce_stream(stream), _coerce_num_threads(num_threads)
+    )
+    return out
+
+
+def _split_rc2(rc2):
+    """Split scalar or array squared core radius into (arr_or_none, scalar)."""
+    if rc2 is None:
+        return None, 0.0
+    if isinstance(rc2, (int, float, np.floating, np.integer)):
+        return None, float(rc2)
+    arr = np.asarray(rc2) if not (hasattr(rc2, "ndim") and hasattr(rc2, "shape")) else rc2
+    if arr.ndim == 0:
+        return None, float(arr)
+    return arr, 0.0
+
+
+def biot_savart_closed_loop_eval(
+    targets,
+    corners,
+    *,
+    side_nodes=None,
+    side_counts=None,
+    weight=None,
+    rc2=0.0,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate strength-weighted Biot-Savart velocity of closed 4-corner loops.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``.
+    corners : array_like
+        Cyclic loop corner coordinates, shape ``(N_s, 4, 3)``.
+    side_nodes : array_like or None, optional
+        Optional intermediate side-edge polyline nodes, shape ``(N_s, 2, K, 3)``.
+    side_counts : array_like or None, optional
+        Active intermediate node counts per side edge, shape ``(N_s, 2)``, int64.
+    weight : array_like or None, optional
+        Per-loop weights, shape ``(N_s,)``. None uses unit weight.
+    rc2 : float or array_like, default=0.0
+        Squared core radius: scalar, ``(N_s,)``, ``(C,)``, ``(N_t, N_s)``, or
+        ``(N_t, C)`` with ``N_s % C == 0`` for periodic repetition.
+    out : array_like or None, optional
+        Preallocated output velocity array of shape ``(N_t, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Induced velocity sum of shape ``(N_t, 3)``.
+    """
+    nt = int(targets.shape[0])
+    if out is None:
+        out = _alloc_like(targets, (nt, 3))
+    rc2_arr, rc2_scalar = _split_rc2(rc2)
+    _tenuon.biot_savart_closed_loop_eval_into(
+        targets,
+        corners,
+        side_nodes,
+        side_counts,
+        weight,
+        rc2_arr,
+        rc2_scalar,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def biot_savart_closed_loop_matrix(
+    targets,
+    normals,
+    corners,
+    *,
+    side_nodes=None,
+    side_counts=None,
+    rc2=0.0,
+    layout: str = "row_major",
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Assemble normal-projected Biot-Savart influence matrix for closed 4-corner loops.
+
+    Parameters
+    ----------
+    targets, normals : array_like
+        Target point coordinates and projection vectors, shape ``(N_t, 3)``.
+    corners : array_like
+        Cyclic loop corner coordinates, shape ``(N_s, 4, 3)``.
+    side_nodes, side_counts : array_like or None, optional
+        Optional intermediate side-edge polyline nodes and int64 counts.
+    rc2 : float or array_like, default=0.0
+        Squared core radius: scalar, ``(N_s,)``, ``(C,)``, ``(N_t, N_s)``, or
+        ``(N_t, C)`` with ``N_s % C == 0`` for periodic repetition.
+    layout : str, default="row_major"
+        Output matrix layout when *out* is None: ``"row_major"`` or ``"col_major"``.
+    out : array_like or None, optional
+        Preallocated output matrix of shape ``(N_t, N_s)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Normal-projected influence matrix of shape ``(N_t, N_s)``.
+    """
+    nt = int(targets.shape[0])
+    ns = int(corners.shape[0])
+    if out is None:
+        if layout not in ("row_major", "col_major"):
+            raise ValueError(f"Unknown layout {layout!r}; expected 'row_major' or 'col_major'.")
+        order = "C" if layout == "row_major" else "F"
+        out = _alloc_like(targets, (nt, ns), order=order)
+    rc2_arr, rc2_scalar = _split_rc2(rc2)
+    _tenuon.biot_savart_closed_loop_matrix_into(
+        targets,
+        normals,
+        corners,
+        side_nodes,
+        side_counts,
+        rc2_arr,
+        rc2_scalar,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def biot_savart_closed_loop_tensor(
+    targets,
+    corners,
+    *,
+    side_nodes=None,
+    side_counts=None,
+    rc2=0.0,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate unit-weight Biot-Savart velocity tensor for closed 4-corner loops.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``.
+    corners : array_like
+        Cyclic loop corner coordinates, shape ``(N_s, 4, 3)``.
+    side_nodes, side_counts : array_like or None, optional
+        Optional intermediate side-edge polyline nodes and int64 counts.
+    rc2 : float or array_like, default=0.0
+        Squared core radius: scalar, ``(N_s,)``, ``(C,)``, ``(N_t, N_s)``, or
+        ``(N_t, C)`` with ``N_s % C == 0`` for periodic repetition.
+    out : array_like or None, optional
+        Preallocated output tensor of shape ``(N_t, N_s, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Velocity influence tensor of shape ``(N_t, N_s, 3)``.
+    """
+    nt = int(targets.shape[0])
+    ns = int(corners.shape[0])
+    if out is None:
+        out = _alloc_like(targets, (nt, ns, 3))
+    rc2_arr, rc2_scalar = _split_rc2(rc2)
+    _tenuon.biot_savart_closed_loop_tensor_into(
+        targets,
+        corners,
+        side_nodes,
+        side_counts,
+        rc2_arr,
+        rc2_scalar,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def biot_savart_polyline_diff_eval(
+    targets,
+    paths,
+    path_index,
+    direction,
+    *,
+    weight=None,
+    rc2=0.0,
+    src_group=None,
+    target_group=None,
+    target_rc2=None,
+    use_cross_group: bool = False,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate weighted velocity sum of curved polylines minus reference outgoing rays.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``.
+    paths : array_like
+        Polyline node coordinates, shape ``(N_p, L, 3)``.
+    path_index : array_like
+        Integer path index per source entry, shape ``(N_e,)`` (int32 or int64).
+    direction : array_like
+        Shared unit direction vector for reference semi-infinite rays, length 3.
+    weight : array_like or None, optional
+        Per-entry weights, shape ``(N_e,)``.
+    rc2 : float or array_like, default=0.0
+        Squared core radius (scalar or shape ``(N_e,)``).
+    src_group, target_group, target_rc2 : array_like or None, optional
+        Optional cross-group core regularization arrays.
+    use_cross_group : bool, default=False
+        Enable cross-group core radius addition when groups differ.
+    out : array_like or None, optional
+        Preallocated output velocity array of shape ``(N_t, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Induced velocity difference sum of shape ``(N_t, 3)``.
+    """
+    nt = int(targets.shape[0])
+    if out is None:
+        out = _alloc_like(targets, (nt, 3))
+    rc2_arr, rc2_scalar = _split_rc2(rc2)
+    d = (float(direction[0]), float(direction[1]), float(direction[2]))
+    _tenuon.biot_savart_polyline_diff_eval_into(
+        targets,
+        paths,
+        path_index,
+        d,
+        weight,
+        rc2_arr,
+        rc2_scalar,
+        src_group,
+        target_group,
+        target_rc2,
+        bool(use_cross_group),
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def biot_savart_polyline_diff_tensor(
+    targets,
+    paths,
+    path_index,
+    direction,
+    *,
+    rc2=0.0,
+    src_group=None,
+    target_group=None,
+    target_rc2=None,
+    use_cross_group: bool = False,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate unit-weight velocity tensor of curved polylines minus reference rays.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``.
+    paths : array_like
+        Polyline node coordinates, shape ``(N_p, L, 3)``.
+    path_index : array_like
+        Integer path index per source entry, shape ``(N_e,)`` (int32 or int64).
+    direction : array_like
+        Shared unit direction vector for reference semi-infinite rays, length 3.
+    rc2 : float or array_like, default=0.0
+        Squared core radius (scalar or shape ``(N_e,)``).
+    src_group, target_group, target_rc2 : array_like or None, optional
+        Optional cross-group core regularization arrays.
+    use_cross_group : bool, default=False
+        Enable cross-group core radius addition when groups differ.
+    out : array_like or None, optional
+        Preallocated output tensor of shape ``(N_t, N_e, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Velocity difference tensor of shape ``(N_t, N_e, 3)``.
+    """
+    nt = int(targets.shape[0])
+    ne = int(path_index.shape[0])
+    if out is None:
+        out = _alloc_like(targets, (nt, ne, 3))
+    rc2_arr, rc2_scalar = _split_rc2(rc2)
+    d = (float(direction[0]), float(direction[1]), float(direction[2]))
+    _tenuon.biot_savart_polyline_diff_tensor_into(
+        targets,
+        paths,
+        path_index,
+        d,
+        rc2_arr,
+        rc2_scalar,
+        src_group,
+        target_group,
+        target_rc2,
+        bool(use_cross_group),
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
     )
     return out

@@ -11,6 +11,8 @@
 #include "tenuon/core/stream.hpp"
 #include "tenuon/ops/biot_savart.cuh"
 #include "tenuon/ops/biot_savart_avx2.hpp"
+#include "tenuon/ops/biot_savart_loop.cuh"
+#include "tenuon/ops/biot_savart_loop_avx2.hpp"
 #include "tenuon/ops/dispatch.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
@@ -542,6 +544,246 @@ void test_2d_proj_and_open_polyline() {
     }
 }
 
+template <typename Real>
+void test_closed_loop_and_polyline_diff() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+
+    std::mt19937 rng(202604);
+    std::uniform_real_distribution<double> dist(-1.5, 1.5);
+    std::uniform_real_distribution<double> rc_dist(1e-4, 1e-2);
+    const double tol = std::is_same_v<Real, float> ? 2e-4 : 1e-12;
+
+    const Index kNt = 29;
+    const Index kNs = 19;
+    const Index kMaxSide = 2;
+
+    std::vector<Real> targets(static_cast<std::size_t>(kNt) * 3U);
+    std::vector<Real> normals(static_cast<std::size_t>(kNt) * 3U);
+    for (Index i = 0; i < kNt; ++i) {
+        targets[3 * i + 0] = static_cast<Real>(dist(rng));
+        targets[3 * i + 1] = static_cast<Real>(dist(rng));
+        targets[3 * i + 2] = static_cast<Real>(dist(rng) + 0.5);
+        const double nx = dist(rng), ny = dist(rng), nz = dist(rng) + 0.2;
+        const double inv = 1.0 / std::sqrt(nx * nx + ny * ny + nz * nz);
+        normals[3 * i + 0] = static_cast<Real>(nx * inv);
+        normals[3 * i + 1] = static_cast<Real>(ny * inv);
+        normals[3 * i + 2] = static_cast<Real>(nz * inv);
+    }
+
+    std::vector<Real> corners(static_cast<std::size_t>(kNs) * 12U);
+    std::vector<Real> side_nodes(static_cast<std::size_t>(kNs) * 2U * kMaxSide * 3U, Real(0));
+    std::vector<std::int64_t> side_counts(static_cast<std::size_t>(kNs) * 2U, 0);
+    std::vector<Real> weight(static_cast<std::size_t>(kNs));
+    std::vector<Real> rc2_1d(static_cast<std::size_t>(kNs));
+    std::vector<Real> rc2_2d(static_cast<std::size_t>(kNt) * static_cast<std::size_t>(kNs));
+
+    for (Index j = 0; j < kNs; ++j) {
+        const double cx = dist(rng), cy = dist(rng), cz = dist(rng);
+        const double c[4][3] = {
+            {cx, cy, cz},
+            {cx + 0.4, cy + 0.05, cz},
+            {cx + 0.35, cy + 0.45, cz + 0.04},
+            {cx - 0.02, cy + 0.4, cz + 0.03},
+        };
+        for (int m = 0; m < 4; ++m) {
+            for (int a = 0; a < 3; ++a) {
+                corners[static_cast<std::size_t>(j) * 12U + m * 3 + a] = static_cast<Real>(c[m][a]);
+            }
+        }
+        if (j % 3 == 1) {
+            side_counts[static_cast<std::size_t>(j) * 2U + 0U] = 2;
+            side_counts[static_cast<std::size_t>(j) * 2U + 1U] = 1;
+            const std::size_t rbase = (static_cast<std::size_t>(j) * 2U) * kMaxSide * 3U;
+            const std::size_t lbase = (static_cast<std::size_t>(j) * 2U + 1U) * kMaxSide * 3U;
+            side_nodes[rbase + 0] = static_cast<Real>(cx + 0.42);
+            side_nodes[rbase + 1] = static_cast<Real>(cy + 0.18);
+            side_nodes[rbase + 2] = static_cast<Real>(cz + 0.08);
+            side_nodes[rbase + 3] = static_cast<Real>(cx + 0.40);
+            side_nodes[rbase + 4] = static_cast<Real>(cy + 0.32);
+            side_nodes[rbase + 5] = static_cast<Real>(cz + 0.02);
+            side_nodes[lbase + 0] = static_cast<Real>(cx - 0.07);
+            side_nodes[lbase + 1] = static_cast<Real>(cy + 0.22);
+            side_nodes[lbase + 2] = static_cast<Real>(cz - 0.05);
+        }
+        weight[j] = static_cast<Real>(dist(rng));
+        rc2_1d[j] = static_cast<Real>(rc_dist(rng));
+        for (Index i = 0; i < kNt; ++i) {
+            rc2_2d[static_cast<std::size_t>(i) * kNs + j] = static_cast<Real>(rc_dist(rng));
+        }
+    }
+
+    const ClosedLoopView<Real> lv_2d{
+        corners.data(), side_nodes.data(), side_counts.data(), kMaxSide,
+        weight.data(), rc2_2d.data(), Real(0), true, kNs};
+    std::vector<Real> ev(static_cast<std::size_t>(kNt) * 3U, Real(0));
+    std::vector<Real> mat(static_cast<std::size_t>(kNt) * kNs, Real(0));
+    std::vector<Real> tens(static_cast<std::size_t>(kNt) * kNs * 3U, Real(0));
+    biot_savart_closed_loop_eval_cpu<Real>({targets.data(), kNt}, lv_2d, {ev.data(), kNt}, 1);
+    biot_savart_closed_loop_matrix_cpu<Real>(
+        {targets.data(), normals.data(), kNt}, lv_2d,
+        MatrixView<Real>::make(mat.data(), kNt, kNs, Layout::RowMajor), 1);
+    biot_savart_closed_loop_tensor_cpu<Real>({targets.data(), kNt}, lv_2d, tens.data(), 1);
+
+    for (Index i = 0; i < kNt; ++i) {
+        double ax = 0.0, ay = 0.0, az = 0.0;
+        for (Index j = 0; j < kNs; ++j) {
+            const std::size_t o = (static_cast<std::size_t>(i) * kNs + j) * 3U;
+            ax += static_cast<double>(tens[o + 0]) * static_cast<double>(weight[j]);
+            ay += static_cast<double>(tens[o + 1]) * static_cast<double>(weight[j]);
+            az += static_cast<double>(tens[o + 2]) * static_cast<double>(weight[j]);
+            const double vn =
+                static_cast<double>(tens[o + 0]) * static_cast<double>(normals[3 * i + 0]) +
+                static_cast<double>(tens[o + 1]) * static_cast<double>(normals[3 * i + 1]) +
+                static_cast<double>(tens[o + 2]) * static_cast<double>(normals[3 * i + 2]);
+            TENUON_TEST_CHECK(std::abs(static_cast<double>(mat[static_cast<std::size_t>(i) * kNs + j]) - vn) < tol * (1.0 + std::abs(vn)));
+        }
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(ev[3 * i + 0]) - ax) < tol * (1.0 + std::abs(ax)));
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(ev[3 * i + 1]) - ay) < tol * (1.0 + std::abs(ay)));
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(ev[3 * i + 2]) - az) < tol * (1.0 + std::abs(az)));
+    }
+
+    if constexpr (std::is_same_v<Real, double>) {
+        if (cpu_avx2_enabled()) {
+            std::vector<double> ev_a(ev.size()), mat_a(mat.size()), tens_a(tens.size());
+            tenuon::ops::detail::biot_savart_closed_loop_eval_cpu_avx2(
+                {targets.data(), kNt}, lv_2d, {ev_a.data(), kNt}, 0);
+            tenuon::ops::detail::biot_savart_closed_loop_matrix_cpu_avx2(
+                {targets.data(), normals.data(), kNt}, lv_2d,
+                MatrixView<double>::make(mat_a.data(), kNt, kNs, Layout::RowMajor), 0);
+            tenuon::ops::detail::biot_savart_closed_loop_tensor_cpu_avx2(
+                {targets.data(), kNt}, lv_2d, tens_a.data(), 0);
+            for (std::size_t k = 0; k < ev.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(ev_a[k] - ev[k]) <= 1e-12 * (1.0 + std::abs(ev[k])));
+            }
+            for (std::size_t k = 0; k < mat.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(mat_a[k] - mat[k]) <= 1e-12 * (1.0 + std::abs(mat[k])));
+            }
+            for (std::size_t k = 0; k < tens.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(tens_a[k] - tens[k]) <= 1e-12 * (1.0 + std::abs(tens[k])));
+            }
+        }
+    }
+
+    // Verify polyline_diff matches open_polyline (same segments + rays, opposite start ray).
+    const Index kNp = 5;
+    const Index kNodes = 4;
+    const Index kNe = 7;
+    std::vector<Real> paths(static_cast<std::size_t>(kNp) * kNodes * 3U);
+    for (Index p = 0; p < kNp; ++p) {
+        Vec3<Real> cur{Real(0.2 * p), Real(dist(rng)), Real(0.1 * p)};
+        for (Index k = 0; k < kNodes; ++k) {
+            const std::size_t o = (static_cast<std::size_t>(p) * kNodes + k) * 3U;
+            paths[o + 0] = cur.x + static_cast<Real>(0.35 * k);
+            paths[o + 1] = cur.y + static_cast<Real>(0.06 * std::sin(static_cast<double>(k + p)));
+            paths[o + 2] = cur.z + static_cast<Real>(0.04 * k * k);
+        }
+    }
+    std::vector<std::int64_t> path_idx(kNe);
+    std::vector<std::int32_t> src_g(kNe), tgt_g(kNt);
+    std::vector<Real> e_weight(kNe), e_rc2(kNe), t_rc2(kNt);
+    std::vector<Real> expanded_verts(static_cast<std::size_t>(kNe) * kNodes * 3U);
+    std::vector<Real> dir_arr(static_cast<std::size_t>(kNe) * 3U);
+    const Vec3<Real> dir{Real(1), Real(0), Real(0)};
+    for (Index j = 0; j < kNe; ++j) {
+        path_idx[j] = static_cast<std::int64_t>(j % kNp);
+        src_g[j] = j % 2;
+        e_weight[j] = static_cast<Real>(dist(rng));
+        e_rc2[j] = static_cast<Real>(rc_dist(rng));
+        std::copy(
+            paths.begin() + static_cast<std::ptrdiff_t>(path_idx[j] * kNodes * 3),
+            paths.begin() + static_cast<std::ptrdiff_t>((path_idx[j] + 1) * kNodes * 3),
+            expanded_verts.begin() + static_cast<std::ptrdiff_t>(j * kNodes * 3));
+        dir_arr[3 * j + 0] = dir.x;
+        dir_arr[3 * j + 1] = dir.y;
+        dir_arr[3 * j + 2] = dir.z;
+    }
+    for (Index i = 0; i < kNt; ++i) {
+        tgt_g[i] = i % 2;
+        t_rc2[i] = static_cast<Real>(rc_dist(rng));
+    }
+
+    const PolylineDiffView<Real> pdv{
+        paths.data(), kNp, kNodes, nullptr, path_idx.data(), dir,
+        e_weight.data(), e_rc2.data(), Real(0), src_g.data(), nullptr, kNe};
+    const TargetCoreView<Real> tcv{tgt_g.data(), t_rc2.data(), true, nullptr};
+    std::vector<Real> pd_ev(static_cast<std::size_t>(kNt) * 3U, Real(0));
+    std::vector<Real> op_ev(static_cast<std::size_t>(kNt) * 3U, Real(0));
+    std::vector<Real> pd_tens(static_cast<std::size_t>(kNt) * kNe * 3U, Real(0));
+    biot_savart_polyline_diff_eval_cpu<Real>({targets.data(), kNt}, pdv, tcv, {pd_ev.data(), kNt}, 0);
+    biot_savart_polyline_diff_tensor_cpu<Real>({targets.data(), kNt}, pdv, tcv, pd_tens.data(), 0);
+    const OpenPolylineView<Real> opv{
+        expanded_verts.data(), kNodes, dir_arr.data(), e_weight.data(), e_rc2.data(),
+        Real(0), src_g.data(), nullptr, kNe};
+    biot_savart_open_polyline_eval_cpu<Real>(
+        {targets.data(), kNt}, opv, tcv, {op_ev.data(), kNt},
+        true, true, Regularization::FiniteScully, AccumulateMode::Auto, 1);
+
+    for (std::size_t k = 0; k < pd_ev.size(); ++k) {
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(pd_ev[k] - op_ev[k])) < tol * (1.0 + std::abs(static_cast<double>(op_ev[k]))));
+    }
+    for (Index i = 0; i < kNt; ++i) {
+        double ax = 0.0, ay = 0.0, az = 0.0;
+        for (Index j = 0; j < kNe; ++j) {
+            const std::size_t o = (static_cast<std::size_t>(i) * kNe + j) * 3U;
+            ax += static_cast<double>(pd_tens[o + 0]) * static_cast<double>(e_weight[j]);
+            ay += static_cast<double>(pd_tens[o + 1]) * static_cast<double>(e_weight[j]);
+            az += static_cast<double>(pd_tens[o + 2]) * static_cast<double>(e_weight[j]);
+        }
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(pd_ev[3 * i + 0]) - ax) < tol * (1.0 + std::abs(ax)));
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(pd_ev[3 * i + 1]) - ay) < tol * (1.0 + std::abs(ay)));
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(pd_ev[3 * i + 2]) - az) < tol * (1.0 + std::abs(az)));
+    }
+
+    // Periodic rc2_cols check (ns=19 is prime, so test with a subset ns_p=18 divisible by 6).
+    const Index kNsP = 18;
+    const Index kRcCols = 6;
+    std::vector<Real> rc2_p(static_cast<std::size_t>(kNt) * kRcCols);
+    std::vector<Real> rc2_p_full(static_cast<std::size_t>(kNt) * kNsP);
+    for (Index i = 0; i < kNt; ++i) {
+        for (Index j = 0; j < kNsP; ++j) {
+            const Real val = static_cast<Real>(rc_dist(rng));
+            if (j < kRcCols) {
+                rc2_p[static_cast<std::size_t>(i) * kRcCols + j] = val;
+            }
+            rc2_p_full[static_cast<std::size_t>(i) * kNsP + j] =
+                rc2_p[static_cast<std::size_t>(i) * kRcCols + (j % kRcCols)];
+        }
+    }
+    const ClosedLoopView<Real> lv_per{
+        corners.data(), nullptr, nullptr, 0, weight.data(), rc2_p.data(), Real(0), true, kNsP, kRcCols};
+    const ClosedLoopView<Real> lv_full{
+        corners.data(), nullptr, nullptr, 0, weight.data(), rc2_p_full.data(), Real(0), true, kNsP, 0};
+    std::vector<Real> ev_per(static_cast<std::size_t>(kNt) * 3U, Real(0));
+    std::vector<Real> ev_full(static_cast<std::size_t>(kNt) * 3U, Real(0));
+    biot_savart_closed_loop_eval_cpu<Real>({targets.data(), kNt}, lv_per, {ev_per.data(), kNt}, 0);
+    biot_savart_closed_loop_eval_cpu<Real>({targets.data(), kNt}, lv_full, {ev_full.data(), kNt}, 1);
+    for (std::size_t k = 0; k < ev_per.size(); ++k) {
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(ev_per[k] - ev_full[k])) <= tol * (1.0 + std::abs(static_cast<double>(ev_full[k]))));
+    }
+
+    if constexpr (std::is_same_v<Real, double>) {
+        if (cpu_avx2_enabled()) {
+            std::vector<double> pd_ev_a(pd_ev.size()), pd_tens_a(pd_tens.size()), ev_per_a(ev_per.size());
+            tenuon::ops::detail::biot_savart_polyline_diff_eval_cpu_avx2(
+                {targets.data(), kNt}, pdv, tcv, {pd_ev_a.data(), kNt}, 0);
+            tenuon::ops::detail::biot_savart_polyline_diff_tensor_cpu_avx2(
+                {targets.data(), kNt}, pdv, tcv, pd_tens_a.data(), 0);
+            tenuon::ops::detail::biot_savart_closed_loop_eval_cpu_avx2(
+                {targets.data(), kNt}, lv_per, {ev_per_a.data(), kNt}, 0);
+            for (std::size_t k = 0; k < pd_ev.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(pd_ev_a[k] - pd_ev[k]) <= 1e-12 * (1.0 + std::abs(pd_ev[k])));
+            }
+            for (std::size_t k = 0; k < pd_tens.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(pd_tens_a[k] - pd_tens[k]) <= 1e-12 * (1.0 + std::abs(pd_tens[k])));
+            }
+            for (std::size_t k = 0; k < ev_per.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(ev_per_a[k] - ev_per[k]) <= 1e-12 * (1.0 + std::abs(ev_per[k])));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -551,6 +793,8 @@ int main() {
     test_reduce_and_matrix_parity<double>();
     test_2d_proj_and_open_polyline<float>();
     test_2d_proj_and_open_polyline<double>();
+    test_closed_loop_and_polyline_diff<float>();
+    test_closed_loop_and_polyline_diff<double>();
     std::cout << "test_biot_savart: passed\n";
     return 0;
 }

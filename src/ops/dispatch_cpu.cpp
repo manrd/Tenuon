@@ -3,6 +3,7 @@
 
 #include "tenuon/interact/vec_ops.cuh"
 #include "tenuon/ops/biot_savart_avx2.hpp"
+#include "tenuon/ops/biot_savart_loop_avx2.hpp"
 #include "tenuon/ops/laplace_polygon_avx2.hpp"
 #include "tenuon/ops/matrix_layout_avx2.hpp"
 
@@ -546,5 +547,109 @@ template void launch_matrix_add_layout_cpu<float>(
 template void launch_matrix_add_layout_cpu<double>(
     tenuon::core::MatrixView<const double>, tenuon::core::MatrixView<const double>,
     tenuon::core::MatrixView<double>, int);
+
+template <typename Real>
+void launch_biot_savart_closed_loop_eval_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::Vec3AoS<Real> out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::biot_savart_closed_loop_eval_cpu_avx2(targets, loops, out, num_threads);
+            return;
+        }
+    }
+    biot_savart_closed_loop_eval_cpu<Real>(targets, loops, out, num_threads);
+}
+
+template <typename Real>
+void launch_biot_savart_closed_loop_matrix_cpu(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::MatrixView<Real> out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::biot_savart_closed_loop_matrix_cpu_avx2(targets, loops, out, num_threads);
+            return;
+        }
+    }
+    biot_savart_closed_loop_matrix_cpu<Real>(targets, loops, out, num_threads);
+}
+
+template <typename Real>
+void launch_biot_savart_closed_loop_tensor_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::biot_savart_closed_loop_tensor_cpu_avx2(targets, loops, out, num_threads);
+            return;
+        }
+    }
+    biot_savart_closed_loop_tensor_cpu<Real>(targets, loops, out, num_threads);
+}
+
+template <typename Real>
+void launch_biot_savart_polyline_diff_eval_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::biot_savart_polyline_diff_eval_cpu_avx2(targets, src, target_core, out, num_threads);
+            return;
+        }
+    }
+    biot_savart_polyline_diff_eval_cpu<Real>(targets, src, target_core, out, num_threads);
+}
+
+template <typename Real>
+void launch_biot_savart_polyline_diff_tensor_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    Real* out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::biot_savart_polyline_diff_tensor_cpu_avx2(targets, src, target_core, out, num_threads);
+            return;
+        }
+    }
+    biot_savart_polyline_diff_tensor_cpu<Real>(targets, src, target_core, out, num_threads);
+}
+
+template void launch_biot_savart_closed_loop_eval_cpu<float>(
+    tenuon::core::ConstVec3AoS<float>, ClosedLoopView<float>, tenuon::core::Vec3AoS<float>, int);
+template void launch_biot_savart_closed_loop_eval_cpu<double>(
+    tenuon::core::ConstVec3AoS<double>, ClosedLoopView<double>, tenuon::core::Vec3AoS<double>, int);
+
+template void launch_biot_savart_closed_loop_matrix_cpu<float>(
+    OrientedTargetView<float>, ClosedLoopView<float>, tenuon::core::MatrixView<float>, int);
+template void launch_biot_savart_closed_loop_matrix_cpu<double>(
+    OrientedTargetView<double>, ClosedLoopView<double>, tenuon::core::MatrixView<double>, int);
+
+template void launch_biot_savart_closed_loop_tensor_cpu<float>(
+    tenuon::core::ConstVec3AoS<float>, ClosedLoopView<float>, float*, int);
+template void launch_biot_savart_closed_loop_tensor_cpu<double>(
+    tenuon::core::ConstVec3AoS<double>, ClosedLoopView<double>, double*, int);
+
+template void launch_biot_savart_polyline_diff_eval_cpu<float>(
+    tenuon::core::ConstVec3AoS<float>, PolylineDiffView<float>, TargetCoreView<float>,
+    tenuon::core::Vec3AoS<float>, int);
+template void launch_biot_savart_polyline_diff_eval_cpu<double>(
+    tenuon::core::ConstVec3AoS<double>, PolylineDiffView<double>, TargetCoreView<double>,
+    tenuon::core::Vec3AoS<double>, int);
+
+template void launch_biot_savart_polyline_diff_tensor_cpu<float>(
+    tenuon::core::ConstVec3AoS<float>, PolylineDiffView<float>, TargetCoreView<float>, float*, int);
+template void launch_biot_savart_polyline_diff_tensor_cpu<double>(
+    tenuon::core::ConstVec3AoS<double>, PolylineDiffView<double>, TargetCoreView<double>, double*, int);
 
 }  // namespace tenuon::ops

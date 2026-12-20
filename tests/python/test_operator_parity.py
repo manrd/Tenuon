@@ -506,11 +506,26 @@ ev = ops.biot_savart_open_polyline_eval(targets, verts, ray_dir=ray_dir, strengt
 mat = ops.biot_savart_open_polyline_matrix(targets, normals, verts, ray_dir=ray_dir, rc2=rc2)
 ten = ops.biot_savart_open_polyline_tensor(targets, verts, ray_dir=ray_dir, rc2=rc2)
 
+lc = rng.uniform(-2.0, 2.0, size=(25, 4, 3))
+lw = rng.normal(size=25)
+lrc2 = rng.uniform(1e-4, 1e-2, size=25)
+cl_ev = ops.biot_savart_closed_loop_eval(targets, lc, weight=lw, rc2=lrc2)
+cl_mat = ops.biot_savart_closed_loop_matrix(targets, normals, lc, rc2=lrc2)
+cl_ten = ops.biot_savart_closed_loop_tensor(targets, lc, rc2=lrc2)
+pp = rng.uniform(-2.0, 2.0, size=(6, 4, 3))
+pidx = np.array([0, 1, 2, 3, 4, 5, 0, 2], dtype=np.int64)
+pdir = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+pw = rng.normal(size=8)
+prc2 = rng.uniform(1e-4, 1e-2, size=8)
+pd_ev = ops.biot_savart_polyline_diff_eval(targets, pp, pidx, pdir, weight=pw, rc2=prc2)
+pd_ten = ops.biot_savart_polyline_diff_tensor(targets, pp, pidx, pdir, rc2=prc2)
+
 np.savez(
     sys.argv[1],
     avx2=np.array([int(tenuon.cpu_has_avx2())]),
     md=md, ms=ms, mv=mv, pd=pd, pr=pr, dsets=dsets, vs=vs, vd=vd, mc=mc, ma=ma,
-    ev=ev, mat=mat, ten=ten,
+    ev=ev, mat=mat, ten=ten, cl_ev=cl_ev, cl_mat=cl_mat, cl_ten=cl_ten,
+    pd_ev=pd_ev, pd_ten=pd_ten,
 )
 """
     import tempfile
@@ -528,7 +543,10 @@ np.savez(
         with np.load(f_avx) as a, np.load(f_scl) as s:
             assert int(a["avx2"][0]) == 1
             assert int(s["avx2"][0]) == 0
-            for key in ("md", "ms", "mv", "pd", "pr", "dsets", "vs", "vd", "mc", "ma", "ev", "mat", "ten"):
+            for key in (
+                "md", "ms", "mv", "pd", "pr", "dsets", "vs", "vd", "mc", "ma",
+                "ev", "mat", "ten", "cl_ev", "cl_mat", "cl_ten", "pd_ev", "pd_ten",
+            ):
                 assert np.allclose(a[key], s[key], rtol=1e-13, atol=1e-14), f"mismatch on {key}"
 
 

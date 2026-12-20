@@ -91,6 +91,7 @@ set(TENUON_DENSE_LU_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dense_lu.cu")
 set(TENUON_OPS_CPU_SOURCES
     src/ops/dispatch_cpu.cpp
     src/ops/biot_savart_avx2.cpp
+    src/ops/biot_savart_loop_avx2.cpp
     src/ops/laplace_polygon_avx2.cpp
     src/ops/matrix_layout_avx2.cpp
 )
@@ -105,6 +106,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
     if(MSVC)
         set_source_files_properties(
             src/ops/biot_savart_avx2.cpp
+            src/ops/biot_savart_loop_avx2.cpp
             src/ops/laplace_polygon_avx2.cpp
             src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
@@ -112,6 +114,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
     else()
         set_source_files_properties(
             src/ops/biot_savart_avx2.cpp
+            src/ops/biot_savart_loop_avx2.cpp
             src/ops/laplace_polygon_avx2.cpp
             src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off"

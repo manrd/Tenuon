@@ -1,0 +1,759 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
+#pragma once
+
+// Domain-neutral Biot-Savart operators for closed 4-corner piecewise-linear loops
+// (with optional intermediate side-edge polyline nodes) and curved polyline minus
+// semi-infinite ray difference paths.
+//
+// References:
+// - J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd ed., Cambridge University
+//   Press, 2001, chapters 10 and 12 (Biot-Savart law for closed segment loops).
+// - M. P. Scully, ASRL TR 178-1, MIT, 1975 (finite-filament core regularization).
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+
+#include "tenuon/core/config.hpp"
+#include "tenuon/core/cpu_pool.hpp"
+#include "tenuon/core/math_types.hpp"
+#include "tenuon/core/stream.hpp"
+#include "tenuon/core/views.hpp"
+#include "tenuon/ops/biot_savart.cuh"
+
+namespace tenuon::ops {
+
+/// View over closed 4-corner piecewise-linear loops with optional bent side polylines.
+/// Each loop j has corners (c0, c1, c2, c3) ordered cyclically:
+/// c0 -> c1 -> (optional side_nodes[j, 0, 0..cnt_r-1]) -> c2 -> c3
+///     -> (optional side_nodes[j, 1, 0..cnt_l-1]) -> c0.
+template <typename Real>
+struct ClosedLoopView {
+    const Real* TENUON_RESTRICT corners = nullptr;            // (N_s, 4, 3)
+    const Real* TENUON_RESTRICT side_nodes = nullptr;         // (N_s, 2, K, 3) or nullptr
+    const std::int64_t* TENUON_RESTRICT side_counts = nullptr;  // (N_s, 2) or nullptr
+    tenuon::core::Index max_side_nodes = 0;
+    const Real* TENUON_RESTRICT weight = nullptr;             // (N_s,) or nullptr
+    const Real* TENUON_RESTRICT rc2 = nullptr;                // (N_s,), (rc2_cols,), or (N_t, stride)
+    Real scalar_rc2 = Real(0);
+    bool rc2_is_2d = false;
+    tenuon::core::Index size = 0;
+    tenuon::core::Index rc2_cols = 0;
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool has_side_nodes() const noexcept {
+        return (side_nodes != nullptr) && (side_counts != nullptr) && (max_side_nodes > 0);
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real load_rc2(
+        tenuon::core::Index i, tenuon::core::Index j) const noexcept {
+        if (rc2 == nullptr) {
+            return scalar_rc2;
+        }
+        const tenuon::core::Index stride = (rc2_cols > 0) ? rc2_cols : size;
+        const tenuon::core::Index jc = (rc2_cols > 0) ? (j % rc2_cols) : j;
+        if (rc2_is_2d) {
+            return rc2[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) +
+                       static_cast<std::size_t>(jc)];
+        }
+        return rc2[jc];
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real load_weight(
+        tenuon::core::Index j) const noexcept {
+        return (weight != nullptr) ? weight[j] : Real(1);
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> load_corner(
+        tenuon::core::Index j, int c) const noexcept {
+        const std::size_t off =
+            (static_cast<std::size_t>(j) * 4U + static_cast<std::size_t>(c)) * 3U;
+        return {corners[off], corners[off + 1U], corners[off + 2U]};
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> load_side_node(
+        tenuon::core::Index j, int side, tenuon::core::Index k) const noexcept {
+        const std::size_t off =
+            ((static_cast<std::size_t>(j) * 2U + static_cast<std::size_t>(side)) *
+                 static_cast<std::size_t>(max_side_nodes) +
+             static_cast<std::size_t>(k)) *
+            3U;
+        return {side_nodes[off], side_nodes[off + 1U], side_nodes[off + 2U]};
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Index load_side_count(
+        tenuon::core::Index j, int side) const noexcept {
+        return static_cast<tenuon::core::Index>(
+            side_counts[static_cast<std::size_t>(j) * 2U + static_cast<std::size_t>(side)]);
+    }
+};
+
+/// View over indexed curved polylines minus reference outgoing semi-infinite rays.
+/// Entry j evaluates: -ray(w[0], direction) + sum seg(w[k], w[k+1]) + ray(w[L-1], direction).
+template <typename Real>
+struct PolylineDiffView {
+    const Real* TENUON_RESTRICT paths = nullptr;                  // (N_p, L, 3)
+    tenuon::core::Index n_paths = 0;
+    tenuon::core::Index n_nodes = 0;
+    const std::int32_t* TENUON_RESTRICT path_index = nullptr;     // (N_e,) int32 or nullptr
+    const std::int64_t* TENUON_RESTRICT path_index_i64 = nullptr;  // (N_e,) int64 or nullptr
+    tenuon::core::Vec3<Real> direction{};
+    const Real* TENUON_RESTRICT weight = nullptr;                 // (N_e,) or nullptr
+    const Real* TENUON_RESTRICT rc2 = nullptr;                    // (N_e,) or nullptr
+    Real scalar_rc2 = Real(0);
+    const std::int32_t* TENUON_RESTRICT src_group = nullptr;      // (N_e,) int32 or nullptr
+    const std::int64_t* TENUON_RESTRICT src_group_i64 = nullptr;  // (N_e,) int64 or nullptr
+    tenuon::core::Index size = 0;
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Index load_path_index(
+        tenuon::core::Index j) const noexcept {
+        return (path_index != nullptr)
+            ? static_cast<tenuon::core::Index>(path_index[j])
+            : static_cast<tenuon::core::Index>(path_index_i64[j]);
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool has_src_group() const noexcept {
+        return (src_group != nullptr) || (src_group_i64 != nullptr);
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::int64_t load_src_group(
+        tenuon::core::Index j) const noexcept {
+        return (src_group != nullptr)
+            ? static_cast<std::int64_t>(src_group[j])
+            : src_group_i64[j];
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real load_rc2(
+        tenuon::core::Index j) const noexcept {
+        return (rc2 != nullptr) ? rc2[j] : scalar_rc2;
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real load_weight(
+        tenuon::core::Index j) const noexcept {
+        return (weight != nullptr) ? weight[j] : Real(1);
+    }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> load_node(
+        tenuon::core::Index p, tenuon::core::Index k) const noexcept {
+        const std::size_t off =
+            (static_cast<std::size_t>(p) * static_cast<std::size_t>(n_nodes) +
+             static_cast<std::size_t>(k)) *
+            3U;
+        return {paths[off], paths[off + 1U], paths[off + 2U]};
+    }
+};
+
+namespace detail {
+
+/// Evaluate one FiniteScully finite segment given precomputed displacements and norms.
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_seg_scully_precomp(
+    const tenuon::core::Vec3<Real>& r1,
+    const tenuon::core::Vec3<Real>& r2,
+    const tenuon::core::Vec3<Real>& r0,
+    Real n1,
+    Real n2,
+    Real rc2) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+    if (r0.x == Real(0) && r0.y == Real(0) && r0.z == Real(0)) {
+        return V3::zero();
+    }
+    const Real eps = M::eps_floor();
+    const V3 c = tenuon::core::cross(r1, r2);
+    const Real d01 = tenuon::core::dot(r0, r1);
+    const Real d02 = tenuon::core::dot(r0, r2);
+    Real k = Real(0);
+    if (d01 < Real(0) || d02 > Real(0)) {
+        const Real d1 = tenuon::core::dot(r1, r1) + eps;
+        const Real d2 = tenuon::core::dot(r2, r2) + eps;
+        const Real dd = (d01 < Real(0)) ? d1 : d2;
+        const Real nn = n1 * n2;
+        const Real e = nn + tenuon::core::dot(r1, r2);
+        if (e > eps) {
+            k = M::inv_4pi() * ((n1 + n2) / (nn * e)) * (dd / (dd + rc2));
+        }
+    } else {
+        const Real cr2 = tenuon::core::dot(c, c);
+        const Real r0_sq = tenuon::core::dot(r0, r0);
+        const Real denom = cr2 + rc2 * r0_sq;
+        const Real nn = n1 * n2;
+        if (denom > eps && nn > eps) {
+            const Real dt = tenuon::core::dot(r1, r2);
+            const Real proj = (dt >= Real(0))
+                ? ((n1 + n2) * cr2 / (nn * M::max(nn + dt, eps)))
+                : ((n1 + n2) * (nn - dt) / nn);
+            k = M::inv_4pi() * (proj / denom);
+        }
+    }
+    return c * k;
+}
+
+/// Evaluate one FiniteScully semi-infinite ray given precomputed displacement and norm.
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_ray_scully_precomp(
+    const tenuon::core::Vec3<Real>& r,
+    Real rn,
+    const tenuon::core::Vec3<Real>& d,
+    Real rc2) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+    const Real eps = M::eps_floor();
+    const V3 c = tenuon::core::cross(d, r);
+    const Real dr = tenuon::core::dot(d, r);
+    if (dr < Real(0)) {
+        const Real r2 = tenuon::core::dot(r, r) + eps;
+        const Real denom = rn * M::max(rn - dr, eps);
+        const Real k = (denom > eps) ? (M::inv_4pi() * (r2 / (r2 + rc2)) / denom) : Real(0);
+        return c * k;
+    }
+    const Real cr2 = tenuon::core::dot(c, c);
+    const Real denom = cr2 + rc2;
+    if (denom <= eps) {
+        return V3::zero();
+    }
+    const Real k = M::inv_4pi() * (Real(1) + dr / rn) / denom;
+    return c * k;
+}
+
+/// Evaluate unit-weight Biot-Savart velocity of one closed loop j at target xp.
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_closed_loop_unit(
+    const tenuon::core::Vec3<Real>& xp,
+    const ClosedLoopView<Real>& loops,
+    tenuon::core::Index j,
+    Real rc2) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+    const Real eps = M::eps_floor();
+
+    const V3 c0 = loops.load_corner(j, 0);
+    const V3 c1 = loops.load_corner(j, 1);
+    const V3 c2 = loops.load_corner(j, 2);
+    const V3 c3 = loops.load_corner(j, 3);
+
+    const V3 r0 = xp - c0;
+    const V3 r1 = xp - c1;
+    const V3 r2 = xp - c2;
+    const V3 r3 = xp - c3;
+
+    const Real n0 = M::sqrt(tenuon::core::dot(r0, r0) + eps);
+    const Real n1 = M::sqrt(tenuon::core::dot(r1, r1) + eps);
+    const Real n2 = M::sqrt(tenuon::core::dot(r2, r2) + eps);
+    const Real n3 = M::sqrt(tenuon::core::dot(r3, r3) + eps);
+
+    // Leading edge: c0 -> c1.
+    V3 v = eval_seg_scully_precomp(r0, r1, c1 - c0, n0, n1, rc2);
+
+    const bool has_sides = loops.has_side_nodes();
+    const tenuon::core::Index cnt_r = has_sides ? loops.load_side_count(j, 0) : 0;
+    const tenuon::core::Index cnt_l = has_sides ? loops.load_side_count(j, 1) : 0;
+
+    // Right side edge: c1 -> side_nodes[0, 0..cnt_r-1] -> c2.
+    if (cnt_r == 0) {
+        v += eval_seg_scully_precomp(r1, r2, c2 - c1, n1, n2, rc2);
+    } else {
+        V3 a = c1;
+        V3 ra = r1;
+        Real na = n1;
+        for (tenuon::core::Index k = 0; k < cnt_r; ++k) {
+            const V3 b = loops.load_side_node(j, 0, k);
+            const V3 rb = xp - b;
+            const Real nb = M::sqrt(tenuon::core::dot(rb, rb) + eps);
+            v += eval_seg_scully_precomp(ra, rb, b - a, na, nb, rc2);
+            a = b;
+            ra = rb;
+            na = nb;
+        }
+        v += eval_seg_scully_precomp(ra, r2, c2 - a, na, n2, rc2);
+    }
+
+    // Trailing edge: c2 -> c3.
+    v += eval_seg_scully_precomp(r2, r3, c3 - c2, n2, n3, rc2);
+
+    // Left side edge: c3 -> side_nodes[1, 0..cnt_l-1] -> c0.
+    if (cnt_l == 0) {
+        v += eval_seg_scully_precomp(r3, r0, c0 - c3, n3, n0, rc2);
+    } else {
+        V3 a = c3;
+        V3 ra = r3;
+        Real na = n3;
+        for (tenuon::core::Index k = 0; k < cnt_l; ++k) {
+            const V3 b = loops.load_side_node(j, 1, k);
+            const V3 rb = xp - b;
+            const Real nb = M::sqrt(tenuon::core::dot(rb, rb) + eps);
+            v += eval_seg_scully_precomp(ra, rb, b - a, na, nb, rc2);
+            a = b;
+            ra = rb;
+            na = nb;
+        }
+        v += eval_seg_scully_precomp(ra, r0, c0 - a, na, n0, rc2);
+    }
+    return v;
+}
+
+/// Evaluate unit-weight polyline-minus-ray difference for entry j at target xp.
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_polyline_diff_unit(
+    const tenuon::core::Vec3<Real>& xp,
+    const PolylineDiffView<Real>& src,
+    tenuon::core::Index j,
+    Real rc2) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+    const Real eps = M::eps_floor();
+    const tenuon::core::Index p = src.load_path_index(j);
+    const tenuon::core::Index nn = src.n_nodes;
+    if (nn <= 0) {
+        return V3::zero();
+    }
+    V3 a = src.load_node(p, 0);
+    V3 ra = xp - a;
+    Real na = M::sqrt(tenuon::core::dot(ra, ra) + eps);
+    V3 v = eval_ray_scully_precomp(ra, na, src.direction, rc2) * Real(-1);
+    for (tenuon::core::Index k = 1; k < nn; ++k) {
+        const V3 b = src.load_node(p, k);
+        const V3 rb = xp - b;
+        const Real nb = M::sqrt(tenuon::core::dot(rb, rb) + eps);
+        v += eval_seg_scully_precomp(ra, rb, b - a, na, nb, rc2);
+        a = b;
+        ra = rb;
+        na = nb;
+    }
+    v += eval_ray_scully_precomp(ra, na, src.direction, rc2);
+    return v;
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
+// CPU reference implementations (scalar)
+// ---------------------------------------------------------------------------
+
+template <typename Real>
+void biot_savart_closed_loop_eval_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::Vec3AoS<Real> out,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = loops.size;
+    if (nt <= 0) {
+        return;
+    }
+    if (ns <= 0) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            out.store(i, tenuon::core::Vec3<Real>::zero());
+        }
+        return;
+    }
+    const bool run_par =
+        (num_threads != 1) && (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns) >= 1024);
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        tenuon::core::Vec3<Real> acc = tenuon::core::Vec3<Real>::zero();
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            const Real rc2 = loops.load_rc2(i, j);
+            const Real w = loops.load_weight(j);
+            acc += detail::eval_closed_loop_unit(xp, loops, j, rc2) * w;
+        }
+        out.store(i, acc);
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
+template <typename Real>
+void biot_savart_closed_loop_matrix_cpu(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::MatrixView<Real> out,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = loops.size;
+    if (nt <= 0 || ns <= 0) {
+        return;
+    }
+    const bool run_par =
+        (num_threads != 1) && (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns) >= 1024);
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto tgt = targets.load(i);
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            const Real rc2 = loops.load_rc2(i, j);
+            const auto v = detail::eval_closed_loop_unit(tgt.pos, loops, j, rc2);
+            out.at(i, j) = tenuon::core::dot(v, tgt.normal);
+        }
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
+template <typename Real>
+void biot_savart_closed_loop_tensor_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* TENUON_RESTRICT out,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = loops.size;
+    if (nt <= 0 || ns <= 0) {
+        return;
+    }
+    const std::size_t row_stride = static_cast<std::size_t>(ns) * 3U;
+    const bool run_par =
+        (num_threads != 1) && (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns) >= 1024);
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        Real* row = out + static_cast<std::size_t>(i) * row_stride;
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            const Real rc2 = loops.load_rc2(i, j);
+            const auto v = detail::eval_closed_loop_unit(xp, loops, j, rc2);
+            const std::size_t off = static_cast<std::size_t>(j) * 3U;
+            row[off + 0U] = v.x;
+            row[off + 1U] = v.y;
+            row[off + 2U] = v.z;
+        }
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
+template <typename Real>
+void biot_savart_polyline_diff_eval_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ne = src.size;
+    if (nt <= 0) {
+        return;
+    }
+    if (ne <= 0 || src.n_nodes <= 0) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            out.store(i, tenuon::core::Vec3<Real>::zero());
+        }
+        return;
+    }
+    const bool use_cross = target_core.use_cross_group && src.has_src_group() &&
+                           (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
+                           (target_core.target_rc2 != nullptr);
+    const bool run_par =
+        (num_threads != 1) && (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ne) >= 256);
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        const std::int64_t tg = use_cross
+            ? ((target_core.target_group != nullptr)
+                   ? static_cast<std::int64_t>(target_core.target_group[i])
+                   : target_core.target_group_i64[i])
+            : 0;
+        const Real extra = use_cross ? target_core.target_rc2[i] : Real(0);
+        tenuon::core::Vec3<Real> acc = tenuon::core::Vec3<Real>::zero();
+        for (tenuon::core::Index j = 0; j < ne; ++j) {
+            Real rc2 = src.load_rc2(j);
+            if (use_cross && tg != src.load_src_group(j)) {
+                rc2 += extra;
+            }
+            acc += detail::eval_polyline_diff_unit(xp, src, j, rc2) * src.load_weight(j);
+        }
+        out.store(i, acc);
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
+template <typename Real>
+void biot_savart_polyline_diff_tensor_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ne = src.size;
+    if (nt <= 0 || ne <= 0) {
+        return;
+    }
+    const bool use_cross = target_core.use_cross_group && src.has_src_group() &&
+                           (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
+                           (target_core.target_rc2 != nullptr);
+    const std::size_t row_stride = static_cast<std::size_t>(ne) * 3U;
+    const bool run_par =
+        (num_threads != 1) && (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ne) >= 256);
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        const std::int64_t tg = use_cross
+            ? ((target_core.target_group != nullptr)
+                   ? static_cast<std::int64_t>(target_core.target_group[i])
+                   : target_core.target_group_i64[i])
+            : 0;
+        const Real extra = use_cross ? target_core.target_rc2[i] : Real(0);
+        Real* row = out + static_cast<std::size_t>(i) * row_stride;
+        for (tenuon::core::Index j = 0; j < ne; ++j) {
+            Real rc2 = src.load_rc2(j);
+            if (use_cross && tg != src.load_src_group(j)) {
+                rc2 += extra;
+            }
+            const auto v = detail::eval_polyline_diff_unit(xp, src, j, rc2);
+            const std::size_t off = static_cast<std::size_t>(j) * 3U;
+            row[off + 0U] = v.x;
+            row[off + 1U] = v.y;
+            row[off + 2U] = v.z;
+        }
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
+#if TENUON_CUDA_DEVICE_COMPILATION
+namespace detail {
+
+template <typename Real, int BLOCK = 128>
+__global__ void biot_savart_closed_loop_eval_kernel(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::Vec3AoS<Real> out) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK + threadIdx.x;
+    if (i >= targets.size) {
+        return;
+    }
+    const auto xp = targets.load(i);
+    tenuon::core::Vec3<Real> acc = tenuon::core::Vec3<Real>::zero();
+    for (tenuon::core::Index j = 0; j < loops.size; ++j) {
+        const Real rc2 = loops.load_rc2(i, j);
+        const Real w = loops.load_weight(j);
+        acc += eval_closed_loop_unit(xp, loops, j, rc2) * w;
+    }
+    out.store(i, acc);
+}
+
+template <typename Real, int BLOCK = 128>
+__global__ void biot_savart_closed_loop_matrix_kernel(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::MatrixView<Real> out) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK + threadIdx.x;
+    if (i >= targets.size) {
+        return;
+    }
+    const auto tgt = targets.load(i);
+    for (tenuon::core::Index j = 0; j < loops.size; ++j) {
+        const Real rc2 = loops.load_rc2(i, j);
+        const auto v = eval_closed_loop_unit(tgt.pos, loops, j, rc2);
+        out.at(i, j) = tenuon::core::dot(v, tgt.normal);
+    }
+}
+
+template <typename Real, int BLOCK = 128>
+__global__ void biot_savart_closed_loop_tensor_kernel(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* TENUON_RESTRICT out) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK + threadIdx.x;
+    if (i >= targets.size) {
+        return;
+    }
+    const auto xp = targets.load(i);
+    Real* row = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(loops.size) * 3U;
+    for (tenuon::core::Index j = 0; j < loops.size; ++j) {
+        const Real rc2 = loops.load_rc2(i, j);
+        const auto v = eval_closed_loop_unit(xp, loops, j, rc2);
+        const std::size_t off = static_cast<std::size_t>(j) * 3U;
+        row[off + 0U] = v.x;
+        row[off + 1U] = v.y;
+        row[off + 2U] = v.z;
+    }
+}
+
+template <typename Real, int BLOCK = 128>
+__global__ void biot_savart_polyline_diff_eval_kernel(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK + threadIdx.x;
+    if (i >= targets.size) {
+        return;
+    }
+    const auto xp = targets.load(i);
+    const bool use_cross = target_core.use_cross_group && src.has_src_group() &&
+                           (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
+                           (target_core.target_rc2 != nullptr);
+    const std::int64_t tg = use_cross
+        ? ((target_core.target_group != nullptr)
+               ? static_cast<std::int64_t>(target_core.target_group[i])
+               : target_core.target_group_i64[i])
+        : 0;
+    const Real extra = use_cross ? target_core.target_rc2[i] : Real(0);
+    tenuon::core::Vec3<Real> acc = tenuon::core::Vec3<Real>::zero();
+    for (tenuon::core::Index j = 0; j < src.size; ++j) {
+        Real rc2 = src.load_rc2(j);
+        if (use_cross && tg != src.load_src_group(j)) {
+            rc2 += extra;
+        }
+        acc += eval_polyline_diff_unit(xp, src, j, rc2) * src.load_weight(j);
+    }
+    out.store(i, acc);
+}
+
+template <typename Real, int BLOCK = 128>
+__global__ void biot_savart_polyline_diff_tensor_kernel(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK + threadIdx.x;
+    if (i >= targets.size) {
+        return;
+    }
+    const auto xp = targets.load(i);
+    const bool use_cross = target_core.use_cross_group && src.has_src_group() &&
+                           (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
+                           (target_core.target_rc2 != nullptr);
+    const std::int64_t tg = use_cross
+        ? ((target_core.target_group != nullptr)
+               ? static_cast<std::int64_t>(target_core.target_group[i])
+               : target_core.target_group_i64[i])
+        : 0;
+    const Real extra = use_cross ? target_core.target_rc2[i] : Real(0);
+    Real* row = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(src.size) * 3U;
+    for (tenuon::core::Index j = 0; j < src.size; ++j) {
+        Real rc2 = src.load_rc2(j);
+        if (use_cross && tg != src.load_src_group(j)) {
+            rc2 += extra;
+        }
+        const auto v = eval_polyline_diff_unit(xp, src, j, rc2);
+        const std::size_t off = static_cast<std::size_t>(j) * 3U;
+        row[off + 0U] = v.x;
+        row[off + 1U] = v.y;
+        row[off + 2U] = v.z;
+    }
+}
+
+}  // namespace detail
+
+template <typename Real>
+void biot_savart_closed_loop_eval_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::Vec3AoS<Real> out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_closed_loop_eval_cuda");
+    if (targets.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::biot_savart_closed_loop_eval_kernel<Real, kBlock>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename Real>
+void biot_savart_closed_loop_matrix_cuda(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::MatrixView<Real> out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_closed_loop_matrix_cuda");
+    if (targets.size <= 0 || loops.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::biot_savart_closed_loop_matrix_kernel<Real, kBlock>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename Real>
+void biot_savart_closed_loop_tensor_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* TENUON_RESTRICT out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_closed_loop_tensor_cuda");
+    if (targets.size <= 0 || loops.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::biot_savart_closed_loop_tensor_kernel<Real, kBlock>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename Real>
+void biot_savart_polyline_diff_eval_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_polyline_diff_eval_cuda");
+    if (targets.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::biot_savart_polyline_diff_eval_kernel<Real, kBlock>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(targets, src, target_core, out);
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename Real>
+void biot_savart_polyline_diff_tensor_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_polyline_diff_tensor_cuda");
+    if (targets.size <= 0 || src.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::biot_savart_polyline_diff_tensor_kernel<Real, kBlock>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(targets, src, target_core, out);
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
+}  // namespace tenuon::ops

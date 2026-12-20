@@ -6,6 +6,7 @@
 #include "tenuon/core/stream.hpp"
 #include "tenuon/core/views.hpp"
 #include "tenuon/ops/biot_savart.cuh"
+#include "tenuon/ops/biot_savart_loop.cuh"
 #include "tenuon/ops/laplace_polygon.cuh"
 #include "tenuon/ops/matrix_layout.cuh"
 
@@ -219,6 +220,43 @@ void launch_matrix_add_layout_cpu(
     tenuon::core::MatrixView<Real> dst,
     int num_threads = 0);
 
+template <typename Real>
+void launch_biot_savart_closed_loop_eval_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::Vec3AoS<Real> out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_closed_loop_matrix_cpu(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::MatrixView<Real> out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_closed_loop_tensor_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_polyline_diff_eval_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_polyline_diff_tensor_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    Real* out,
+    int num_threads = 0);
+
 #if TENUON_CUDA_ENABLED
 // ---------------------------------------------------------------------------
 // Biot-Savart and vec_ops CUDA entry points
@@ -429,6 +467,43 @@ void launch_matrix_add_layout_cuda(
     tenuon::core::MatrixView<const Real> a,
     tenuon::core::MatrixView<const Real> b,
     tenuon::core::MatrixView<Real> dst,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_closed_loop_eval_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::Vec3AoS<Real> out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_closed_loop_matrix_cuda(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    tenuon::core::MatrixView<Real> out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_closed_loop_tensor_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_polyline_diff_eval_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_polyline_diff_tensor_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    PolylineDiffView<Real> src,
+    TargetCoreView<Real> target_core,
+    Real* out,
     const tenuon::core::Stream& stream);
 #endif
 

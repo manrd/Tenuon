@@ -415,3 +415,96 @@ def test_open_polyline_tuple_vertices_and_int64_indices():
                 target_rc2=tg_rc2, use_cross_group=True,
             )
         assert np.array_equal(got, ref), f"Mismatch in {fn_name} for tuple vertices + int64"
+
+
+def test_closed_loop_and_polyline_diff_parity():
+    rng = np.random.default_rng(404)
+    nt, ns, k_max = 27, 21, 2
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    normals = rng.normal(size=(nt, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    corners = np.empty((ns, 4, 3), dtype=np.float64)
+    for j in range(ns):
+        c = rng.uniform(-1.5, 1.5, size=3)
+        corners[j] = [c, c + [0.4, 0.03, 0.0], c + [0.35, 0.45, 0.04], c + [-0.02, 0.42, 0.03]]
+    side_nodes = np.zeros((ns, 2, k_max, 3), dtype=np.float64)
+    side_counts = np.zeros((ns, 2), dtype=np.int64)
+    side_counts[1::3, 0] = 2
+    side_counts[1::3, 1] = 1
+    side_nodes[1::3, 0, 0] = corners[1::3, 1] + np.array([0.05, 0.15, 0.04])
+    side_nodes[1::3, 0, 1] = corners[1::3, 1] + np.array([0.02, 0.30, -0.02])
+    side_nodes[1::3, 1, 0] = corners[1::3, 3] + np.array([-0.04, -0.18, 0.03])
+    weight = rng.normal(size=ns)
+    rc2_1d = rng.uniform(1e-4, 1e-2, size=ns)
+    rc2_2d = rng.uniform(1e-4, 1e-2, size=(nt, ns))
+
+    for rc2 in (0.002, rc2_1d, rc2_2d):
+        ev = ops.biot_savart_closed_loop_eval(
+            targets, corners, side_nodes=side_nodes, side_counts=side_counts, weight=weight, rc2=rc2
+        )
+        mat = ops.biot_savart_closed_loop_matrix(
+            targets, normals, corners, side_nodes=side_nodes, side_counts=side_counts, rc2=rc2
+        )
+        tens = ops.biot_savart_closed_loop_tensor(
+            targets, corners, side_nodes=side_nodes, side_counts=side_counts, rc2=rc2
+        )
+        assert np.allclose(ev, np.einsum("ijk,j->ik", tens, weight), rtol=1e-12, atol=1e-13)
+        assert np.allclose(mat, np.einsum("ijk,ik->ij", tens, normals), rtol=1e-12, atol=1e-13)
+
+    # Check parity against Ventorum vortex_ring if installed.
+    vr = pytest.importorskip("ventorum.aero.vortex_ring")
+    rc = np.sqrt(rc2_1d)
+    for use_bent in (False, True):
+        sn = side_nodes if use_bent else None
+        sc = side_counts if use_bent else None
+        ref_t = vr.ring_velocity(targets, corners, rc, side_nodes=sn, side_counts=sc, backend="numpy")
+        got_t = ops.biot_savart_closed_loop_tensor(targets, corners, side_nodes=sn, side_counts=sc, rc2=rc2_1d)
+        assert np.allclose(got_t, ref_t, rtol=1e-12, atol=1e-13)
+        ref_m = vr.ring_normal_influence(targets, normals, corners, rc, side_nodes=sn, side_counts=sc, backend="numpy")
+        got_m = ops.biot_savart_closed_loop_matrix(
+            targets, normals, corners, side_nodes=sn, side_counts=sc, rc2=rc2_1d
+        )
+        assert np.allclose(got_m, ref_m, rtol=1e-12, atol=1e-13)
+        ref_e = vr._ring_velocity_sum(targets, corners, rc, weight, side_nodes=sn, side_counts=sc, backend="numpy")
+        got_e = ops.biot_savart_closed_loop_eval(
+            targets, corners, side_nodes=sn, side_counts=sc, weight=weight, rc2=rc2_1d
+        )
+        assert np.allclose(got_e, ref_e, rtol=1e-12, atol=1e-13)
+
+    # Curved polyline diff parity against open_polyline and Ventorum _wake_paths._difference.
+    wp = pytest.importorskip("ventorum.aero._wake_paths")
+    paths = rng.uniform(-1.5, 1.5, size=(5, 4, 3))
+    path_idx = np.array([0, 1, 2, 1, 3, 4, 0], dtype=np.int64)
+    direction = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    e_weight = rng.normal(size=path_idx.size)
+    e_rc2 = rng.uniform(1e-4, 1e-2, size=path_idx.size)
+    src_g = np.array([0, 0, 1, 1, 0, 1, 0], dtype=np.int64)
+    tg_g = (np.arange(nt) % 2).astype(np.int64)
+    tg_rc2 = rng.uniform(1e-4, 1e-2, size=nt)
+
+    ref_pd_e = wp._difference(
+        targets, tg_g, tg_rc2, paths, path_idx, src_g, e_rc2, direction, e_weight, False
+    )[:, 0, :]
+    got_pd_e = ops.biot_savart_polyline_diff_eval(
+        targets, paths, path_idx, direction,
+        weight=e_weight, rc2=e_rc2, src_group=src_g, target_group=tg_g,
+        target_rc2=tg_rc2, use_cross_group=True,
+    )
+    assert np.allclose(got_pd_e, ref_pd_e, rtol=1e-12, atol=1e-13)
+
+    ref_pd_t = wp._difference(
+        targets, tg_g, tg_rc2, paths, path_idx, src_g, e_rc2, direction, np.ones(path_idx.size), True
+    )
+    got_pd_t = ops.biot_savart_polyline_diff_tensor(
+        targets, paths, path_idx, direction,
+        rc2=e_rc2, src_group=src_g, target_group=tg_g,
+        target_rc2=tg_rc2, use_cross_group=True,
+    )
+    assert np.allclose(got_pd_t, ref_pd_t, rtol=1e-12, atol=1e-13)
+
+    # Periodic rc2_cols check (C divides N_s).
+    rc2_p = rng.uniform(1e-4, 1e-2, size=(nt, 7))
+    rc2_p_full = np.tile(rc2_p, (1, 3))
+    ev_p = ops.biot_savart_closed_loop_eval(targets, corners, weight=weight, rc2=rc2_p)
+    ev_full = ops.biot_savart_closed_loop_eval(targets, corners, weight=weight, rc2=rc2_p_full)
+    assert np.allclose(ev_p, ev_full, rtol=1e-13, atol=1e-14)

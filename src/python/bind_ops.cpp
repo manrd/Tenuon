@@ -1528,6 +1528,586 @@ void bind_ops(nb::module_& m) {
         nb::arg("regularization") = "finite_scully",
         nb::arg("stream") = nullptr,
         nb::arg("num_threads") = 0);
+
+    // -----------------------------------------------------------------------
+    // Closed 4-corner piecewise-linear Biot-Savart loops (optional bent sides)
+    // -----------------------------------------------------------------------
+    auto validate_closed_loop_inputs =
+        [](const nb::ndarray<nb::ro>& corners,
+           const std::optional<nb::ndarray<nb::ro>>& side_nodes,
+           const std::optional<nb::ndarray<nb::ro>>& side_counts,
+           const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+           tenuon::core::Backend backend,
+           nb::dlpack::dtype dt,
+           tenuon::core::Index nt,
+           tenuon::core::Index& ns,
+           bool& rc2_is_2d,
+           tenuon::core::Index& rc2_cols,
+           tenuon::core::Index& max_side_nodes) {
+            require_c_contiguous(corners, "corners");
+            if (corners.ndim() != 3 || corners.shape(1) != 4 || corners.shape(2) != 3) {
+                throw nb::value_error("corners must have shape (N_s, 4, 3)");
+            }
+            require_matching_backend(backend, corners, "corners");
+            require_matching_dtype(dt, corners, "corners");
+            ns = tenuon::core::checked_index(corners.shape(0), "corners");
+
+            max_side_nodes = 0;
+            if (side_nodes.has_value() != side_counts.has_value()) {
+                throw nb::value_error("side_nodes and side_counts must both be provided or both be None");
+            }
+            if (side_nodes.has_value()) {
+                require_c_contiguous(*side_nodes, "side_nodes");
+                require_c_contiguous(*side_counts, "side_counts");
+                if (side_nodes->ndim() != 4 ||
+                    static_cast<tenuon::core::Index>(side_nodes->shape(0)) != ns ||
+                    side_nodes->shape(1) != 2 || side_nodes->shape(3) != 3) {
+                    throw nb::value_error("side_nodes must have shape (N_s, 2, K, 3)");
+                }
+                if (side_counts->ndim() != 2 ||
+                    static_cast<tenuon::core::Index>(side_counts->shape(0)) != ns ||
+                    side_counts->shape(1) != 2) {
+                    throw nb::value_error("side_counts must have shape (N_s, 2)");
+                }
+                if (!is_int64(side_counts->dtype())) {
+                    throw nb::value_error("side_counts must have dtype int64");
+                }
+                require_matching_backend(backend, *side_nodes, "side_nodes");
+                require_matching_backend(backend, *side_counts, "side_counts");
+                require_matching_dtype(dt, *side_nodes, "side_nodes");
+                max_side_nodes = tenuon::core::checked_index(side_nodes->shape(2), "side_nodes");
+            }
+
+            rc2_is_2d = false;
+            rc2_cols = 0;
+            if (rc2_arr.has_value()) {
+                require_c_contiguous(*rc2_arr, "rc2_arr");
+                require_matching_backend(backend, *rc2_arr, "rc2_arr");
+                require_matching_dtype(dt, *rc2_arr, "rc2_arr");
+                if (rc2_arr->ndim() == 1) {
+                    const auto cols = tenuon::core::checked_index(rc2_arr->shape(0), "rc2_arr");
+                    if (cols <= 0 || (ns > 0 && (ns % cols) != 0)) {
+                        throw nb::value_error("1-D rc2_arr length must be positive and divide N_s");
+                    }
+                    rc2_cols = (cols == ns) ? 0 : cols;
+                } else if (rc2_arr->ndim() == 2) {
+                    const auto rows = tenuon::core::checked_index(rc2_arr->shape(0), "rc2_arr");
+                    const auto cols = tenuon::core::checked_index(rc2_arr->shape(1), "rc2_arr");
+                    if (rows != nt || cols <= 0 || (ns > 0 && (ns % cols) != 0)) {
+                        throw nb::value_error("2-D rc2_arr must have shape (N_t, C) with C dividing N_s");
+                    }
+                    rc2_is_2d = true;
+                    rc2_cols = (cols == ns) ? 0 : cols;
+                } else {
+                    throw nb::value_error("rc2_arr must be 1-D (C,) or 2-D (N_t, C)");
+                }
+            }
+        };
+
+    m.def(
+        "biot_savart_closed_loop_eval_into",
+        [validate_closed_loop_inputs](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& corners,
+            const std::optional<nb::ndarray<nb::ro>>& side_nodes,
+            const std::optional<nb::ndarray<nb::ro>>& side_counts,
+            const std::optional<nb::ndarray<nb::ro>>& weight,
+            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+            double rc2_scalar,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            if (static_cast<tenuon::core::Index>(out.shape(0)) != nt) {
+                throw nb::value_error("out must have shape (N_t, 3)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, out, "out");
+            tenuon::core::Index ns = 0;
+            tenuon::core::Index max_side = 0;
+            tenuon::core::Index rc2_cols = 0;
+            bool rc2_is_2d = false;
+            validate_closed_loop_inputs(
+                corners, side_nodes, side_counts, rc2_arr, backend, dt, nt, ns, rc2_is_2d, rc2_cols, max_side);
+            if (weight.has_value()) {
+                require_1d_len(*weight, ns, "weight");
+                require_matching_backend(backend, *weight, "weight");
+                require_matching_dtype(dt, *weight, "weight");
+            }
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                tenuon::ops::ClosedLoopView<Real> lv{
+                    static_cast<const Real*>(corners.data()),
+                    side_nodes.has_value() ? static_cast<const Real*>(side_nodes->data()) : nullptr,
+                    side_counts.has_value() ? static_cast<const std::int64_t*>(side_counts->data()) : nullptr,
+                    max_side,
+                    weight.has_value() ? static_cast<const Real*>(weight->data()) : nullptr,
+                    rc2_arr.has_value() ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
+                    static_cast<Real>(rc2_scalar),
+                    rc2_is_2d,
+                    ns,
+                    rc2_cols,
+                };
+                tenuon::core::ConstVec3AoS<Real> tv{static_cast<const Real*>(targets.data()), nt};
+                tenuon::core::Vec3AoS<Real> ov{static_cast<Real*>(out.data()), nt};
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_biot_savart_closed_loop_eval_cpu<Real>(tv, lv, ov, num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_closed_loop_eval");
+                    tenuon::ops::launch_biot_savart_closed_loop_eval_cuda<Real>(tv, lv, ov, st);
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) {
+                run.template operator()<double>();
+            } else if (is_float32(dt)) {
+                run.template operator()<float>();
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("corners"),
+        nb::arg("side_nodes") = nb::none(),
+        nb::arg("side_counts") = nb::none(),
+        nb::arg("weight") = nb::none(),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "biot_savart_closed_loop_matrix_into",
+        [validate_closed_loop_inputs](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& normals,
+            const nb::ndarray<nb::ro>& corners,
+            const std::optional<nb::ndarray<nb::ro>>& side_nodes,
+            const std::optional<nb::ndarray<nb::ro>>& side_counts,
+            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+            double rc2_scalar,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(normals, "normals");
+            tenuon::core::validate_num_threads(num_threads);
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            if (static_cast<tenuon::core::Index>(normals.shape(0)) != nt) {
+                throw nb::value_error("normals must have shape (N_t, 3)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, normals, "normals");
+            require_matching_dtype(dt, normals, "normals");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, out, "out");
+            tenuon::core::Index ns = 0;
+            tenuon::core::Index max_side = 0;
+            tenuon::core::Index rc2_cols = 0;
+            bool rc2_is_2d = false;
+            validate_closed_loop_inputs(
+                corners, side_nodes, side_counts, rc2_arr, backend, dt, nt, ns, rc2_is_2d, rc2_cols, max_side);
+            const auto out_layout = require_2d_contiguous_layout(out, "out");
+            if (static_cast<tenuon::core::Index>(out.shape(0)) != nt ||
+                static_cast<tenuon::core::Index>(out.shape(1)) != ns) {
+                throw nb::value_error("out must have shape (N_t, N_s)");
+            }
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                tenuon::ops::ClosedLoopView<Real> lv{
+                    static_cast<const Real*>(corners.data()),
+                    side_nodes.has_value() ? static_cast<const Real*>(side_nodes->data()) : nullptr,
+                    side_counts.has_value() ? static_cast<const std::int64_t*>(side_counts->data()) : nullptr,
+                    max_side,
+                    nullptr,
+                    rc2_arr.has_value() ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
+                    static_cast<Real>(rc2_scalar),
+                    rc2_is_2d,
+                    ns,
+                    rc2_cols,
+                };
+                tenuon::ops::OrientedTargetView<Real> tv{
+                    static_cast<const Real*>(targets.data()),
+                    static_cast<const Real*>(normals.data()),
+                    nt,
+                };
+                auto ov = tenuon::core::MatrixView<Real>::make(
+                    static_cast<Real*>(out.data()), nt, ns, out_layout);
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_biot_savart_closed_loop_matrix_cpu<Real>(tv, lv, ov, num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_closed_loop_matrix");
+                    tenuon::ops::launch_biot_savart_closed_loop_matrix_cuda<Real>(tv, lv, ov, st);
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) {
+                run.template operator()<double>();
+            } else if (is_float32(dt)) {
+                run.template operator()<float>();
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("normals"),
+        nb::arg("corners"),
+        nb::arg("side_nodes") = nb::none(),
+        nb::arg("side_counts") = nb::none(),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "biot_savart_closed_loop_tensor_into",
+        [validate_closed_loop_inputs](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& corners,
+            const std::optional<nb::ndarray<nb::ro>>& side_nodes,
+            const std::optional<nb::ndarray<nb::ro>>& side_counts,
+            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+            double rc2_scalar,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, out, "out");
+            tenuon::core::Index ns = 0;
+            tenuon::core::Index max_side = 0;
+            tenuon::core::Index rc2_cols = 0;
+            bool rc2_is_2d = false;
+            validate_closed_loop_inputs(
+                corners, side_nodes, side_counts, rc2_arr, backend, dt, nt, ns, rc2_is_2d, rc2_cols, max_side);
+            if (out.ndim() != 3 ||
+                static_cast<tenuon::core::Index>(out.shape(0)) != nt ||
+                static_cast<tenuon::core::Index>(out.shape(1)) != ns ||
+                out.shape(2) != 3) {
+                throw nb::value_error("out must have shape (N_t, N_s, 3)");
+            }
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                tenuon::ops::ClosedLoopView<Real> lv{
+                    static_cast<const Real*>(corners.data()),
+                    side_nodes.has_value() ? static_cast<const Real*>(side_nodes->data()) : nullptr,
+                    side_counts.has_value() ? static_cast<const std::int64_t*>(side_counts->data()) : nullptr,
+                    max_side,
+                    nullptr,
+                    rc2_arr.has_value() ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
+                    static_cast<Real>(rc2_scalar),
+                    rc2_is_2d,
+                    ns,
+                    rc2_cols,
+                };
+                tenuon::core::ConstVec3AoS<Real> tv{static_cast<const Real*>(targets.data()), nt};
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_biot_savart_closed_loop_tensor_cpu<Real>(
+                        tv, lv, static_cast<Real*>(out.data()), num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_closed_loop_tensor");
+                    tenuon::ops::launch_biot_savart_closed_loop_tensor_cuda<Real>(
+                        tv, lv, static_cast<Real*>(out.data()), st);
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) {
+                run.template operator()<double>();
+            } else if (is_float32(dt)) {
+                run.template operator()<float>();
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("corners"),
+        nb::arg("side_nodes") = nb::none(),
+        nb::arg("side_counts") = nb::none(),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    // -----------------------------------------------------------------------
+    // Curved polyline minus reference semi-infinite ray difference operators
+    // -----------------------------------------------------------------------
+    auto validate_polyline_diff_inputs =
+        [](const nb::ndarray<nb::ro>& paths,
+           const nb::ndarray<nb::ro>& path_index,
+           const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+           tenuon::core::Backend backend,
+           nb::dlpack::dtype dt,
+           tenuon::core::Index& n_paths,
+           tenuon::core::Index& n_nodes,
+           tenuon::core::Index& ne) {
+            require_c_contiguous(paths, "paths");
+            require_c_contiguous(path_index, "path_index");
+            if (paths.ndim() != 3 || paths.shape(2) != 3) {
+                throw nb::value_error("paths must have shape (N_p, L, 3)");
+            }
+            if (path_index.ndim() != 1 || !(is_int32(path_index.dtype()) || is_int64(path_index.dtype()))) {
+                throw nb::value_error("path_index must be a 1-D int32 or int64 array");
+            }
+            require_matching_backend(backend, paths, "paths");
+            require_matching_backend(backend, path_index, "path_index");
+            require_matching_dtype(dt, paths, "paths");
+            n_paths = tenuon::core::checked_index(paths.shape(0), "paths");
+            n_nodes = tenuon::core::checked_index(paths.shape(1), "paths");
+            ne = tenuon::core::checked_index(path_index.shape(0), "path_index");
+            if (rc2_arr.has_value()) {
+                require_1d_len(*rc2_arr, ne, "rc2_arr");
+                require_matching_backend(backend, *rc2_arr, "rc2_arr");
+                require_matching_dtype(dt, *rc2_arr, "rc2_arr");
+            }
+        };
+
+    m.def(
+        "biot_savart_polyline_diff_eval_into",
+        [validate_polyline_diff_inputs](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& paths,
+            const nb::ndarray<nb::ro>& path_index,
+            std::tuple<double, double, double> direction,
+            const std::optional<nb::ndarray<nb::ro>>& weight,
+            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+            double rc2_scalar,
+            const std::optional<nb::ndarray<nb::ro>>& src_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+            bool use_cross_group,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            if (static_cast<tenuon::core::Index>(out.shape(0)) != nt) {
+                throw nb::value_error("out must have shape (N_t, 3)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, out, "out");
+            tenuon::core::Index n_paths = 0, n_nodes = 0, ne = 0;
+            validate_polyline_diff_inputs(paths, path_index, rc2_arr, backend, dt, n_paths, n_nodes, ne);
+            if (weight.has_value()) {
+                require_1d_len(*weight, ne, "weight");
+                require_matching_backend(backend, *weight, "weight");
+                require_matching_dtype(dt, *weight, "weight");
+            }
+            const nb::ndarray<nb::ro>* sg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tr_ptr = nullptr;
+            validate_optional_group_arrays(
+                backend, dt, nt, ne, src_group, target_group, target_rc2, use_cross_group,
+                sg_ptr, tg_ptr, tr_ptr);
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                tenuon::ops::PolylineDiffView<Real> sv{
+                    static_cast<const Real*>(paths.data()),
+                    n_paths,
+                    n_nodes,
+                    is_int32(path_index.dtype()) ? static_cast<const std::int32_t*>(path_index.data()) : nullptr,
+                    is_int64(path_index.dtype()) ? static_cast<const std::int64_t*>(path_index.data()) : nullptr,
+                    {static_cast<Real>(std::get<0>(direction)),
+                     static_cast<Real>(std::get<1>(direction)),
+                     static_cast<Real>(std::get<2>(direction))},
+                    weight.has_value() ? static_cast<const Real*>(weight->data()) : nullptr,
+                    rc2_arr.has_value() ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
+                    static_cast<Real>(rc2_scalar),
+                    (sg_ptr != nullptr && is_int32(sg_ptr->dtype()))
+                        ? static_cast<const std::int32_t*>(sg_ptr->data())
+                        : nullptr,
+                    (sg_ptr != nullptr && is_int64(sg_ptr->dtype()))
+                        ? static_cast<const std::int64_t*>(sg_ptr->data())
+                        : nullptr,
+                    ne,
+                };
+                tenuon::ops::TargetCoreView<Real> tcv{
+                    (tg_ptr != nullptr && is_int32(tg_ptr->dtype()))
+                        ? static_cast<const std::int32_t*>(tg_ptr->data())
+                        : nullptr,
+                    (tr_ptr != nullptr) ? static_cast<const Real*>(tr_ptr->data()) : nullptr,
+                    use_cross_group,
+                    (tg_ptr != nullptr && is_int64(tg_ptr->dtype()))
+                        ? static_cast<const std::int64_t*>(tg_ptr->data())
+                        : nullptr,
+                };
+                tenuon::core::ConstVec3AoS<Real> tv{static_cast<const Real*>(targets.data()), nt};
+                tenuon::core::Vec3AoS<Real> ov{static_cast<Real*>(out.data()), nt};
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_biot_savart_polyline_diff_eval_cpu<Real>(tv, sv, tcv, ov, num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_polyline_diff_eval");
+                    tenuon::ops::launch_biot_savart_polyline_diff_eval_cuda<Real>(tv, sv, tcv, ov, st);
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) {
+                run.template operator()<double>();
+            } else if (is_float32(dt)) {
+                run.template operator()<float>();
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("paths"),
+        nb::arg("path_index"),
+        nb::arg("direction"),
+        nb::arg("weight") = nb::none(),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("src_group") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("use_cross_group") = false,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "biot_savart_polyline_diff_tensor_into",
+        [validate_polyline_diff_inputs](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& paths,
+            const nb::ndarray<nb::ro>& path_index,
+            std::tuple<double, double, double> direction,
+            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+            double rc2_scalar,
+            const std::optional<nb::ndarray<nb::ro>>& src_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+            bool use_cross_group,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, out, "out");
+            tenuon::core::Index n_paths = 0, n_nodes = 0, ne = 0;
+            validate_polyline_diff_inputs(paths, path_index, rc2_arr, backend, dt, n_paths, n_nodes, ne);
+            if (out.ndim() != 3 ||
+                static_cast<tenuon::core::Index>(out.shape(0)) != nt ||
+                static_cast<tenuon::core::Index>(out.shape(1)) != ne ||
+                out.shape(2) != 3) {
+                throw nb::value_error("out must have shape (N_t, N_e, 3)");
+            }
+            const nb::ndarray<nb::ro>* sg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tr_ptr = nullptr;
+            validate_optional_group_arrays(
+                backend, dt, nt, ne, src_group, target_group, target_rc2, use_cross_group,
+                sg_ptr, tg_ptr, tr_ptr);
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                tenuon::ops::PolylineDiffView<Real> sv{
+                    static_cast<const Real*>(paths.data()),
+                    n_paths,
+                    n_nodes,
+                    is_int32(path_index.dtype()) ? static_cast<const std::int32_t*>(path_index.data()) : nullptr,
+                    is_int64(path_index.dtype()) ? static_cast<const std::int64_t*>(path_index.data()) : nullptr,
+                    {static_cast<Real>(std::get<0>(direction)),
+                     static_cast<Real>(std::get<1>(direction)),
+                     static_cast<Real>(std::get<2>(direction))},
+                    nullptr,
+                    rc2_arr.has_value() ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
+                    static_cast<Real>(rc2_scalar),
+                    (sg_ptr != nullptr && is_int32(sg_ptr->dtype()))
+                        ? static_cast<const std::int32_t*>(sg_ptr->data())
+                        : nullptr,
+                    (sg_ptr != nullptr && is_int64(sg_ptr->dtype()))
+                        ? static_cast<const std::int64_t*>(sg_ptr->data())
+                        : nullptr,
+                    ne,
+                };
+                tenuon::ops::TargetCoreView<Real> tcv{
+                    (tg_ptr != nullptr && is_int32(tg_ptr->dtype()))
+                        ? static_cast<const std::int32_t*>(tg_ptr->data())
+                        : nullptr,
+                    (tr_ptr != nullptr) ? static_cast<const Real*>(tr_ptr->data()) : nullptr,
+                    use_cross_group,
+                    (tg_ptr != nullptr && is_int64(tg_ptr->dtype()))
+                        ? static_cast<const std::int64_t*>(tg_ptr->data())
+                        : nullptr,
+                };
+                tenuon::core::ConstVec3AoS<Real> tv{static_cast<const Real*>(targets.data()), nt};
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_biot_savart_polyline_diff_tensor_cpu<Real>(
+                        tv, sv, tcv, static_cast<Real*>(out.data()), num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    const auto& st = resolve_cuda_stream_for_py(stream, "biot_savart_polyline_diff_tensor");
+                    tenuon::ops::launch_biot_savart_polyline_diff_tensor_cuda<Real>(
+                        tv, sv, tcv, static_cast<Real*>(out.data()), st);
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) {
+                run.template operator()<double>();
+            } else if (is_float32(dt)) {
+                run.template operator()<float>();
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("paths"),
+        nb::arg("path_index"),
+        nb::arg("direction"),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("src_group") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("use_cross_group") = false,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
 }
 
 }  // namespace tenuon::py
