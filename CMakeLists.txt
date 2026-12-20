@@ -208,7 +208,19 @@ set(TENUON_EXPORT_TARGETS tenuon_core tenuon_ops_cpu tenuon_ops)
 
 if(TENUON_CUDA_ACTIVE)
     add_library(tenuon_ops_cuda STATIC
-        src/ops/dispatch_cuda.cu
+        src/ops/dispatch_cuda_biot_savart_segment_eval.cu
+        src/ops/dispatch_cuda_biot_savart_segment_matrix.cu
+        src/ops/dispatch_cuda_biot_savart_ray_eval.cu
+        src/ops/dispatch_cuda_biot_savart_ray_matrix.cu
+        src/ops/dispatch_cuda_biot_savart_polyline.cu
+        src/ops/dispatch_cuda_biot_savart_vjp.cu
+        src/ops/dispatch_cuda_biot_savart_loop.cu
+        src/ops/dispatch_cuda_laplace_polygon.cu
+        src/ops/dispatch_cuda_laplace_2d.cu
+        src/ops/dispatch_cuda_block_elim.cu
+        src/ops/dispatch_cuda_vec_ops.cu
+        src/ops/dispatch_cuda_matrix_layout.cu
+        src/ops/dispatch_cuda_line_singularity.cu
         src/ops/dense_lu.cu
     )
     target_link_libraries(tenuon_ops_cuda PUBLIC tenuon_core)
@@ -220,10 +232,34 @@ if(TENUON_CUDA_ACTIVE)
 endif()
 
 if(TENUON_ROCM_ACTIVE)
-    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_biot_savart_segment_eval.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_biot_savart_segment_matrix.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_biot_savart_ray_eval.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_biot_savart_ray_matrix.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_biot_savart_polyline.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_biot_savart_vjp.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_biot_savart_loop.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_laplace_polygon.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_laplace_2d.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_block_elim.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_vec_ops.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_matrix_layout.cu")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_line_singularity.cu")
     tenuon_configure_cu_source("${TENUON_DENSE_LU_SRC}")
     add_library(tenuon_ops_rocm STATIC
-        src/ops/dispatch_cuda.cu
+        src/ops/dispatch_cuda_biot_savart_segment_eval.cu
+        src/ops/dispatch_cuda_biot_savart_segment_matrix.cu
+        src/ops/dispatch_cuda_biot_savart_ray_eval.cu
+        src/ops/dispatch_cuda_biot_savart_ray_matrix.cu
+        src/ops/dispatch_cuda_biot_savart_polyline.cu
+        src/ops/dispatch_cuda_biot_savart_vjp.cu
+        src/ops/dispatch_cuda_biot_savart_loop.cu
+        src/ops/dispatch_cuda_laplace_polygon.cu
+        src/ops/dispatch_cuda_laplace_2d.cu
+        src/ops/dispatch_cuda_block_elim.cu
+        src/ops/dispatch_cuda_vec_ops.cu
+        src/ops/dispatch_cuda_matrix_layout.cu
+        src/ops/dispatch_cuda_line_singularity.cu
         src/ops/dense_lu.cu
     )
     target_link_libraries(tenuon_ops_rocm PUBLIC tenuon_core)

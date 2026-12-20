@@ -1,0 +1,28 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
+#include "tenuon/ops/dispatch.hpp"
+
+namespace tenuon::ops {
+
+#if TENUON_GPU_ENABLED
+
+template <typename Real>
+void launch_biot_savart_ray_eval_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    RaySourceView<Real> sources,
+    tenuon::core::Vec3AoS<Real> out,
+    Regularization reg,
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode) {
+    biot_savart_ray_eval<Real>(targets, sources, out, reg, stream.backend(), stream, acc_mode);
+}
+
+template void launch_biot_savart_ray_eval_cuda<float>(
+    tenuon::core::ConstVec3AoS<float>, RaySourceView<float>, tenuon::core::Vec3AoS<float>,
+    Regularization, const tenuon::core::Stream&, AccumulateMode);
+template void launch_biot_savart_ray_eval_cuda<double>(
+    tenuon::core::ConstVec3AoS<double>, RaySourceView<double>, tenuon::core::Vec3AoS<double>,
+    Regularization, const tenuon::core::Stream&, AccumulateMode);
+
+#endif
+
+}  // namespace tenuon::ops
