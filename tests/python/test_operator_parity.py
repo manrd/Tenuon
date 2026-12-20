@@ -491,6 +491,11 @@ gb = ops.precompute_polygons_3d(panels_b)
 md, ms = ops.laplace_polygon_matrices(targets, ga, far_field_ratio=3.0)
 mv = ops.laplace_polygon_single_matvec(targets, ga, sigma, far_field_ratio=3.0)
 pd, pr = ops.laplace_polygon_pair_system(targets, ga, gb, -1.0, sigma, far_field_ratio=3.0)
+dsets = ops.laplace_polygon_double_sets(targets, [ga, gb], weights=[1.0, -0.5], far_field_ratio=3.0)
+vs = ops.laplace_polygon_velocity_single(targets, ga, far_field_ratio=3.0)
+vd = ops.laplace_polygon_velocity_double(targets, ga, far_field_ratio=3.0)
+mc = ops.matrix_copy_layout(md, layout="col_major")
+ma = ops.matrix_add_layout(md, mc, layout="col_major")
 
 verts = rng.uniform(-2.0, 2.0, size=(33, 4, 3))
 ray_dir = np.tile(np.array([1.0, 0.0, 0.05], dtype=np.float64), (33, 1))
@@ -504,7 +509,8 @@ ten = ops.biot_savart_open_polyline_tensor(targets, verts, ray_dir=ray_dir, rc2=
 np.savez(
     sys.argv[1],
     avx2=np.array([int(tenuon.cpu_has_avx2())]),
-    md=md, ms=ms, mv=mv, pd=pd, pr=pr, ev=ev, mat=mat, ten=ten,
+    md=md, ms=ms, mv=mv, pd=pd, pr=pr, dsets=dsets, vs=vs, vd=vd, mc=mc, ma=ma,
+    ev=ev, mat=mat, ten=ten,
 )
 """
     import tempfile
@@ -522,5 +528,131 @@ np.savez(
         with np.load(f_avx) as a, np.load(f_scl) as s:
             assert int(a["avx2"][0]) == 1
             assert int(s["avx2"][0]) == 0
-            for key in ("md", "ms", "mv", "pd", "pr", "ev", "mat", "ten"):
+            for key in ("md", "ms", "mv", "pd", "pr", "dsets", "vs", "vd", "mc", "ma", "ev", "mat", "ten"):
                 assert np.allclose(a[key], s[key], rtol=1e-13, atol=1e-14), f"mismatch on {key}"
+
+
+def test_double_sets_velocities_and_matrix_layout():
+    rng = np.random.default_rng(314)
+    n_p = 18
+    panels_a = np.empty((n_p, 4, 3), dtype=np.float64)
+    for k in range(n_p):
+        c = rng.uniform(-1.5, 1.5, size=3)
+        c[1] = abs(c[1]) + 0.4
+        e1 = rng.normal(size=3)
+        e1 /= np.linalg.norm(e1)
+        e2 = rng.normal(size=3)
+        e2 -= np.dot(e2, e1) * e1
+        e2 /= np.linalg.norm(e2)
+        s1 = rng.uniform(0.15, 0.35)
+        s2 = rng.uniform(0.15, 0.35)
+        p0 = c - s1 * e1 - s2 * e2
+        p1 = c + s1 * e1 - s2 * e2
+        p2 = c + 0.9 * s1 * e1 + s2 * e2
+        p3 = p2 if (k % 3 == 2) else (c - s1 * e1 + s2 * e2)
+        panels_a[k] = [p0, p1, p2, p3]
+    panels_b = panels_a[:, ::-1, :].copy()
+    panels_b[:, :, 1] *= -1.0
+    panels_c = panels_a[:, ::-1, :].copy()
+    panels_c[:, :, 2] = -panels_c[:, :, 2] - 2.0
+    panels_d = panels_b[:, ::-1, :].copy()
+    panels_d[:, :, 2] = -panels_d[:, :, 2] - 2.0
+
+    geoms = [ops.precompute_polygons_3d(p) for p in (panels_a, panels_b, panels_c, panels_d)]
+    targets = rng.uniform(-4.0, 4.0, size=(27, 3))
+    targets.setflags(write=False)
+
+    d_mats = [ops.laplace_polygon_matrices(targets, g, far_field_ratio=4.0)[0] for g in geoms]
+    got_4 = ops.laplace_polygon_double_sets(targets, geoms, far_field_ratio=4.0)
+    assert np.allclose(got_4, sum(d_mats), rtol=1e-13, atol=1e-14)
+    w = np.array([1.0, -0.5, 0.25, 2.0], dtype=np.float64)
+    got_w = ops.laplace_polygon_double_sets(
+        targets, geoms, weights=w, far_field_ratio=4.0, layout="col_major", num_threads=2
+    )
+    assert got_w.flags["F_CONTIGUOUS"]
+    expected_w = sum(wi * di for wi, di in zip(w, d_mats))
+    assert np.allclose(got_w, expected_w, rtol=1e-13, atol=1e-14)
+
+    vs = ops.laplace_polygon_velocity_single(targets, geoms[0], far_field_ratio=4.0, num_threads=2)
+    vd = ops.laplace_polygon_velocity_double(targets, geoms[0], far_field_ratio=4.0, num_threads=2)
+    assert vs.shape == (targets.shape[0], n_p, 3)
+    assert vd.shape == (targets.shape[0], n_p, 3)
+
+    sigma = rng.normal(size=(n_p,))
+    mu = rng.normal(size=(n_p,))
+    _, grad_ref = ops.laplace_polygon_eval(
+        targets, geoms[0], single_density=sigma, double_density=mu, far_field_ratio=4.0
+    )
+    grad_got = np.einsum("ijk,j->ik", vs, sigma) + np.einsum("ijk,j->ik", vd, mu)
+    assert np.allclose(grad_got, grad_ref, rtol=1e-12, atol=1e-13)
+
+    # Bit-exact layout copy and add across all layout combinations and dtypes.
+    for dt in (np.float32, np.float64):
+        a_c = rng.normal(size=(73, 131)).astype(dt)
+        b_c = rng.normal(size=(73, 131)).astype(dt)
+        a_f = np.asfortranarray(a_c)
+        b_f = np.asfortranarray(b_c)
+        a_c.setflags(write=False)
+        b_c.setflags(write=False)
+        a_f.setflags(write=False)
+        b_f.setflags(write=False)
+        for src in (a_c, a_f):
+            for lay, exp_f in (("col_major", True), ("row_major", False)):
+                cp = ops.matrix_copy_layout(src, layout=lay, num_threads=2)
+                assert cp.flags["F_CONTIGUOUS"] == exp_f
+                assert np.array_equal(cp, a_c)
+                for b in (b_c, b_f):
+                    ad = ops.matrix_add_layout(src, b, layout=lay, num_threads=2)
+                    assert ad.flags["F_CONTIGUOUS"] == exp_f
+                    assert np.array_equal(ad, a_c + b_c)
+
+
+def test_double_sets_velocities_layout_parity_with_ventorum():
+    p3d = pytest.importorskip("ventorum.panel3d.kernels")
+    p3d_nb = pytest.importorskip("ventorum.panel3d.kernels_numba")
+
+    rng = np.random.default_rng(4242)
+    n_p = 16
+    panels_a = np.empty((n_p, 4, 3), dtype=np.float64)
+    for k in range(n_p):
+        c = rng.uniform(-1.5, 1.5, size=3)
+        c[1] = abs(c[1]) + 0.5
+        e1 = rng.normal(size=3)
+        e1 /= np.linalg.norm(e1)
+        e2 = rng.normal(size=3)
+        e2 -= np.dot(e2, e1) * e1
+        e2 /= np.linalg.norm(e2)
+        s1, s2 = rng.uniform(0.15, 0.35, size=2)
+        panels_a[k] = [
+            c - s1 * e1 - s2 * e2,
+            c + s1 * e1 - s2 * e2,
+            c + 0.9 * s1 * e1 + s2 * e2,
+            c - s1 * e1 + 1.05 * s2 * e2,
+        ]
+    panels_b = panels_a[:, ::-1, :].copy()
+    panels_b[:, :, 1] *= -1.0
+    panels_c = panels_a[:, ::-1, :].copy()
+    panels_c[:, :, 2] = -panels_c[:, :, 2] - 2.0
+    panels_d = panels_b[:, ::-1, :].copy()
+    panels_d[:, :, 2] = -panels_d[:, :, 2] - 2.0
+    sets = [panels_a, panels_b, panels_c, panels_d]
+    geoms = [ops.precompute_polygons_3d(p) for p in sets]
+    targets = rng.uniform(-5.0, 5.0, size=(24, 3))
+
+    ref_ds = p3d_nb.doublet_pair_sets_numba(targets, sets, far_ratio=5.0)
+    got_ds = ops.laplace_polygon_double_sets(targets, geoms, far_field_ratio=5.0)
+    assert np.allclose(got_ds, ref_ds, rtol=1e-13, atol=1e-14)
+
+    for fr in (5.0, np.inf):
+        ref_vs = p3d.source_velocity(targets, panels_a, far_ratio=fr)
+        got_vs = ops.laplace_polygon_velocity_single(targets, geoms[0], far_field_ratio=fr)
+        assert np.allclose(got_vs, ref_vs, rtol=1e-12, atol=1e-13)
+
+        ref_vd = p3d.doublet_velocity(targets, panels_a, far_ratio=fr)
+        got_vd = ops.laplace_polygon_velocity_double(targets, geoms[0], far_field_ratio=fr)
+        assert np.allclose(got_vd, ref_vd, rtol=1e-12, atol=1e-13)
+
+    a = rng.normal(size=(65, 97))
+    b = rng.normal(size=(65, 97))
+    assert np.array_equal(ops.matrix_copy_layout(a, layout="col_major"), p3d_nb.copy_to_fortran_numba(a))
+    assert np.array_equal(ops.matrix_add_layout(a, b, layout="col_major"), p3d_nb.add_to_fortran_numba(a, b))

@@ -7,6 +7,7 @@
 #include "tenuon/core/views.hpp"
 #include "tenuon/ops/biot_savart.cuh"
 #include "tenuon/ops/laplace_polygon.cuh"
+#include "tenuon/ops/matrix_layout.cuh"
 
 namespace tenuon::ops {
 
@@ -171,6 +172,51 @@ void launch_laplace_polygon_pair_system_cpu(
     FarFieldMode far_mode,
     tenuon::core::MatrixView<OutReal> out_double,
     double* out_rhs,
+    int num_threads = 0);
+
+template <typename OutReal>
+void launch_laplace_polygon_double_sets_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    const Polygon3DView<double>* sets,
+    const double* weights,
+    tenuon::core::Index n_sets,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    int num_threads = 0);
+
+template <typename OutReal>
+void launch_laplace_polygon_velocity_single_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* out,
+    int num_threads = 0);
+
+template <typename OutReal>
+void launch_laplace_polygon_velocity_double_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_matrix_copy_layout_cpu(
+    tenuon::core::MatrixView<const Real> src,
+    tenuon::core::MatrixView<Real> dst,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_matrix_add_layout_cpu(
+    tenuon::core::MatrixView<const Real> a,
+    tenuon::core::MatrixView<const Real> b,
+    tenuon::core::MatrixView<Real> dst,
     int num_threads = 0);
 
 #if TENUON_CUDA_ENABLED
@@ -338,6 +384,51 @@ void launch_laplace_polygon_pair_system_cuda(
     FarFieldMode far_mode,
     tenuon::core::MatrixView<OutReal> out_double,
     double* out_rhs,
+    const tenuon::core::Stream& stream);
+
+template <typename OutReal>
+void launch_laplace_polygon_double_sets_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    const Polygon3DView<double>* sets,
+    const double* weights,
+    tenuon::core::Index n_sets,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    const tenuon::core::Stream& stream);
+
+template <typename OutReal>
+void launch_laplace_polygon_velocity_single_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* out,
+    const tenuon::core::Stream& stream);
+
+template <typename OutReal>
+void launch_laplace_polygon_velocity_double_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_matrix_copy_layout_cuda(
+    tenuon::core::MatrixView<const Real> src,
+    tenuon::core::MatrixView<Real> dst,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_matrix_add_layout_cuda(
+    tenuon::core::MatrixView<const Real> a,
+    tenuon::core::MatrixView<const Real> b,
+    tenuon::core::MatrixView<Real> dst,
     const tenuon::core::Stream& stream);
 #endif
 

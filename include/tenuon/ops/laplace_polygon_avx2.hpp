@@ -50,4 +50,39 @@ void laplace_polygon_pair_system_cpu_avx2(
     double* out_rhs,
     int num_threads = 0);
 
+/// AVX2+FMA3 weighted sum of double-layer matrices across polygon sets (left to right).
+template <typename OutReal>
+void laplace_polygon_double_sets_cpu_avx2(
+    tenuon::core::ConstVec3AoS<double> targets,
+    const Polygon3DView<double>* sets,
+    const double* weights,
+    tenuon::core::Index n_sets,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    int num_threads = 0);
+
+/// AVX2+FMA3 single-layer velocity tensor +grad(Phi_S), shape (N_t, M, 3).
+template <typename OutReal>
+void laplace_polygon_velocity_single_cpu_avx2(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* out,
+    int num_threads = 0);
+
+/// AVX2+FMA3 double-layer velocity tensor +grad(Phi_D), shape (N_t, M, 3).
+template <typename OutReal>
+void laplace_polygon_velocity_double_cpu_avx2(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* out,
+    int num_threads = 0);
+
 }  // namespace tenuon::ops::detail

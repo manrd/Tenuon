@@ -1,6 +1,7 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -13,6 +14,8 @@
 #include "tenuon/ops/dispatch.hpp"
 #include "tenuon/ops/laplace_polygon.cuh"
 #include "tenuon/ops/laplace_polygon_avx2.hpp"
+#include "tenuon/ops/matrix_layout.cuh"
+#include "tenuon/ops/matrix_layout_avx2.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
     do {                                                                        \
@@ -697,6 +700,375 @@ void test_laplace_avx2_matches_scalar() {
     }
 }
 
+void test_double_sets_and_velocities() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+
+    // Build 4 sets of mixed quads and degenerate-4th-corner triangles.
+    const Index n_polys = 24;
+    std::vector<double> corners[4];
+    std::vector<Polygon3DElement<double>> elems[4];
+    Polygon3DView<double> views[4];
+    for (int s = 0; s < 4; ++s) {
+        corners[s].resize(static_cast<std::size_t>(n_polys) * 12U);
+        for (Index j = 0; j < n_polys; ++j) {
+            const double x0 = static_cast<double>(j % 6) * 0.55;
+            const double y0 = static_cast<double>(j / 6) * 0.65;
+            const double z0 = 0.04 * static_cast<double>(j % 5);
+            double q[12];
+            if (j % 4 == 3) {
+                // Degenerate 4th corner triangle.
+                q[0] = x0; q[1] = y0; q[2] = z0;
+                q[3] = x0 + 0.42; q[4] = y0 + 0.03; q[5] = z0;
+                q[6] = x0 + 0.18; q[7] = y0 + 0.41; q[8] = z0 + 0.05;
+                q[9] = q[6]; q[10] = q[7]; q[11] = q[8];
+            } else {
+                q[0] = x0; q[1] = y0; q[2] = z0;
+                q[3] = x0 + 0.42; q[4] = y0 + 0.04; q[5] = z0;
+                q[6] = x0 + 0.39; q[7] = y0 + 0.38; q[8] = z0 + 0.03;
+                q[9] = x0 - 0.03; q[10] = y0 + 0.35; q[11] = z0 + 0.02;
+            }
+            const std::size_t base = static_cast<std::size_t>(j) * 12U;
+            for (int k = 0; k < 4; ++k) {
+                double px = q[k * 3 + 0];
+                double py = q[k * 3 + 1];
+                double pz = q[k * 3 + 2];
+                // Mirror/reflect across y=0 and z=-1.2 to form 4 distinct sets.
+                const int rev = (s == 1 || s == 2) ? (3 - k) : k;
+                if (s == 1 || s == 3) {
+                    py = -py - 0.5;
+                }
+                if (s == 2 || s == 3) {
+                    pz = -pz - 1.2;
+                }
+                corners[s][base + rev * 3 + 0] = px;
+                corners[s][base + rev * 3 + 1] = py;
+                corners[s][base + rev * 3 + 2] = pz;
+            }
+        }
+        elems[s].resize(static_cast<std::size_t>(n_polys));
+        precompute_polygons_3d_from_corners_cpu<double>(corners[s].data(), n_polys, elems[s].data());
+        views[s] = {elems[s].data(), n_polys};
+    }
+
+    // Targets covering off-panel, on-plane, near-edge, and far-field regimes.
+    const Index n_targets = 37;
+    std::vector<double> targets(static_cast<std::size_t>(n_targets) * 3U);
+    for (Index i = 0; i < n_targets; ++i) {
+        targets[static_cast<std::size_t>(i) * 3U + 0U] = -0.3 + 0.27 * static_cast<double>(i % 13);
+        targets[static_cast<std::size_t>(i) * 3U + 1U] = -0.4 + 0.31 * static_cast<double>(i / 13);
+        targets[static_cast<std::size_t>(i) * 3U + 2U] = 0.08 * static_cast<double>((i % 9) - 4);
+    }
+    // Inject explicit centroid, edge-midpoint, and near-edge targets.
+    targets[0] = elems[0][0].far_center.x;
+    targets[1] = elems[0][0].far_center.y;
+    targets[2] = elems[0][0].far_center.z;
+    targets[3] = 0.5 * (corners[0][0] + corners[0][3]);
+    targets[4] = 0.5 * (corners[0][1] + corners[0][4]);
+    targets[5] = 0.5 * (corners[0][2] + corners[0][5]) + 1e-4;
+
+    const std::size_t mat_sz = static_cast<std::size_t>(n_targets) * static_cast<std::size_t>(n_polys);
+    const std::size_t vel_sz = mat_sz * 3U;
+    const Stream cpu_st(Backend::Cpu);
+
+    std::vector<std::vector<double>> ref_d(4, std::vector<double>(mat_sz));
+    std::vector<double> dummy_s(mat_sz);
+    for (int s = 0; s < 4; ++s) {
+        laplace_polygon_matrices<double>(
+            {targets.data(), n_targets}, views[s],
+            PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole,
+            MatrixView<double>::make(ref_d[s].data(), n_targets, n_polys, Layout::RowMajor),
+            MatrixView<double>::make(dummy_s.data(), n_targets, n_polys, Layout::RowMajor),
+            Backend::Cpu, cpu_st);
+    }
+
+    const double w4[4] = {1.0, -0.5, 0.75, -1.25};
+    for (int n_sets : {1, 2, 4}) {
+        std::vector<double> out_row(mat_sz, 0.0);
+        std::vector<float> out_col32(mat_sz, 0.0f);
+        laplace_polygon_double_sets_cpu<double>(
+            {targets.data(), n_targets}, views, w4, n_sets,
+            PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole,
+            MatrixView<double>::make(out_row.data(), n_targets, n_polys, Layout::RowMajor), 1);
+        laplace_polygon_double_sets_cpu<float>(
+            {targets.data(), n_targets}, views, nullptr, n_sets,
+            PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole,
+            MatrixView<float>::make(out_col32.data(), n_targets, n_polys, Layout::ColMajor), 0);
+
+        for (Index i = 0; i < n_targets; ++i) {
+            for (Index j = 0; j < n_polys; ++j) {
+                double expected_w = 0.0;
+                double expected_1 = 0.0;
+                const std::size_t r_idx = static_cast<std::size_t>(i) * n_polys + j;
+                const std::size_t c_idx = static_cast<std::size_t>(j) * n_targets + i;
+                for (int s = 0; s < n_sets; ++s) {
+                    expected_w += w4[s] * ref_d[s][r_idx];
+                    expected_1 += ref_d[s][r_idx];
+                }
+                TENUON_TEST_CHECK(std::abs(out_row[r_idx] - expected_w) <= 1e-13 * (1.0 + std::abs(expected_w)));
+                TENUON_TEST_CHECK(
+                    std::abs(static_cast<double>(out_col32[c_idx]) - expected_1) <=
+                    1e-6 * (1.0 + std::abs(expected_1)));
+            }
+        }
+
+        if (cpu_avx2_enabled()) {
+            std::vector<double> avx_row(mat_sz, 0.0);
+            tenuon::ops::detail::laplace_polygon_double_sets_cpu_avx2<double>(
+                {targets.data(), n_targets}, views, w4, n_sets,
+                PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole,
+                MatrixView<double>::make(avx_row.data(), n_targets, n_polys, Layout::RowMajor), 0);
+            for (std::size_t k = 0; k < mat_sz; ++k) {
+                TENUON_TEST_CHECK(std::abs(avx_row[k] - out_row[k]) <= 1e-13 * (1.0 + std::abs(out_row[k])));
+            }
+        }
+    }
+
+    // Velocity tensors: verify CPU vs eval_laplace_polygon_all and AVX2 vs scalar.
+    std::vector<double> vs_cpu(vel_sz), vd_cpu(vel_sz);
+    std::vector<float> vs_f32(vel_sz), vd_f32(vel_sz);
+    laplace_polygon_velocity_single_cpu<double>(
+        {targets.data(), n_targets}, views[0],
+        PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole, vs_cpu.data(), 1);
+    laplace_polygon_velocity_double_cpu<double>(
+        {targets.data(), n_targets}, views[0],
+        0.0, 3.0, FarFieldMode::Quadrupole, vd_cpu.data(), 1);
+    laplace_polygon_velocity_single_cpu<float>(
+        {targets.data(), n_targets}, views[0],
+        PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole, vs_f32.data(), 0);
+    laplace_polygon_velocity_double_cpu<float>(
+        {targets.data(), n_targets}, views[0],
+        0.0, 3.0, FarFieldMode::Quadrupole, vd_f32.data(), 0);
+
+    for (Index i = 0; i < n_targets; ++i) {
+        const V3 xp{
+            targets[static_cast<std::size_t>(i) * 3U + 0U],
+            targets[static_cast<std::size_t>(i) * 3U + 1U],
+            targets[static_cast<std::size_t>(i) * 3U + 2U],
+        };
+        for (Index j = 0; j < n_polys; ++j) {
+            double pd = 0.0, ps = 0.0;
+            V3 gd{}, gs{};
+            eval_laplace_polygon_all<double>(
+                xp, elems[0][j], 0.0, PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole,
+                pd, ps, gd, gs);
+            const std::size_t base = (static_cast<std::size_t>(i) * n_polys + j) * 3U;
+            TENUON_TEST_CHECK(std::abs(vs_cpu[base + 0] - gs.x) <= 1e-13 * (1.0 + std::abs(gs.x)));
+            TENUON_TEST_CHECK(std::abs(vs_cpu[base + 1] - gs.y) <= 1e-13 * (1.0 + std::abs(gs.y)));
+            TENUON_TEST_CHECK(std::abs(vs_cpu[base + 2] - gs.z) <= 1e-13 * (1.0 + std::abs(gs.z)));
+            TENUON_TEST_CHECK(std::abs(vd_cpu[base + 0] - gd.x) <= 1e-13 * (1.0 + std::abs(gd.x)));
+            TENUON_TEST_CHECK(std::abs(vd_cpu[base + 1] - gd.y) <= 1e-13 * (1.0 + std::abs(gd.y)));
+            TENUON_TEST_CHECK(std::abs(vd_cpu[base + 2] - gd.z) <= 1e-13 * (1.0 + std::abs(gd.z)));
+            TENUON_TEST_CHECK(std::abs(static_cast<double>(vs_f32[base + 0]) - gs.x) <= 1e-6 * (1.0 + std::abs(gs.x)));
+            TENUON_TEST_CHECK(std::abs(static_cast<double>(vd_f32[base + 0]) - gd.x) <= 1e-6 * (1.0 + std::abs(gd.x)));
+        }
+    }
+
+    // Finite-difference check on an off-panel far-field and near-field point.
+    const V3 fd_pts[2] = {
+        elems[0][1].far_center + elems[0][1].normal * 0.25,
+        elems[0][1].far_center + V3{2.5, -1.8, 3.1},
+    };
+    const double h = 1.0e-6;
+    for (int pi = 0; pi < 2; ++pi) {
+        const V3 xp = fd_pts[pi];
+        const V3 gs = eval_laplace_polygon_single_grad<double>(
+            xp, elems[0][1], PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole);
+        const V3 gd = eval_laplace_polygon_double_grad<double>(
+            xp, elems[0][1], 0.0, 3.0, FarFieldMode::Quadrupole);
+        for (int axis = 0; axis < 3; ++axis) {
+            V3 xp_p = xp, xp_m = xp;
+            if (axis == 0) { xp_p.x += h; xp_m.x -= h; }
+            if (axis == 1) { xp_p.y += h; xp_m.y -= h; }
+            if (axis == 2) { xp_p.z += h; xp_m.z -= h; }
+            double pd_p = 0.0, ps_p = 0.0, pd_m = 0.0, ps_m = 0.0;
+            eval_laplace_polygon_potentials<double>(
+                xp_p, elems[0][1], PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole, pd_p, ps_p);
+            eval_laplace_polygon_potentials<double>(
+                xp_m, elems[0][1], PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole, pd_m, ps_m);
+            const double fd_s = (ps_p - ps_m) / (2.0 * h);
+            const double fd_d = (pd_p - pd_m) / (2.0 * h);
+            const double gs_c = (axis == 0) ? gs.x : ((axis == 1) ? gs.y : gs.z);
+            const double gd_c = (axis == 0) ? gd.x : ((axis == 1) ? gd.y : gd.z);
+            TENUON_TEST_CHECK(std::abs(gs_c - fd_s) < 1e-7 * (1.0 + std::abs(fd_s)));
+            TENUON_TEST_CHECK(std::abs(gd_c - fd_d) < 1e-7 * (1.0 + std::abs(fd_d)));
+        }
+    }
+
+    if (cpu_avx2_enabled()) {
+        std::vector<double> vs_avx(vel_sz), vd_avx(vel_sz);
+        tenuon::ops::detail::laplace_polygon_velocity_single_cpu_avx2<double>(
+            {targets.data(), n_targets}, views[0],
+            PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole, vs_avx.data(), 0);
+        tenuon::ops::detail::laplace_polygon_velocity_double_cpu_avx2<double>(
+            {targets.data(), n_targets}, views[0],
+            0.0, 3.0, FarFieldMode::Quadrupole, vd_avx.data(), 0);
+        for (std::size_t k = 0; k < vel_sz; ++k) {
+            TENUON_TEST_CHECK(std::abs(vs_avx[k] - vs_cpu[k]) <= 1e-13 * (1.0 + std::abs(vs_cpu[k])));
+            TENUON_TEST_CHECK(std::abs(vd_avx[k] - vd_cpu[k]) <= 1e-13 * (1.0 + std::abs(vd_cpu[k])));
+        }
+    }
+
+    if (has_cuda_backend()) {
+        Stream gpu_st(Backend::Cuda);
+        DeviceBuffer<double> d_t(targets.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_c0(corners[0].size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_c1(corners[1].size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Polygon3DElement<double>> d_e0(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
+        DeviceBuffer<Polygon3DElement<double>> d_e1(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_ds(mat_sz, gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_vs(vel_sz, gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_vd(vel_sz, gpu_st, Backend::Cuda);
+        d_t.copy_from_host(targets.data(), targets.size(), gpu_st);
+        d_c0.copy_from_host(corners[0].data(), corners[0].size(), gpu_st);
+        d_c1.copy_from_host(corners[1].data(), corners[1].size(), gpu_st);
+#if TENUON_CUDA_ENABLED
+        precompute_polygons_3d_from_corners_cuda<double>(d_c0.data(), n_polys, d_e0.data(), gpu_st);
+        precompute_polygons_3d_from_corners_cuda<double>(d_c1.data(), n_polys, d_e1.data(), gpu_st);
+        const Polygon3DView<double> d_views[2] = {{d_e0.data(), n_polys}, {d_e1.data(), n_polys}};
+        laplace_polygon_double_sets_cuda<double>(
+            {d_t.data(), n_targets}, d_views, w4, 2,
+            PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole,
+            MatrixView<double>::make(d_ds.data(), n_targets, n_polys, Layout::RowMajor), gpu_st);
+        laplace_polygon_velocity_single_cuda<double>(
+            {d_t.data(), n_targets}, d_views[0],
+            PlaneLimit::MinusNormal, 3.0, FarFieldMode::Quadrupole, d_vs.data(), gpu_st);
+        laplace_polygon_velocity_double_cuda<double>(
+            {d_t.data(), n_targets}, d_views[0],
+            0.0, 3.0, FarFieldMode::Quadrupole, d_vd.data(), gpu_st);
+#endif
+        std::vector<double> g_ds(mat_sz), g_vs(vel_sz), g_vd(vel_sz);
+        d_ds.copy_to_host(g_ds.data(), mat_sz, gpu_st);
+        d_vs.copy_to_host(g_vs.data(), vel_sz, gpu_st);
+        d_vd.copy_to_host(g_vd.data(), vel_sz, gpu_st);
+        gpu_st.synchronize();
+        for (std::size_t k = 0; k < mat_sz; ++k) {
+            const Index i = static_cast<Index>(k / n_polys);
+            const Index j = static_cast<Index>(k % n_polys);
+            const double exp_d = w4[0] * ref_d[0][static_cast<std::size_t>(i) * n_polys + j] +
+                                 w4[1] * ref_d[1][static_cast<std::size_t>(i) * n_polys + j];
+            TENUON_TEST_CHECK(std::abs(g_ds[k] - exp_d) <= 1e-12 * (1.0 + std::abs(exp_d)));
+        }
+        for (std::size_t k = 0; k < vel_sz; ++k) {
+            TENUON_TEST_CHECK(std::abs(g_vs[k] - vs_cpu[k]) <= 1e-12 * (1.0 + std::abs(vs_cpu[k])));
+            TENUON_TEST_CHECK(std::abs(g_vd[k] - vd_cpu[k]) <= 1e-12 * (1.0 + std::abs(vd_cpu[k])));
+        }
+    }
+}
+
+void test_matrix_layout_ops() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+
+    // Non-square sizes crossing 32x32 tile boundaries and 4x4 AVX2 boundaries.
+    const Index rows = 71;
+    const Index cols = 139;
+    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+
+    std::vector<double> a_rm(total), b_rm(total), a_cm(total), b_cm(total);
+    std::vector<float> af_rm(total), bf_rm(total), af_cm(total), bf_cm(total);
+    for (Index r = 0; r < rows; ++r) {
+        for (Index c = 0; c < cols; ++c) {
+            const double va = std::sin(0.13 * static_cast<double>(r) + 0.07 * static_cast<double>(c));
+            const double vb = std::cos(0.09 * static_cast<double>(r) - 0.11 * static_cast<double>(c));
+            const std::size_t ri = static_cast<std::size_t>(r) * cols + c;
+            const std::size_t ci = static_cast<std::size_t>(c) * rows + r;
+            a_rm[ri] = va;
+            b_rm[ri] = vb;
+            a_cm[ci] = va;
+            b_cm[ci] = vb;
+            af_rm[ri] = static_cast<float>(va);
+            bf_rm[ri] = static_cast<float>(vb);
+            af_cm[ci] = static_cast<float>(va);
+            bf_cm[ci] = static_cast<float>(vb);
+        }
+    }
+
+    const Layout layouts[2] = {Layout::RowMajor, Layout::ColMajor};
+    for (Layout src_l : layouts) {
+        for (Layout dst_l : layouts) {
+            const double* src_a = (src_l == Layout::RowMajor) ? a_rm.data() : a_cm.data();
+            const double* exp_a = (dst_l == Layout::RowMajor) ? a_rm.data() : a_cm.data();
+            std::vector<double> out_d(total, 0.0);
+            matrix_copy_layout_cpu<double>(
+                MatrixView<const double>::make(src_a, rows, cols, src_l),
+                MatrixView<double>::make(out_d.data(), rows, cols, dst_l), 0);
+            TENUON_TEST_CHECK(std::memcmp(out_d.data(), exp_a, total * sizeof(double)) == 0);
+
+            if (cpu_avx2_enabled()) {
+                std::vector<double> out_avx(total, 0.0);
+                tenuon::ops::detail::matrix_copy_layout_cpu_avx2(
+                    MatrixView<const double>::make(src_a, rows, cols, src_l),
+                    MatrixView<double>::make(out_avx.data(), rows, cols, dst_l), 0);
+                TENUON_TEST_CHECK(std::memcmp(out_avx.data(), exp_a, total * sizeof(double)) == 0);
+            }
+
+            const float* src_af = (src_l == Layout::RowMajor) ? af_rm.data() : af_cm.data();
+            const float* exp_af = (dst_l == Layout::RowMajor) ? af_rm.data() : af_cm.data();
+            std::vector<float> out_f(total, 0.0f);
+            matrix_copy_layout_cpu<float>(
+                MatrixView<const float>::make(src_af, rows, cols, src_l),
+                MatrixView<float>::make(out_f.data(), rows, cols, dst_l), 0);
+            TENUON_TEST_CHECK(std::memcmp(out_f.data(), exp_af, total * sizeof(float)) == 0);
+
+            for (Layout b_l : layouts) {
+                const double* src_b = (b_l == Layout::RowMajor) ? b_rm.data() : b_cm.data();
+                std::vector<double> out_add(total, 0.0);
+                matrix_add_layout_cpu<double>(
+                    MatrixView<const double>::make(src_a, rows, cols, src_l),
+                    MatrixView<const double>::make(src_b, rows, cols, b_l),
+                    MatrixView<double>::make(out_add.data(), rows, cols, dst_l), 0);
+                if (cpu_avx2_enabled()) {
+                    std::vector<double> out_add_avx(total, 0.0);
+                    tenuon::ops::detail::matrix_add_layout_cpu_avx2(
+                        MatrixView<const double>::make(src_a, rows, cols, src_l),
+                        MatrixView<const double>::make(src_b, rows, cols, b_l),
+                        MatrixView<double>::make(out_add_avx.data(), rows, cols, dst_l), 0);
+                    TENUON_TEST_CHECK(std::memcmp(out_add_avx.data(), out_add.data(), total * sizeof(double)) == 0);
+                }
+                for (Index r = 0; r < rows; ++r) {
+                    for (Index c = 0; c < cols; ++c) {
+                        const std::size_t ri = static_cast<std::size_t>(r) * cols + c;
+                        const std::size_t di = (dst_l == Layout::RowMajor)
+                                                   ? ri
+                                                   : (static_cast<std::size_t>(c) * rows + r);
+                        const double exact = a_rm[ri] + b_rm[ri];
+                        TENUON_TEST_CHECK(std::memcmp(&out_add[di], &exact, sizeof(double)) == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_cuda_backend()) {
+        Stream gpu_st(Backend::Cuda);
+        DeviceBuffer<double> d_a_rm(total, gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_b_cm(total, gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_out_cm(total, gpu_st, Backend::Cuda);
+        DeviceBuffer<double> d_add_cm(total, gpu_st, Backend::Cuda);
+        d_a_rm.copy_from_host(a_rm.data(), total, gpu_st);
+        d_b_cm.copy_from_host(b_cm.data(), total, gpu_st);
+#if TENUON_CUDA_ENABLED
+        matrix_copy_layout_cuda<double>(
+            MatrixView<const double>::make(d_a_rm.data(), rows, cols, Layout::RowMajor),
+            MatrixView<double>::make(d_out_cm.data(), rows, cols, Layout::ColMajor), gpu_st);
+        matrix_add_layout_cuda<double>(
+            MatrixView<const double>::make(d_a_rm.data(), rows, cols, Layout::RowMajor),
+            MatrixView<const double>::make(d_b_cm.data(), rows, cols, Layout::ColMajor),
+            MatrixView<double>::make(d_add_cm.data(), rows, cols, Layout::ColMajor), gpu_st);
+#endif
+        std::vector<double> g_out(total), g_add(total);
+        d_out_cm.copy_to_host(g_out.data(), total, gpu_st);
+        d_add_cm.copy_to_host(g_add.data(), total, gpu_st);
+        gpu_st.synchronize();
+        TENUON_TEST_CHECK(std::memcmp(g_out.data(), a_cm.data(), total * sizeof(double)) == 0);
+        for (std::size_t k = 0; k < total; ++k) {
+            const double exact = a_cm[k] + b_cm[k];
+            TENUON_TEST_CHECK(std::memcmp(&g_add[k], &exact, sizeof(double)) == 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -706,6 +1078,8 @@ int main() {
     test_closed_sphere_greens_identity();
     test_pair_system_operator();
     test_laplace_avx2_matches_scalar();
+    test_double_sets_and_velocities();
+    test_matrix_layout_ops();
     std::cout << "test_laplace_polygon: passed\n";
     return 0;
 }

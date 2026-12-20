@@ -4,6 +4,7 @@
 #include "tenuon/interact/vec_ops.cuh"
 #include "tenuon/ops/biot_savart_avx2.hpp"
 #include "tenuon/ops/laplace_polygon_avx2.hpp"
+#include "tenuon/ops/matrix_layout_avx2.hpp"
 
 #ifndef TENUON_HAVE_AVX2_DISPATCH
 #define TENUON_HAVE_AVX2_DISPATCH 0
@@ -332,6 +333,93 @@ void launch_laplace_polygon_pair_system_cpu(
         plane_limit, far_field_ratio, far_mode, out_double, out_rhs, num_threads);
 }
 
+template <typename OutReal>
+void launch_laplace_polygon_double_sets_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    const Polygon3DView<double>* sets,
+    const double* weights,
+    tenuon::core::Index n_sets,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    int num_threads) {
+    if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+        detail::laplace_polygon_double_sets_cpu_avx2<OutReal>(
+            targets, sets, weights, n_sets, plane_limit, far_field_ratio, far_mode,
+            out_double, num_threads);
+        return;
+    }
+    laplace_polygon_double_sets_cpu<OutReal>(
+        targets, sets, weights, n_sets, plane_limit, far_field_ratio, far_mode,
+        out_double, num_threads);
+}
+
+template <typename OutReal>
+void launch_laplace_polygon_velocity_single_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* out,
+    int num_threads) {
+    if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+        detail::laplace_polygon_velocity_single_cpu_avx2<OutReal>(
+            targets, polys, plane_limit, far_field_ratio, far_mode, out, num_threads);
+        return;
+    }
+    laplace_polygon_velocity_single_cpu<OutReal>(
+        targets, polys, plane_limit, far_field_ratio, far_mode, out, num_threads);
+}
+
+template <typename OutReal>
+void launch_laplace_polygon_velocity_double_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* out,
+    int num_threads) {
+    if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+        detail::laplace_polygon_velocity_double_cpu_avx2<OutReal>(
+            targets, polys, reg_radius, far_field_ratio, far_mode, out, num_threads);
+        return;
+    }
+    laplace_polygon_velocity_double_cpu<OutReal>(
+        targets, polys, reg_radius, far_field_ratio, far_mode, out, num_threads);
+}
+
+template <typename Real>
+void launch_matrix_copy_layout_cpu(
+    tenuon::core::MatrixView<const Real> src,
+    tenuon::core::MatrixView<Real> dst,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::matrix_copy_layout_cpu_avx2(src, dst, num_threads);
+            return;
+        }
+    }
+    matrix_copy_layout_cpu<Real>(src, dst, num_threads);
+}
+
+template <typename Real>
+void launch_matrix_add_layout_cpu(
+    tenuon::core::MatrixView<const Real> a,
+    tenuon::core::MatrixView<const Real> b,
+    tenuon::core::MatrixView<Real> dst,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::matrix_add_layout_cpu_avx2(a, b, dst, num_threads);
+            return;
+        }
+    }
+    matrix_add_layout_cpu<Real>(a, b, dst, num_threads);
+}
+
 // Explicit instantiations.
 template void launch_biot_savart_segment_eval_cpu<float>(
     tenuon::core::ConstVec3AoS<float>, SegmentSourceView<float>, tenuon::core::Vec3AoS<float>,
@@ -423,5 +511,40 @@ template void launch_laplace_polygon_pair_system_cpu<double>(
     tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, Polygon3DView<double>, double,
     const double*, tenuon::core::Index, PlaneLimit, double, FarFieldMode,
     tenuon::core::MatrixView<double>, double*, int);
+
+template void launch_laplace_polygon_double_sets_cpu<float>(
+    tenuon::core::ConstVec3AoS<double>, const Polygon3DView<double>*, const double*,
+    tenuon::core::Index, PlaneLimit, double, FarFieldMode,
+    tenuon::core::MatrixView<float>, int);
+template void launch_laplace_polygon_double_sets_cpu<double>(
+    tenuon::core::ConstVec3AoS<double>, const Polygon3DView<double>*, const double*,
+    tenuon::core::Index, PlaneLimit, double, FarFieldMode,
+    tenuon::core::MatrixView<double>, int);
+
+template void launch_laplace_polygon_velocity_single_cpu<float>(
+    tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, PlaneLimit, double, FarFieldMode,
+    float*, int);
+template void launch_laplace_polygon_velocity_single_cpu<double>(
+    tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, PlaneLimit, double, FarFieldMode,
+    double*, int);
+
+template void launch_laplace_polygon_velocity_double_cpu<float>(
+    tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, double, double, FarFieldMode,
+    float*, int);
+template void launch_laplace_polygon_velocity_double_cpu<double>(
+    tenuon::core::ConstVec3AoS<double>, Polygon3DView<double>, double, double, FarFieldMode,
+    double*, int);
+
+template void launch_matrix_copy_layout_cpu<float>(
+    tenuon::core::MatrixView<const float>, tenuon::core::MatrixView<float>, int);
+template void launch_matrix_copy_layout_cpu<double>(
+    tenuon::core::MatrixView<const double>, tenuon::core::MatrixView<double>, int);
+
+template void launch_matrix_add_layout_cpu<float>(
+    tenuon::core::MatrixView<const float>, tenuon::core::MatrixView<const float>,
+    tenuon::core::MatrixView<float>, int);
+template void launch_matrix_add_layout_cpu<double>(
+    tenuon::core::MatrixView<const double>, tenuon::core::MatrixView<const double>,
+    tenuon::core::MatrixView<double>, int);
 
 }  // namespace tenuon::ops

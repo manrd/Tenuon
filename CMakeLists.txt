@@ -92,6 +92,7 @@ set(TENUON_OPS_CPU_SOURCES
     src/ops/dispatch_cpu.cpp
     src/ops/biot_savart_avx2.cpp
     src/ops/laplace_polygon_avx2.cpp
+    src/ops/matrix_layout_avx2.cpp
 )
 if(NOT TENUON_CUDA_ACTIVE)
     tenuon_configure_cu_source("${TENUON_DENSE_LU_SRC}")
@@ -105,12 +106,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
         set_source_files_properties(
             src/ops/biot_savart_avx2.cpp
             src/ops/laplace_polygon_avx2.cpp
+            src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
         )
     else()
         set_source_files_properties(
             src/ops/biot_savart_avx2.cpp
             src/ops/laplace_polygon_avx2.cpp
+            src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off"
         )
     endif()

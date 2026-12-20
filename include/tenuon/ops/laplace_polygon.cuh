@@ -360,6 +360,7 @@ void precompute_polygons_3d_from_corners_cuda(
         corners, n_polys, out);
     TENUON_CUDA_CHECK(cudaGetLastError());
 }
+
 #endif
 
 namespace detail {
@@ -864,6 +865,153 @@ TENUON_HD TENUON_FORCEINLINE void eval_laplace_polygon_all(
     grad_d = v_loop;
 }
 
+/// Evaluate unit-density single-layer gradient +grad(Phi_S) without double-layer Biot-Savart loops.
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_laplace_polygon_single_grad(
+    const tenuon::core::Vec3<Real>& xp,
+    const Polygon3DElement<Real>& poly,
+    PlaneLimit plane_limit,
+    Real far_field_ratio,
+    FarFieldMode far_mode) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+
+    const V3 r_far_vec = xp - poly.far_center;
+    const Real r_far_sq = tenuon::core::dot(r_far_vec, r_far_vec);
+    const Real far_thresh = far_field_ratio * poly.diameter;
+    if (M::isfinite(far_field_ratio) && r_far_sq > far_thresh * far_thresh) {
+        const Real r = M::max(M::sqrt(r_far_sq), M::eps_floor());
+        const Real inv_r2 = Real(1) / (r * r);
+        const Real r3 = r * r * r;
+        if (far_mode == FarFieldMode::Quadrupole) {
+            const Real r5 = r3 * r * r;
+            const Real x_far = tenuon::core::dot(r_far_vec, poly.e1);
+            const Real y_far = tenuon::core::dot(r_far_vec, poly.e2);
+            const Real a =
+                poly.q_xx * x_far * x_far +
+                Real(2) * poly.q_xy * x_far * y_far +
+                poly.q_yy * y_far * y_far;
+            const Real q = poly.q_xx + poly.q_yy;
+            const Real qr_x = poly.q_xx * x_far + poly.q_xy * y_far;
+            const Real qr_y = poly.q_xy * x_far + poly.q_yy * y_far;
+            const V3 q_vec = poly.e1 * qr_x + poly.e2 * qr_y;
+            const Real radial_s = poly.area / r3 - (Real(1.5) * q - Real(7.5) * a * inv_r2) / r5;
+            return (r_far_vec * radial_s - q_vec * (Real(3) / r5)) * M::inv_4pi();
+        }
+        return r_far_vec * (M::inv_4pi() * poly.area / r3);
+    }
+
+    const V3 rel = xp - poly.origin;
+    const Real x_loc = tenuon::core::dot(rel, poly.e1);
+    const Real y_loc = tenuon::core::dot(rel, poly.e2);
+    const Real z_loc = tenuon::core::dot(rel, poly.normal);
+    const Real z2 = z_loc * z_loc;
+
+    const Real dx0 = x_loc - poly.x_loc[0];
+    const Real dy0 = y_loc - poly.y_loc[0];
+    const Real dx1 = x_loc - poly.x_loc[1];
+    const Real dy1 = y_loc - poly.y_loc[1];
+    const Real dx2 = x_loc - poly.x_loc[2];
+    const Real dy2 = y_loc - poly.y_loc[2];
+    const Real dx3 = x_loc - poly.x_loc[3];
+    const Real dy3 = y_loc - poly.y_loc[3];
+    const Real r0 = M::sqrt(dx0 * dx0 + dy0 * dy0 + z2);
+    const Real r1 = M::sqrt(dx1 * dx1 + dy1 * dy1 + z2);
+    const Real r2 = M::sqrt(dx2 * dx2 + dy2 * dy2 + z2);
+    const Real r3 = M::sqrt(dx3 * dx3 + dy3 * dy3 + z2);
+
+    const Real omega_pos = detail::polygon_solid_angle_pos(
+        x_loc, y_loc, z_loc, poly, r0, r1, r2, r3, plane_limit);
+
+    Real sum_vx = Real(0);
+    Real sum_vy = Real(0);
+    auto accum_edge = [&](int k, int kn, Real ra, Real rb) {
+        if ((poly.edge_mask & static_cast<std::uint8_t>(1U << k)) == 0U) {
+            return;
+        }
+        const Real qk = detail::edge_log_term(
+            x_loc, y_loc, z_loc,
+            poly.x_loc[k], poly.y_loc[k],
+            poly.x_loc[kn], poly.y_loc[kn],
+            ra, rb, poly.edge_len[k]);
+        sum_vx += poly.edge_sin[k] * qk;
+        sum_vy -= poly.edge_cos[k] * qk;
+    };
+    accum_edge(0, 1, r0, r1);
+    accum_edge(1, 2, r1, r2);
+    accum_edge(2, 3, r2, r3);
+    accum_edge(3, 0, r3, r0);
+
+    const Real gx_loc = M::inv_4pi() * sum_vx;
+    const Real gy_loc = M::inv_4pi() * sum_vy;
+    const Real gz_loc = M::inv_4pi() * omega_pos;
+    return poly.e1 * gx_loc + poly.e2 * gy_loc + poly.normal * gz_loc;
+}
+
+/// Evaluate unit-density double-layer gradient +grad(Phi_D) via far-field expansion or closed edge loop.
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_laplace_polygon_double_grad(
+    const tenuon::core::Vec3<Real>& xp,
+    const Polygon3DElement<Real>& poly,
+    Real reg_radius,
+    Real far_field_ratio,
+    FarFieldMode far_mode) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+
+    const V3 r_far_vec = xp - poly.far_center;
+    const Real r_far_sq = tenuon::core::dot(r_far_vec, r_far_vec);
+    const Real far_thresh = far_field_ratio * poly.diameter;
+    if (M::isfinite(far_field_ratio) && r_far_sq > far_thresh * far_thresh) {
+        const Real r = M::max(M::sqrt(r_far_sq), M::eps_floor());
+        const Real inv_r2 = Real(1) / (r * r);
+        const Real r3 = r * r * r;
+        const Real z_far = tenuon::core::dot(r_far_vec, poly.normal);
+        if (far_mode == FarFieldMode::Quadrupole) {
+            const Real r5 = r3 * r * r;
+            const Real r7 = r5 * r * r;
+            const Real x_far = tenuon::core::dot(r_far_vec, poly.e1);
+            const Real y_far = tenuon::core::dot(r_far_vec, poly.e2);
+            const Real a =
+                poly.q_xx * x_far * x_far +
+                Real(2) * poly.q_xy * x_far * y_far +
+                poly.q_yy * y_far * y_far;
+            const Real q = poly.q_xx + poly.q_yy;
+            const Real qr_x = poly.q_xx * x_far + poly.q_xy * y_far;
+            const Real qr_y = poly.q_xy * x_far + poly.q_yy * y_far;
+            const V3 q_vec = poly.e1 * qr_x + poly.e2 * qr_y;
+            const Real c_n = (Real(1.5) * q - Real(7.5) * a * inv_r2) / r5 - poly.area / r3;
+            const Real c_r = z_far * ((Real(52.5) * a * inv_r2 - Real(7.5) * q) / r7 + Real(3) * poly.area / r5);
+            const Real c_q = -Real(15) * z_far / r7;
+            return (poly.normal * c_n + r_far_vec * c_r + q_vec * c_q) * M::inv_4pi();
+        }
+        return (poly.normal - r_far_vec * (Real(3) * z_far * inv_r2)) * (-M::inv_4pi() * poly.area / r3);
+    }
+
+    V3 v_loop = V3::zero();
+    const bool use_cutoff = (reg_radius <= Real(0));
+    const Real rc2_eff = use_cutoff ? (poly.segment_tol * poly.segment_tol) : (reg_radius * reg_radius);
+    auto accum_edge = [&](int k, int kn) {
+        if ((poly.edge_mask & static_cast<std::uint8_t>(1U << k)) == 0U) {
+            return;
+        }
+        const SegmentSource<Real> edge_src{
+            {poly.corners_proj[k].x, poly.corners_proj[k].y, poly.corners_proj[k].z, M::inv_4pi()},
+            {poly.corners_proj[kn].x, poly.corners_proj[kn].y, poly.corners_proj[kn].z, rc2_eff},
+        };
+        if (use_cutoff) {
+            v_loop += eval_biot_savart_segment<Real, Regularization::Cutoff>(xp, edge_src);
+        } else {
+            v_loop += eval_biot_savart_segment<Real, Regularization::FiniteScully>(xp, edge_src);
+        }
+    };
+    accum_edge(0, 1);
+    accum_edge(1, 2);
+    accum_edge(2, 3);
+    accum_edge(3, 0);
+    return v_loop;
+}
+
 /// Fused dual-matrix functor assembling (Phi_D, Phi_S) in FP64 with cast to OutReal (float or double).
 template <typename OutReal>
 struct LaplaceDualMatrixFunctor {
@@ -1319,6 +1467,178 @@ void laplace_polygon_pair_system_cpu(
     }
 }
 
+namespace detail {
+
+inline void validate_double_sets_args(
+    tenuon::core::Index nt,
+    const Polygon3DView<double>* sets,
+    tenuon::core::Index n_sets,
+    double far_field_ratio,
+    tenuon::core::Index out_rows,
+    tenuon::core::Index out_cols,
+    bool out_is_null) {
+    validate_far_field_ratio(far_field_ratio);
+    if (n_sets <= 0) {
+        throw std::invalid_argument("double_sets requires at least one polygon set.");
+    }
+    if (sets == nullptr) {
+        throw std::invalid_argument("double_sets polygon view array must not be null.");
+    }
+    const tenuon::core::Index np = sets[0].size;
+    if (np < 0) {
+        throw std::invalid_argument("Polygon count must be non-negative.");
+    }
+    for (tenuon::core::Index s = 0; s < n_sets; ++s) {
+        if (sets[s].size != np) {
+            throw std::invalid_argument("All polygon sets must have the same count.");
+        }
+        if (np > 0 && sets[s].elems == nullptr) {
+            throw std::invalid_argument("Polygon set element pointer must not be null.");
+        }
+    }
+    if (out_rows != nt || out_cols != np) {
+        throw std::invalid_argument("out_double shape must match (N_t, M).");
+    }
+    if (nt > 0 && np > 0 && out_is_null) {
+        throw std::invalid_argument("out_double pointer must not be null.");
+    }
+}
+
+}  // namespace detail
+
+/// Evaluate left-to-right weighted sum of double-layer matrices on CPU (scalar reference).
+template <typename OutReal>
+void laplace_polygon_double_sets_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    const Polygon3DView<double>* sets,
+    const double* weights,
+    tenuon::core::Index n_sets,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    detail::validate_double_sets_args(
+        targets.size, sets, n_sets, far_field_ratio,
+        out_double.rows, out_double.cols, out_double.ptr == nullptr);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index np = sets[0].size;
+    if (nt <= 0 || np <= 0) {
+        return;
+    }
+
+    const bool run_par = (num_threads != 1) &&
+                         (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(np) >= 1024);
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        for (tenuon::core::Index j = 0; j < np; ++j) {
+            double acc = 0.0;
+            for (tenuon::core::Index s = 0; s < n_sets; ++s) {
+                const double w = (weights != nullptr) ? weights[s] : 1.0;
+                acc += w * eval_laplace_polygon_double_potential<double>(
+                               xp, sets[s].elems[j], plane_limit, far_field_ratio, far_mode);
+            }
+            out_double.at(i, j) = static_cast<OutReal>(acc);
+        }
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
+/// Evaluate single-layer velocity tensor +grad(Phi_S) of shape (N_t, M, 3) on CPU (scalar).
+template <typename OutReal>
+void laplace_polygon_velocity_single_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* TENUON_RESTRICT out,
+    int num_threads = 0) {
+    validate_far_field_ratio(far_field_ratio);
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index np = polys.size;
+    if (nt <= 0 || np <= 0) {
+        return;
+    }
+    if (out == nullptr) {
+        throw std::invalid_argument("velocity_single output pointer must not be null.");
+    }
+    const bool run_par = (num_threads != 1) &&
+                         (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(np) >= 1024);
+    const std::size_t row_stride = static_cast<std::size_t>(np) * 3U;
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        OutReal* row = out + static_cast<std::size_t>(i) * row_stride;
+        for (tenuon::core::Index j = 0; j < np; ++j) {
+            const auto v = eval_laplace_polygon_single_grad<double>(
+                xp, polys.elems[j], plane_limit, far_field_ratio, far_mode);
+            const std::size_t off = static_cast<std::size_t>(j) * 3U;
+            row[off + 0U] = static_cast<OutReal>(v.x);
+            row[off + 1U] = static_cast<OutReal>(v.y);
+            row[off + 2U] = static_cast<OutReal>(v.z);
+        }
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
+/// Evaluate double-layer velocity tensor +grad(Phi_D) of shape (N_t, M, 3) on CPU (scalar).
+template <typename OutReal>
+void laplace_polygon_velocity_double_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* TENUON_RESTRICT out,
+    int num_threads = 0) {
+    validate_far_field_ratio(far_field_ratio);
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index np = polys.size;
+    if (nt <= 0 || np <= 0) {
+        return;
+    }
+    if (out == nullptr) {
+        throw std::invalid_argument("velocity_double output pointer must not be null.");
+    }
+    const bool run_par = (num_threads != 1) &&
+                         (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(np) >= 1024);
+    const std::size_t row_stride = static_cast<std::size_t>(np) * 3U;
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto xp = targets.load(i);
+        OutReal* row = out + static_cast<std::size_t>(i) * row_stride;
+        for (tenuon::core::Index j = 0; j < np; ++j) {
+            const auto v = eval_laplace_polygon_double_grad<double>(
+                xp, polys.elems[j], reg_radius, far_field_ratio, far_mode);
+            const std::size_t off = static_cast<std::size_t>(j) * 3U;
+            row[off + 0U] = static_cast<OutReal>(v.x);
+            row[off + 1U] = static_cast<OutReal>(v.y);
+            row[off + 2U] = static_cast<OutReal>(v.z);
+        }
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
 #if TENUON_CUDA_DEVICE_COMPILATION
 namespace detail {
 
@@ -1709,6 +2029,225 @@ void laplace_polygon_pair_system_cuda(
             launch_dual(std::false_type{}, std::true_type{});
         }
     }
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+namespace detail {
+
+template <typename OutReal, int BLOCK_SIZE, int TILE_SIZE, bool ACCUMULATE>
+__global__ void laplace_polygon_double_set_tiled_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double weight,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double) {
+    __shared__ Polygon3DElement<double> s_polys[TILE_SIZE];
+
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE +
+        static_cast<tenuon::core::Index>(threadIdx.x);
+    const bool valid = (i < targets.size);
+    const tenuon::core::Vec3<double> xp =
+        valid ? targets.load(i) : tenuon::core::Vec3<double>::zero();
+
+    for (tenuon::core::Index tile_start = 0; tile_start < polys.size; tile_start += TILE_SIZE) {
+        const tenuon::core::Index tile_len =
+            (tile_start + TILE_SIZE <= polys.size) ? TILE_SIZE : (polys.size - tile_start);
+        for (tenuon::core::Index t = threadIdx.x; t < tile_len; t += BLOCK_SIZE) {
+            s_polys[t] = polys.elems[tile_start + t];
+        }
+        __syncthreads();
+
+        if (valid) {
+            for (tenuon::core::Index t = 0; t < tile_len; ++t) {
+                const double val = weight * eval_laplace_polygon_double_potential<double>(
+                    xp, s_polys[t], plane_limit, far_field_ratio, far_mode);
+                OutReal& dst = out_double.at(i, tile_start + t);
+                if constexpr (ACCUMULATE) {
+                    dst = static_cast<OutReal>(static_cast<double>(dst) + val);
+                } else {
+                    dst = static_cast<OutReal>(val);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <typename OutReal, int BLOCK_SIZE, int TILE_SIZE>
+__global__ void laplace_polygon_velocity_single_tiled_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* TENUON_RESTRICT out) {
+    __shared__ Polygon3DElement<double> s_polys[TILE_SIZE];
+
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE +
+        static_cast<tenuon::core::Index>(threadIdx.x);
+    const bool valid = (i < targets.size);
+    const tenuon::core::Vec3<double> xp =
+        valid ? targets.load(i) : tenuon::core::Vec3<double>::zero();
+    const std::size_t row_off =
+        valid ? (static_cast<std::size_t>(i) * static_cast<std::size_t>(polys.size) * 3U) : 0U;
+
+    for (tenuon::core::Index tile_start = 0; tile_start < polys.size; tile_start += TILE_SIZE) {
+        const tenuon::core::Index tile_len =
+            (tile_start + TILE_SIZE <= polys.size) ? TILE_SIZE : (polys.size - tile_start);
+        for (tenuon::core::Index t = threadIdx.x; t < tile_len; t += BLOCK_SIZE) {
+            s_polys[t] = polys.elems[tile_start + t];
+        }
+        __syncthreads();
+
+        if (valid) {
+            for (tenuon::core::Index t = 0; t < tile_len; ++t) {
+                const auto v = eval_laplace_polygon_single_grad<double>(
+                    xp, s_polys[t], plane_limit, far_field_ratio, far_mode);
+                const std::size_t off = row_off + static_cast<std::size_t>(tile_start + t) * 3U;
+                out[off + 0U] = static_cast<OutReal>(v.x);
+                out[off + 1U] = static_cast<OutReal>(v.y);
+                out[off + 2U] = static_cast<OutReal>(v.z);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <typename OutReal, int BLOCK_SIZE, int TILE_SIZE>
+__global__ void laplace_polygon_velocity_double_tiled_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* TENUON_RESTRICT out) {
+    __shared__ Polygon3DElement<double> s_polys[TILE_SIZE];
+
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE +
+        static_cast<tenuon::core::Index>(threadIdx.x);
+    const bool valid = (i < targets.size);
+    const tenuon::core::Vec3<double> xp =
+        valid ? targets.load(i) : tenuon::core::Vec3<double>::zero();
+    const std::size_t row_off =
+        valid ? (static_cast<std::size_t>(i) * static_cast<std::size_t>(polys.size) * 3U) : 0U;
+
+    for (tenuon::core::Index tile_start = 0; tile_start < polys.size; tile_start += TILE_SIZE) {
+        const tenuon::core::Index tile_len =
+            (tile_start + TILE_SIZE <= polys.size) ? TILE_SIZE : (polys.size - tile_start);
+        for (tenuon::core::Index t = threadIdx.x; t < tile_len; t += BLOCK_SIZE) {
+            s_polys[t] = polys.elems[tile_start + t];
+        }
+        __syncthreads();
+
+        if (valid) {
+            for (tenuon::core::Index t = 0; t < tile_len; ++t) {
+                const auto v = eval_laplace_polygon_double_grad<double>(
+                    xp, s_polys[t], reg_radius, far_field_ratio, far_mode);
+                const std::size_t off = row_off + static_cast<std::size_t>(tile_start + t) * 3U;
+                out[off + 0U] = static_cast<OutReal>(v.x);
+                out[off + 1U] = static_cast<OutReal>(v.y);
+                out[off + 2U] = static_cast<OutReal>(v.z);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+}  // namespace detail
+
+/// Evaluate left-to-right weighted sum of double-layer matrices on CUDA (zero-spill tiled).
+template <typename OutReal>
+void laplace_polygon_double_sets_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    const Polygon3DView<double>* sets,
+    const double* weights,
+    tenuon::core::Index n_sets,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "laplace_polygon_double_sets_cuda");
+    detail::validate_double_sets_args(
+        targets.size, sets, n_sets, far_field_ratio,
+        out_double.rows, out_double.cols, out_double.ptr == nullptr);
+    if (targets.size <= 0 || sets[0].size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    constexpr int kTile = 16;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    for (tenuon::core::Index s = 0; s < n_sets; ++s) {
+        const double w = (weights != nullptr) ? weights[s] : 1.0;
+        if (s == 0) {
+            detail::laplace_polygon_double_set_tiled_kernel<OutReal, kBlock, kTile, false>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
+        } else {
+            detail::laplace_polygon_double_set_tiled_kernel<OutReal, kBlock, kTile, true>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
+        }
+        TENUON_CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+/// Evaluate single-layer velocity tensor +grad(Phi_S) on CUDA (zero-spill tiled).
+template <typename OutReal>
+void laplace_polygon_velocity_single_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* TENUON_RESTRICT out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "laplace_polygon_velocity_single_cuda");
+    detail::validate_far_field_ratio(far_field_ratio);
+    if (targets.size <= 0 || polys.size <= 0) {
+        return;
+    }
+    if (out == nullptr) {
+        throw std::invalid_argument("velocity_single output pointer must not be null.");
+    }
+    constexpr int kBlock = 128;
+    constexpr int kTile = 16;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::laplace_polygon_velocity_single_tiled_kernel<OutReal, kBlock, kTile>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(
+            targets, polys, plane_limit, far_field_ratio, far_mode, out);
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+/// Evaluate double-layer velocity tensor +grad(Phi_D) on CUDA (zero-spill tiled).
+template <typename OutReal>
+void laplace_polygon_velocity_double_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* TENUON_RESTRICT out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "laplace_polygon_velocity_double_cuda");
+    detail::validate_far_field_ratio(far_field_ratio);
+    if (targets.size <= 0 || polys.size <= 0) {
+        return;
+    }
+    if (out == nullptr) {
+        throw std::invalid_argument("velocity_double output pointer must not be null.");
+    }
+    constexpr int kBlock = 128;
+    constexpr int kTile = 16;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::laplace_polygon_velocity_double_tiled_kernel<OutReal, kBlock, kTile>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(
+            targets, polys, reg_radius, far_field_ratio, far_mode, out);
     TENUON_CUDA_CHECK(cudaGetLastError());
 }
 #endif

@@ -22,10 +22,15 @@ __all__ = [
     "biot_savart_segment_eval",
     "biot_savart_segment_matrix",
     "fused_update_vec3",
+    "laplace_polygon_double_sets",
     "laplace_polygon_eval",
     "laplace_polygon_matrices",
     "laplace_polygon_pair_system",
     "laplace_polygon_single_matvec",
+    "laplace_polygon_velocity_double",
+    "laplace_polygon_velocity_single",
+    "matrix_add_layout",
+    "matrix_copy_layout",
     "precompute_polygons_3d",
 ]
 
@@ -1221,3 +1226,268 @@ def laplace_polygon_pair_system(
     else:
         out_rhs_ret = out_rhs if out_rhs is not None else rhs_2d
     return out_double, out_rhs_ret
+
+
+def laplace_polygon_double_sets(
+    targets,
+    poly_geoms,
+    weights=None,
+    *,
+    plane_limit: str = "minus_normal",
+    far_field_ratio: float = 5.0,
+    far_field_mode: str = "quadrupole",
+    layout: str = "row_major",
+    out_dtype=None,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate a left-to-right weighted sum of double-layer polygon matrices.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``, float64.
+    poly_geoms : sequence of Polygon3DGeom
+        One or more precomputed float64 polygon geometry sets with matching counts.
+    weights : array_like or None, optional
+        Optional CPU float64 weights of shape ``(len(poly_geoms),)``.
+    plane_limit : str, default="minus_normal"
+        On-plane jump limit: ``"minus_normal"``, ``"plus_normal"``, or
+        ``"principal_value"``.
+    far_field_ratio : float, default=5.0
+        Strictly positive far-field distance-to-diameter threshold.
+    far_field_mode : str, default="quadrupole"
+        Multipole order: ``"quadrupole"`` or ``"monopole"``.
+    layout : str, default="row_major"
+        Output matrix layout when *out* is None: ``"row_major"`` or ``"col_major"``.
+    out_dtype : str or dtype or None, optional
+        Output dtype (``"float64"`` or ``"float32"``).
+    out : array_like or None, optional
+        Preallocated output matrix of shape ``(N_t, N_p)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Weighted double-layer potential sum matrix of shape ``(N_t, N_p)``.
+    """
+    geoms_list = list(poly_geoms)
+    if not geoms_list:
+        raise ValueError("poly_geoms must contain at least one Polygon3DGeom.")
+    nt = int(targets.shape[0])
+    np_count = int(geoms_list[0].count)
+    if out is None:
+        if layout not in ("row_major", "col_major"):
+            raise ValueError(f"Unknown layout {layout!r}; expected 'row_major' or 'col_major'.")
+        order = "C" if layout == "row_major" else "F"
+        out = _alloc_like(targets, (nt, np_count), order=order, dtype=out_dtype)
+    w_arr = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
+    _tenuon.laplace_polygon_double_sets_into(
+        targets,
+        geoms_list,
+        w_arr,
+        plane_limit,
+        float(far_field_ratio),
+        far_field_mode,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def laplace_polygon_velocity_single(
+    targets,
+    poly_geom: Polygon3DGeom,
+    *,
+    plane_limit: str = "minus_normal",
+    far_field_ratio: float = 5.0,
+    far_field_mode: str = "quadrupole",
+    out_dtype=None,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate unit-density single-layer velocity tensor ``+grad(Phi_S)``.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``, float64.
+    poly_geom : Polygon3DGeom
+        Precomputed float64 polygon geometry.
+    plane_limit : str, default="minus_normal"
+        On-plane jump limit for the normal component.
+    far_field_ratio : float, default=5.0
+        Strictly positive far-field distance-to-diameter threshold.
+    far_field_mode : str, default="quadrupole"
+        Multipole order: ``"quadrupole"`` or ``"monopole"``.
+    out_dtype : str or dtype or None, optional
+        Output dtype (``"float64"`` or ``"float32"``).
+    out : array_like or None, optional
+        Preallocated output array of shape ``(N_t, N_p, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Velocity tensor of shape ``(N_t, N_p, 3)``.
+    """
+    nt = int(targets.shape[0])
+    np_count = int(poly_geom.count)
+    if out is None:
+        out = _alloc_like(targets, (nt, np_count, 3), dtype=out_dtype)
+    _tenuon.laplace_polygon_velocity_single_into(
+        targets,
+        poly_geom,
+        plane_limit,
+        float(far_field_ratio),
+        far_field_mode,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def laplace_polygon_velocity_double(
+    targets,
+    poly_geom: Polygon3DGeom,
+    *,
+    reg_radius: float = 0.0,
+    far_field_ratio: float = 5.0,
+    far_field_mode: str = "quadrupole",
+    out_dtype=None,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate unit-density double-layer velocity tensor ``+grad(Phi_D)``.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``, float64.
+    poly_geom : Polygon3DGeom
+        Precomputed float64 polygon geometry.
+    reg_radius : float, default=0.0
+        Edge core radius (<= 0 selects exact cutoff finite part).
+    far_field_ratio : float, default=5.0
+        Strictly positive far-field distance-to-diameter threshold.
+    far_field_mode : str, default="quadrupole"
+        Multipole order: ``"quadrupole"`` or ``"monopole"``.
+    out_dtype : str or dtype or None, optional
+        Output dtype (``"float64"`` or ``"float32"``).
+    out : array_like or None, optional
+        Preallocated output array of shape ``(N_t, N_p, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Velocity tensor of shape ``(N_t, N_p, 3)``.
+    """
+    nt = int(targets.shape[0])
+    np_count = int(poly_geom.count)
+    if out is None:
+        out = _alloc_like(targets, (nt, np_count, 3), dtype=out_dtype)
+    _tenuon.laplace_polygon_velocity_double_into(
+        targets,
+        poly_geom,
+        float(reg_radius),
+        float(far_field_ratio),
+        far_field_mode,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def matrix_copy_layout(
+    a,
+    *,
+    layout: str = "col_major",
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Copy a 2-D matrix into the requested contiguous layout preserving bit patterns.
+
+    Parameters
+    ----------
+    a : array_like
+        Two-dimensional C- or F-contiguous float32 or float64 matrix.
+    layout : str, default="col_major"
+        Destination layout when *out* is None: ``"col_major"`` or ``"row_major"``.
+    out : array_like or None, optional
+        Preallocated writable destination matrix with matching shape and dtype.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Copied matrix in the destination layout.
+    """
+    if out is None:
+        if layout not in ("row_major", "col_major"):
+            raise ValueError(f"Unknown layout {layout!r}; expected 'row_major' or 'col_major'.")
+        order = "C" if layout == "row_major" else "F"
+        out = _alloc_like(a, (int(a.shape[0]), int(a.shape[1])), order=order)
+    _tenuon.matrix_copy_layout_into(
+        a, out, _coerce_stream(stream), _coerce_num_threads(num_threads)
+    )
+    return out
+
+
+def matrix_add_layout(
+    a,
+    b,
+    *,
+    layout: str = "col_major",
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Add two 2-D matrices into the requested contiguous layout.
+
+    Parameters
+    ----------
+    a, b : array_like
+        Two-dimensional C- or F-contiguous float32 or float64 matrices of matching shape.
+    layout : str, default="col_major"
+        Destination layout when *out* is None: ``"col_major"`` or ``"row_major"``.
+    out : array_like or None, optional
+        Preallocated writable destination matrix with matching shape and dtype.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Sum matrix ``a + b`` in the destination layout.
+    """
+    if out is None:
+        if layout not in ("row_major", "col_major"):
+            raise ValueError(f"Unknown layout {layout!r}; expected 'row_major' or 'col_major'.")
+        order = "C" if layout == "row_major" else "F"
+        out = _alloc_like(a, (int(a.shape[0]), int(a.shape[1])), order=order)
+    _tenuon.matrix_add_layout_into(
+        a, b, out, _coerce_stream(stream), _coerce_num_threads(num_threads)
+    )
+    return out
