@@ -217,6 +217,39 @@ __global__ void tiled_assemble_dual_rowmajor_kernel(
     }
 }
 
+/// Flat small-matrix kernel: one thread per entry, coalesced in the destination
+/// layout. Used while the matrix is small, where the target grid alone cannot
+/// fill the device and shared-memory source reuse does not pay.
+template <typename TargetView, typename SourceView, typename OutReal, typename Functor,
+          int BLOCK_SIZE>
+__global__ void tiled_assemble_flat_kernel(
+    TargetView targets,
+    SourceView sources,
+    tenuon::core::MatrixView<OutReal> out,
+    Functor functor) {
+    const std::int64_t nt = targets.size;
+    const std::int64_t ns = sources.size;
+    const std::int64_t total = nt * ns;
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        tenuon::core::Index i = 0;
+        tenuon::core::Index j = 0;
+        if (out.layout == tenuon::core::Layout::ColMajor) {
+            i = static_cast<tenuon::core::Index>(idx % nt);
+            j = static_cast<tenuon::core::Index>(idx / nt);
+        } else {
+            i = static_cast<tenuon::core::Index>(idx / ns);
+            j = static_cast<tenuon::core::Index>(idx % ns);
+        }
+        out.at(i, j) = static_cast<OutReal>(functor.entry(targets.load(i), sources.load(j)));
+    }
+}
+
+/// Largest entry count that uses the flat assembly kernel (256 by 256).
+inline constexpr std::int64_t kFlatAssembleMaxEntries = 65536;
+
 template <int BLOCK_SIZE, int TILE_SIZE, typename TargetView, typename SourceView,
           typename OutReal, typename Functor>
 void tiled_assemble_cuda(
@@ -226,6 +259,16 @@ void tiled_assemble_cuda(
     Functor functor,
     const tenuon::core::Stream& stream) {
     tenuon::core::require_gpu_stream(stream, "tiled_assemble");
+    const std::int64_t total =
+        static_cast<std::int64_t>(targets.size) * static_cast<std::int64_t>(sources.size);
+    if (total <= kFlatAssembleMaxEntries) {
+        const int want = static_cast<int>((total + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        const int grid = (want < 4096) ? want : 4096;
+        tiled_assemble_flat_kernel<TargetView, SourceView, OutReal, Functor, BLOCK_SIZE>
+            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        return;
+    }
     if (out.layout == tenuon::core::Layout::ColMajor) {
         const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
         tiled_assemble_colmajor_kernel<
