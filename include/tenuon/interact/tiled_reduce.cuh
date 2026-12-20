@@ -12,6 +12,11 @@ namespace tenuon::interact {
 
 namespace detail {
 
+/// Target count up to which the source-split kernel is used. The split kernel
+/// trades redundant source-tile loads for 32 times more parallel work, which
+/// pays off while the target grid alone cannot fill the device.
+inline constexpr tenuon::core::Index kSourceSplitMaxTargets = 1024;
+
 template <int BLOCK_SIZE, int TARGETS_PER_THREAD, int TILE_SIZE,
           typename TargetView, typename SourceView, typename OutputView, typename Functor>
 void tiled_reduce_cuda(
@@ -91,6 +96,72 @@ __global__ void tiled_reduce_kernel(
     }
 }
 
+/// Source-split kernel: one warp per target, the 32 lanes share the source
+/// range. The lane partial sums are combined in lane order in shared memory,
+/// so the result is deterministic and repeatable.
+template <typename TargetView, typename SourceView, typename OutputView,
+          typename Functor, int BLOCK_SIZE, int TILE_SIZE>
+__global__ void tiled_reduce_split_kernel(
+    TargetView targets,
+    SourceView sources,
+    OutputView out,
+    Functor functor) {
+    using TargetT = typename Functor::target_type;
+    using SourceT = typename Functor::source_type;
+    using AccT = typename Functor::acc_type;
+
+    constexpr int kWarps = BLOCK_SIZE / 32;
+    __shared__ SourceT sh_src[TILE_SIZE];
+    __shared__ AccT sh_acc[kWarps * 32];
+
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x * kWarps + warp);
+    const bool valid = (i < nt);
+
+    TargetT reg_t{};
+    if (valid) {
+        reg_t = targets.load(i);
+    }
+    AccT acc = functor.zero();
+
+    for (tenuon::core::Index tile = 0; tile < ns; tile += TILE_SIZE) {
+        for (int load_idx = static_cast<int>(threadIdx.x); load_idx < TILE_SIZE;
+             load_idx += BLOCK_SIZE) {
+            const tenuon::core::Index sj = tile + static_cast<tenuon::core::Index>(load_idx);
+            if (sj < ns) {
+                sh_src[load_idx] = sources.load(sj);
+            }
+        }
+        __syncthreads();
+
+        const tenuon::core::Index tile_len =
+            (tile + TILE_SIZE <= ns) ? TILE_SIZE : (ns - tile);
+
+        if (valid) {
+            for (tenuon::core::Index j = static_cast<tenuon::core::Index>(lane);
+                 j < tile_len; j += 32) {
+                functor.accumulate(acc, reg_t, sh_src[j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    sh_acc[warp * 32 + lane] = acc;
+    __syncthreads();
+
+    if (valid && lane == 0) {
+        AccT total = sh_acc[warp * 32];
+        for (int q = 1; q < 32; ++q) {
+            functor.combine(total, sh_acc[warp * 32 + q]);
+        }
+        out.store(i, functor.finalize(reg_t, total));
+    }
+}
+
 template <int BLOCK_SIZE, int TARGETS_PER_THREAD, int TILE_SIZE,
           typename TargetView, typename SourceView, typename OutputView, typename Functor>
 void tiled_reduce_cuda(
@@ -100,6 +171,17 @@ void tiled_reduce_cuda(
     Functor functor,
     const tenuon::core::Stream& stream) {
     tenuon::core::require_gpu_stream(stream, "tiled_reduce");
+    if constexpr (TARGETS_PER_THREAD == 1) {
+        if (targets.size <= kSourceSplitMaxTargets) {
+            constexpr int kWarps = BLOCK_SIZE / 32;
+            const int grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
+            tiled_reduce_split_kernel<
+                TargetView, SourceView, OutputView, Functor, BLOCK_SIZE, TILE_SIZE>
+                <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     const int targets_per_block = BLOCK_SIZE * TARGETS_PER_THREAD;
     const int grid = static_cast<int>((targets.size + targets_per_block - 1) / targets_per_block);
     tiled_reduce_kernel<

@@ -445,6 +445,18 @@ struct SegmentReduceFunctor {
         }
     }
 
+    /// Combine two partial accumulators (source-split reduction).
+    TENUON_HD TENUON_FORCEINLINE void combine(acc_type& dst, const acc_type& src) const noexcept {
+        if constexpr (UseCompensated) {
+            dst.sum += src.sum;
+            dst.comp += src.comp;
+        } else {
+            dst.x += src.x;
+            dst.y += src.y;
+            dst.z += src.z;
+        }
+    }
+
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE output_type finalize(
         const target_type& /*t*/, const acc_type& acc) const noexcept {
         if constexpr (UseCompensated) {
@@ -495,6 +507,18 @@ struct RayReduceFunctor {
             acc.x += static_cast<AccReal>(v.x);
             acc.y += static_cast<AccReal>(v.y);
             acc.z += static_cast<AccReal>(v.z);
+        }
+    }
+
+    /// Combine two partial accumulators (source-split reduction).
+    TENUON_HD TENUON_FORCEINLINE void combine(acc_type& dst, const acc_type& src) const noexcept {
+        if constexpr (UseCompensated) {
+            dst.sum += src.sum;
+            dst.comp += src.comp;
+        } else {
+            dst.x += src.x;
+            dst.y += src.y;
+            dst.z += src.z;
         }
     }
 

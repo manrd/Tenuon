@@ -1075,6 +1075,14 @@ struct LaplaceEvalReduceFunctor {
         }
     }
 
+    /// Combine two partial accumulators (source-split reduction).
+    TENUON_HD TENUON_FORCEINLINE void combine(acc_type& dst, const acc_type& src) const noexcept {
+        dst.phi += src.phi;
+        dst.grad.x += src.grad.x;
+        dst.grad.y += src.grad.y;
+        dst.grad.z += src.grad.z;
+    }
+
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE output_type finalize(
         const target_type& /*t*/, const acc_type& acc) const noexcept {
         return acc;
