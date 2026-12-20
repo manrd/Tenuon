@@ -7,6 +7,7 @@
 #include "tenuon/core/views.hpp"
 #include "tenuon/ops/biot_savart.cuh"
 #include "tenuon/ops/biot_savart_loop.cuh"
+#include "tenuon/ops/biot_savart_vjp.cuh"
 #include "tenuon/ops/laplace_polygon.cuh"
 #include "tenuon/ops/matrix_layout.cuh"
 
@@ -257,6 +258,36 @@ void launch_biot_savart_polyline_diff_tensor_cpu(
     Real* out,
     int num_threads = 0);
 
+template <typename Real>
+void launch_biot_savart_open_polyline_masked_forward_cpu(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    tenuon::core::Index n_cols,
+    bool matrix_mode,
+    Real* out_matrix,
+    Real* out_eval,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_vjp_cpu(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    const Real* adj_matrix,
+    tenuon::core::Index n_cols,
+    bool has_adj_matrix,
+    PolylineVjpOut<Real> out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_2d_proj_vjp_cpu(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    const Real* adj_out,
+    Proj2DVjpOut<Real> out,
+    int num_threads = 0);
+
 #if TENUON_CUDA_ENABLED
 // ---------------------------------------------------------------------------
 // Biot-Savart and vec_ops CUDA entry points
@@ -504,6 +535,36 @@ void launch_biot_savart_polyline_diff_tensor_cuda(
     PolylineDiffView<Real> src,
     TargetCoreView<Real> target_core,
     Real* out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_masked_forward_cuda(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    tenuon::core::Index n_cols,
+    bool matrix_mode,
+    Real* out_matrix,
+    Real* out_eval,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_vjp_cuda(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    const Real* adj_matrix,
+    tenuon::core::Index n_cols,
+    bool has_adj_matrix,
+    PolylineVjpOut<Real> out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_2d_proj_vjp_cuda(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    const Real* adj_out,
+    Proj2DVjpOut<Real> out,
     const tenuon::core::Stream& stream);
 #endif
 

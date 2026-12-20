@@ -4,6 +4,7 @@
 #include "tenuon/interact/vec_ops.cuh"
 #include "tenuon/ops/biot_savart_avx2.hpp"
 #include "tenuon/ops/biot_savart_loop_avx2.hpp"
+#include "tenuon/ops/biot_savart_vjp_avx2.hpp"
 #include "tenuon/ops/laplace_polygon_avx2.hpp"
 #include "tenuon/ops/matrix_layout_avx2.hpp"
 
@@ -651,5 +652,84 @@ template void launch_biot_savart_polyline_diff_tensor_cpu<float>(
     tenuon::core::ConstVec3AoS<float>, PolylineDiffView<float>, TargetCoreView<float>, float*, int);
 template void launch_biot_savart_polyline_diff_tensor_cpu<double>(
     tenuon::core::ConstVec3AoS<double>, PolylineDiffView<double>, TargetCoreView<double>, double*, int);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_masked_forward_cpu(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    tenuon::core::Index n_cols,
+    bool matrix_mode,
+    Real* out_matrix,
+    Real* out_eval,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::biot_savart_open_polyline_masked_forward_cpu_avx2(
+                targets, sources, n_cols, matrix_mode, out_matrix, out_eval, num_threads);
+            return;
+        }
+    }
+    biot_savart_open_polyline_masked_forward_cpu<Real>(
+        targets, sources, n_cols, matrix_mode, out_matrix, out_eval, num_threads);
+}
+
+template <typename Real>
+void launch_biot_savart_open_polyline_vjp_cpu(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    const Real* adj_matrix,
+    tenuon::core::Index n_cols,
+    bool has_adj_matrix,
+    PolylineVjpOut<Real> out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::biot_savart_open_polyline_vjp_cpu_avx2(
+                targets, sources, adj_matrix, n_cols, has_adj_matrix, out, num_threads);
+            return;
+        }
+    }
+    biot_savart_open_polyline_vjp_cpu<Real>(
+        targets, sources, adj_matrix, n_cols, has_adj_matrix, out, num_threads);
+}
+
+template <typename Real>
+void launch_biot_savart_2d_proj_vjp_cpu(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    const Real* adj_out,
+    Proj2DVjpOut<Real> out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::biot_savart_2d_proj_vjp_cpu_avx2(
+                targets, sources, axis, target_core, adj_out, out, num_threads);
+            return;
+        }
+    }
+    biot_savart_2d_proj_vjp_cpu<Real>(
+        targets, sources, axis, target_core, adj_out, out, num_threads);
+}
+
+template void launch_biot_savart_open_polyline_masked_forward_cpu<float>(
+    MaskedTargetView<float>, MaskedPolylineView<float>, tenuon::core::Index, bool, float*, float*, int);
+template void launch_biot_savart_open_polyline_masked_forward_cpu<double>(
+    MaskedTargetView<double>, MaskedPolylineView<double>, tenuon::core::Index, bool, double*, double*, int);
+
+template void launch_biot_savart_open_polyline_vjp_cpu<float>(
+    MaskedTargetView<float>, MaskedPolylineView<float>, const float*, tenuon::core::Index, bool,
+    PolylineVjpOut<float>, int);
+template void launch_biot_savart_open_polyline_vjp_cpu<double>(
+    MaskedTargetView<double>, MaskedPolylineView<double>, const double*, tenuon::core::Index, bool,
+    PolylineVjpOut<double>, int);
+
+template void launch_biot_savart_2d_proj_vjp_cpu<float>(
+    OrientedTargetView<float>, Line2DSourceView<float>, tenuon::core::Vec3<float>,
+    TargetCoreView<float>, const float*, Proj2DVjpOut<float>, int);
+template void launch_biot_savart_2d_proj_vjp_cpu<double>(
+    OrientedTargetView<double>, Line2DSourceView<double>, tenuon::core::Vec3<double>,
+    TargetCoreView<double>, const double*, Proj2DVjpOut<double>, int);
 
 }  // namespace tenuon::ops

@@ -1,6 +1,7 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -13,6 +14,8 @@
 #include "tenuon/ops/biot_savart_avx2.hpp"
 #include "tenuon/ops/biot_savart_loop.cuh"
 #include "tenuon/ops/biot_savart_loop_avx2.hpp"
+#include "tenuon/ops/biot_savart_vjp.cuh"
+#include "tenuon/ops/biot_savart_vjp_avx2.hpp"
 #include "tenuon/ops/dispatch.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
@@ -784,6 +787,401 @@ void test_closed_loop_and_polyline_diff() {
     }
 }
 
+template <typename Real>
+void test_vjp_determinism_and_fd() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+
+    std::mt19937_64 rng(90210);
+    std::uniform_real_distribution<double> pos_dist(-2.0, 2.0);
+    std::uniform_real_distribution<double> dir_dist(-1.0, 1.0);
+    std::uniform_real_distribution<double> rc_dist(5e-3, 5e-2);
+    std::normal_distribution<double> w_dist(0.0, 1.0);
+
+    const Index kNt = 71;  // > 64 so nb = 3 > 1 exercises multi-block determinism
+    const Index kNs = 19;
+    const Index kNc = 7;
+
+    std::vector<Real> targets(static_cast<std::size_t>(kNt) * 3U);
+    std::vector<Real> tvec(static_cast<std::size_t>(kNt) * 3U);
+    std::vector<Real> target_rc2(kNt);
+    std::vector<std::int64_t> tg_grp(kNt), tg_id(kNt), tg_edge(kNt);
+    for (Index i = 0; i < kNt; ++i) {
+        const std::size_t o = static_cast<std::size_t>(i) * 3U;
+        targets[o + 0] = static_cast<Real>(pos_dist(rng));
+        targets[o + 1] = static_cast<Real>(pos_dist(rng));
+        targets[o + 2] = static_cast<Real>(pos_dist(rng));
+        tvec[o + 0] = static_cast<Real>(dir_dist(rng));
+        tvec[o + 1] = static_cast<Real>(dir_dist(rng));
+        tvec[o + 2] = static_cast<Real>(dir_dist(rng));
+        target_rc2[i] = static_cast<Real>(rc_dist(rng));
+        tg_grp[i] = i % 2;
+        tg_id[i] = i % 5;
+        tg_edge[i] = i % 11;
+    }
+
+    std::vector<Real> seg_a(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> seg_b(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> end_a(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> end_b(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> ray_dir(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> node_a(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> node_b(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> chain_end_a(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> chain_end_b(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> src_rc2(kNs), weight(kNs);
+    std::vector<std::int64_t> src_grp(kNs), src_id(kNs), edge_a(kNs), edge_b(kNs);
+    std::vector<std::int64_t> edge_ka(kNs), edge_kb(kNs), col_idx(kNs);
+    std::vector<std::int8_t> node_flags(kNs), chain_next(kNs);
+
+    for (Index j = 0; j < kNs; ++j) {
+        const std::size_t o = static_cast<std::size_t>(j) * 3U;
+        for (std::size_t c = 0; c < 3U; ++c) {
+            seg_a[o + c] = static_cast<Real>(pos_dist(rng));
+            seg_b[o + c] = static_cast<Real>(pos_dist(rng));
+            node_a[o + c] = static_cast<Real>(pos_dist(rng));
+            node_b[o + c] = static_cast<Real>(pos_dist(rng));
+            end_a[o + c] = static_cast<Real>(pos_dist(rng));
+            end_b[o + c] = static_cast<Real>(pos_dist(rng));
+            chain_end_a[o + c] = static_cast<Real>(pos_dist(rng));
+            chain_end_b[o + c] = static_cast<Real>(pos_dist(rng));
+        }
+        double dx = dir_dist(rng), dy = dir_dist(rng), dz = dir_dist(rng);
+        const double dn = std::sqrt(dx * dx + dy * dy + dz * dz) + 1e-12;
+        ray_dir[o + 0] = static_cast<Real>(dx / dn);
+        ray_dir[o + 1] = static_cast<Real>(dy / dn);
+        ray_dir[o + 2] = static_cast<Real>(dz / dn);
+        src_rc2[j] = static_cast<Real>(rc_dist(rng));
+        weight[j] = static_cast<Real>(w_dist(rng));
+        src_grp[j] = j % 2;
+        src_id[j] = j % 5;
+        edge_a[j] = (j * 2) % 11;
+        edge_b[j] = (j * 2 + 1) % 11;
+        edge_ka[j] = (j * 3) % 11;
+        edge_kb[j] = (j * 3 + 2) % 11;
+        col_idx[j] = j % kNc;
+        node_flags[j] = static_cast<std::int8_t>((j % 3 != 0) ? 1 : 0);
+        chain_next[j] = static_cast<std::int8_t>((j + 1 < kNs && j % 4 == 1) ? 1 : 0);
+    }
+
+    std::vector<Real> adj_mat(static_cast<std::size_t>(kNt) * kNc);
+    for (auto& v : adj_mat) {
+        v = static_cast<Real>(w_dist(rng));
+    }
+
+    struct PolyGradBuf {
+        std::vector<Real> g_targets, g_vec, g_target_rc2;
+        std::vector<Real> g_seg_a, g_seg_b, g_end_a, g_end_b, g_ray_dir, g_src_rc2, g_weight;
+        std::vector<Real> g_node_a, g_node_b, g_chain_end_a, g_chain_end_b;
+
+        PolyGradBuf(Index nt, Index ns)
+            : g_targets(static_cast<std::size_t>(nt) * 3U),
+              g_vec(static_cast<std::size_t>(nt) * 3U),
+              g_target_rc2(nt),
+              g_seg_a(static_cast<std::size_t>(ns) * 3U),
+              g_seg_b(static_cast<std::size_t>(ns) * 3U),
+              g_end_a(static_cast<std::size_t>(ns) * 3U),
+              g_end_b(static_cast<std::size_t>(ns) * 3U),
+              g_ray_dir(static_cast<std::size_t>(ns) * 3U),
+              g_src_rc2(ns),
+              g_weight(ns),
+              g_node_a(static_cast<std::size_t>(ns) * 3U),
+              g_node_b(static_cast<std::size_t>(ns) * 3U),
+              g_chain_end_a(static_cast<std::size_t>(ns) * 3U),
+              g_chain_end_b(static_cast<std::size_t>(ns) * 3U) {}
+
+        PolylineVjpOut<Real> view(bool with_nodes, bool with_chain) {
+            return {
+                g_targets.data(), g_vec.data(), g_target_rc2.data(),
+                g_seg_a.data(), g_seg_b.data(), g_end_a.data(), g_end_b.data(),
+                g_ray_dir.data(), g_src_rc2.data(), g_weight.data(),
+                with_nodes ? g_node_a.data() : nullptr,
+                with_nodes ? g_node_b.data() : nullptr,
+                with_chain ? g_chain_end_a.data() : nullptr,
+                with_chain ? g_chain_end_b.data() : nullptr,
+            };
+        }
+
+        bool bitwise_equal(const PolyGradBuf& o) const {
+            auto eq = [](const std::vector<Real>& a, const std::vector<Real>& b) {
+                return a.size() == b.size() &&
+                       std::memcmp(a.data(), b.data(), a.size() * sizeof(Real)) == 0;
+            };
+            return eq(g_targets, o.g_targets) && eq(g_vec, o.g_vec) &&
+                   eq(g_target_rc2, o.g_target_rc2) && eq(g_seg_a, o.g_seg_a) &&
+                   eq(g_seg_b, o.g_seg_b) && eq(g_end_a, o.g_end_a) &&
+                   eq(g_end_b, o.g_end_b) && eq(g_ray_dir, o.g_ray_dir) &&
+                   eq(g_src_rc2, o.g_src_rc2) && eq(g_weight, o.g_weight) &&
+                   eq(g_node_a, o.g_node_a) && eq(g_node_b, o.g_node_b) &&
+                   eq(g_chain_end_a, o.g_chain_end_a) && eq(g_chain_end_b, o.g_chain_end_b);
+        }
+    };
+
+    auto make_tv = [&]() {
+        MaskedTargetView<Real> tv{};
+        tv.pos = targets.data();
+        tv.vec = tvec.data();
+        tv.target_rc2 = target_rc2.data();
+        tv.target_group_i64 = tg_grp.data();
+        tv.target_id_i64 = tg_id.data();
+        tv.target_edge_i64 = tg_edge.data();
+        tv.use_cross_group = true;
+        tv.size = kNt;
+        return tv;
+    };
+    auto make_sv = [&](bool with_nodes, bool with_chain) {
+        MaskedPolylineView<Real> sv{};
+        sv.seg_a = seg_a.data();
+        sv.seg_b = seg_b.data();
+        sv.end_a = end_a.data();
+        sv.end_b = end_b.data();
+        sv.ray_dir = ray_dir.data();
+        sv.src_rc2 = src_rc2.data();
+        sv.weight = weight.data();
+        sv.src_group_i64 = src_grp.data();
+        sv.src_id_i64 = src_id.data();
+        sv.edge_a_i64 = edge_a.data();
+        sv.edge_b_i64 = edge_b.data();
+        sv.col_index_i64 = col_idx.data();
+        if (with_nodes) {
+            sv.node_a = node_a.data();
+            sv.node_b = node_b.data();
+            sv.node_flags = node_flags.data();
+            sv.edge_ka_i64 = edge_ka.data();
+            sv.edge_kb_i64 = edge_kb.data();
+        }
+        if (with_chain) {
+            sv.chain_end_a = chain_end_a.data();
+            sv.chain_end_b = chain_end_b.data();
+            sv.chain_next = chain_next.data();
+        }
+        sv.size = kNs;
+        return sv;
+    };
+
+    // Bitwise thread-count invariance for chained and unchained VJP.
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool wn = (mode >= 1);
+        const bool wc = (mode == 2);
+        const auto tv = make_tv();
+        const auto sv = make_sv(wn, wc);
+        PolyGradBuf b1(kNt, kNs), b2(kNt, kNs), b4(kNt, kNs);
+        biot_savart_open_polyline_vjp_cpu<Real>(tv, sv, adj_mat.data(), kNc, true, b1.view(wn, wc), 1);
+        biot_savart_open_polyline_vjp_cpu<Real>(tv, sv, adj_mat.data(), kNc, true, b2.view(wn, wc), 2);
+        biot_savart_open_polyline_vjp_cpu<Real>(tv, sv, adj_mat.data(), kNc, true, b4.view(wn, wc), 4);
+        TENUON_TEST_CHECK(b1.bitwise_equal(b2));
+        TENUON_TEST_CHECK(b1.bitwise_equal(b4));
+    }
+
+    // 2D projected VJP bitwise thread-count invariance.
+    std::vector<Real> p2d_src(static_cast<std::size_t>(kNs) * 3U);
+    std::vector<Real> p2d_str(kNs);
+    std::vector<Real> p2d_adj(kNt);
+    for (auto& v : p2d_src) v = static_cast<Real>(pos_dist(rng));
+    for (auto& v : p2d_str) v = static_cast<Real>(w_dist(rng));
+    for (auto& v : p2d_adj) v = static_cast<Real>(w_dist(rng));
+    const Vec3<Real> axis{Real(0), Real(1), Real(0)};
+    const OrientedTargetView<Real> otv{targets.data(), tvec.data(), kNt};
+    const Line2DSourceView<Real> lsv{
+        p2d_src.data(), p2d_str.data(), src_rc2.data(), Real(0), nullptr, kNs, src_grp.data()};
+    const TargetCoreView<Real> tcv{nullptr, target_rc2.data(), true, tg_grp.data()};
+
+    auto run_2d_vjp = [&](int nt_threads) {
+        struct Out {
+            std::vector<Real> gt, gn, gtr, gs, gw, gsr, ga;
+        } o{
+            std::vector<Real>(static_cast<std::size_t>(kNt) * 3U),
+            std::vector<Real>(static_cast<std::size_t>(kNt) * 3U),
+            std::vector<Real>(kNt),
+            std::vector<Real>(static_cast<std::size_t>(kNs) * 3U),
+            std::vector<Real>(kNs),
+            std::vector<Real>(kNs),
+            std::vector<Real>(3U),
+        };
+        Proj2DVjpOut<Real> v{
+            o.gt.data(), o.gn.data(), o.gtr.data(),
+            o.gs.data(), o.gw.data(), o.gsr.data(), o.ga.data()};
+        biot_savart_2d_proj_vjp_cpu<Real>(otv, lsv, axis, tcv, p2d_adj.data(), v, nt_threads);
+        return o;
+    };
+    const auto d1 = run_2d_vjp(1);
+    const auto d2 = run_2d_vjp(2);
+    const auto d4 = run_2d_vjp(4);
+    auto eq_vec = [](const std::vector<Real>& a, const std::vector<Real>& b) {
+        return std::memcmp(a.data(), b.data(), a.size() * sizeof(Real)) == 0;
+    };
+    TENUON_TEST_CHECK(eq_vec(d1.gt, d2.gt) && eq_vec(d1.gt, d4.gt));
+    TENUON_TEST_CHECK(eq_vec(d1.gs, d2.gs) && eq_vec(d1.gs, d4.gs));
+    TENUON_TEST_CHECK(eq_vec(d1.gw, d2.gw) && eq_vec(d1.gw, d4.gw));
+    TENUON_TEST_CHECK(eq_vec(d1.gsr, d2.gsr) && eq_vec(d1.gsr, d4.gsr));
+    TENUON_TEST_CHECK(eq_vec(d1.ga, d2.ga) && eq_vec(d1.ga, d4.ga));
+
+    // Double-precision central FD verification & AVX2 parity.
+    if constexpr (std::is_same_v<Real, double>) {
+        const double h = 1e-6;
+        for (int mode = 0; mode < 3; ++mode) {
+            const bool wn = (mode >= 1);
+            const bool wc = (mode == 2);
+            const auto tv = make_tv();
+            const auto sv = make_sv(wn, wc);
+            PolyGradBuf g(kNt, kNs);
+            biot_savart_open_polyline_vjp_cpu<double>(
+                tv, sv, adj_mat.data(), kNc, true, g.view(wn, wc), 1);
+
+            auto loss = [&]() {
+                std::vector<double> mat(static_cast<std::size_t>(kNt) * kNc, 0.0);
+                biot_savart_open_polyline_masked_forward_cpu<double>(
+                    make_tv(), make_sv(wn, wc), kNc, true, mat.data(), nullptr, 1);
+                double s = 0.0;
+                for (std::size_t k = 0; k < mat.size(); ++k) {
+                    s += mat[k] * adj_mat[k];
+                }
+                return s;
+            };
+            auto check_fd = [&](std::vector<double>& param, const std::vector<double>& grad,
+                                std::size_t idx) {
+                const double orig = param[idx];
+                param[idx] = orig + h;
+                const double lp = loss();
+                param[idx] = orig - h;
+                const double lm = loss();
+                param[idx] = orig;
+                const double fd = (lp - lm) / (2.0 * h);
+                const double tol = 1e-6 * (1.0 + std::abs(fd));
+                TENUON_TEST_CHECK(std::abs(grad[idx] - fd) <= tol);
+            };
+            check_fd(targets, g.g_targets, 10);
+            check_fd(tvec, g.g_vec, 11);
+            check_fd(target_rc2, g.g_target_rc2, 5);
+            check_fd(seg_a, g.g_seg_a, 7);
+            check_fd(seg_b, g.g_seg_b, 8);
+            check_fd(end_a, g.g_end_a, 9);
+            check_fd(end_b, g.g_end_b, 10);
+            check_fd(ray_dir, g.g_ray_dir, 12);
+            check_fd(src_rc2, g.g_src_rc2, 4);
+            check_fd(weight, g.g_weight, 4);
+            if (wn) {
+                check_fd(node_a, g.g_node_a, 4);  // j=1 has node_flags[1]=1
+                check_fd(node_b, g.g_node_b, 5);
+            }
+            if (wc) {
+                check_fd(chain_end_a, g.g_chain_end_a, 4);  // j=1 has chain_next[1]=1
+                check_fd(chain_end_b, g.g_chain_end_b, 5);
+            }
+        }
+
+        // 2D projected VJP FD check.
+        {
+            auto loss2d = [&](const Vec3<double>& ax) {
+                std::vector<double> out(kNt, 0.0);
+                const Line2DSourceView<double> s2{
+                    p2d_src.data(), p2d_str.data(), src_rc2.data(), 0.0, nullptr, kNs, src_grp.data()};
+                const TargetCoreView<double> tc2{nullptr, target_rc2.data(), true, tg_grp.data()};
+                biot_savart_2d_proj_cpu<double>(
+                    {targets.data(), tvec.data(), kNt}, s2, ax, tc2, out.data(), 1);
+                double s = 0.0;
+                for (Index i = 0; i < kNt; ++i) s += out[i] * p2d_adj[i];
+                return s;
+            };
+            auto chk = [&](std::vector<double>& param, const std::vector<double>& grad, std::size_t idx) {
+                const double orig = param[idx];
+                param[idx] = orig + h;
+                const double lp = loss2d(axis);
+                param[idx] = orig - h;
+                const double lm = loss2d(axis);
+                param[idx] = orig;
+                const double fd = (lp - lm) / (2.0 * h);
+                TENUON_TEST_CHECK(std::abs(grad[idx] - fd) <= 1e-6 * (1.0 + std::abs(fd)));
+            };
+            chk(targets, d1.gt, 6);
+            chk(tvec, d1.gn, 7);
+            chk(target_rc2, d1.gtr, 3);
+            chk(p2d_src, d1.gs, 9);
+            chk(p2d_str, d1.gw, 3);
+            chk(src_rc2, d1.gsr, 3);
+            const double fd_ax = (loss2d({axis.x + h, axis.y, axis.z}) -
+                                  loss2d({axis.x - h, axis.y, axis.z})) / (2.0 * h);
+            TENUON_TEST_CHECK(std::abs(d1.ga[0] - fd_ax) <= 1e-6 * (1.0 + std::abs(fd_ax)));
+        }
+
+        if (cpu_avx2_enabled()) {
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool wn = (mode >= 1);
+                const bool wc = (mode == 2);
+                const auto tv = make_tv();
+                const auto sv = make_sv(wn, wc);
+                std::vector<double> m_scl(static_cast<std::size_t>(kNt) * kNc, 0.0);
+                std::vector<double> m_avx(static_cast<std::size_t>(kNt) * kNc, 0.0);
+                std::vector<double> e_scl(static_cast<std::size_t>(kNt) * 3U, 0.0);
+                std::vector<double> e_avx(static_cast<std::size_t>(kNt) * 3U, 0.0);
+                biot_savart_open_polyline_masked_forward_cpu<double>(tv, sv, kNc, true, m_scl.data(), nullptr, 1);
+                tenuon::ops::detail::biot_savart_open_polyline_masked_forward_cpu_avx2(tv, sv, kNc, true, m_avx.data(), nullptr, 1);
+                biot_savart_open_polyline_masked_forward_cpu<double>(tv, sv, kNc, false, nullptr, e_scl.data(), 1);
+                tenuon::ops::detail::biot_savart_open_polyline_masked_forward_cpu_avx2(tv, sv, kNc, false, nullptr, e_avx.data(), 1);
+                for (std::size_t k = 0; k < m_scl.size(); ++k) {
+                    TENUON_TEST_CHECK(std::abs(m_avx[k] - m_scl[k]) <= 1e-12 * (1.0 + std::abs(m_scl[k])));
+                }
+                for (std::size_t k = 0; k < e_scl.size(); ++k) {
+                    TENUON_TEST_CHECK(std::abs(e_avx[k] - e_scl[k]) <= 1e-12 * (1.0 + std::abs(e_scl[k])));
+                }
+                PolyGradBuf gs(kNt, kNs), ga(kNt, kNs);
+                biot_savart_open_polyline_vjp_cpu<double>(tv, sv, adj_mat.data(), kNc, true, gs.view(wn, wc), 1);
+                tenuon::ops::detail::biot_savart_open_polyline_vjp_cpu_avx2(tv, sv, adj_mat.data(), kNc, true, ga.view(wn, wc), 1);
+                auto close = [](const std::vector<double>& a, const std::vector<double>& b) {
+                    for (std::size_t k = 0; k < a.size(); ++k) {
+                        TENUON_TEST_CHECK(std::abs(a[k] - b[k]) <= 1e-12 * (1.0 + std::abs(b[k])));
+                    }
+                };
+                close(ga.g_targets, gs.g_targets);
+                close(ga.g_vec, gs.g_vec);
+                close(ga.g_target_rc2, gs.g_target_rc2);
+                close(ga.g_seg_a, gs.g_seg_a);
+                close(ga.g_seg_b, gs.g_seg_b);
+                close(ga.g_end_a, gs.g_end_a);
+                close(ga.g_end_b, gs.g_end_b);
+                close(ga.g_ray_dir, gs.g_ray_dir);
+                close(ga.g_src_rc2, gs.g_src_rc2);
+                close(ga.g_weight, gs.g_weight);
+                if (wn) {
+                    close(ga.g_node_a, gs.g_node_a);
+                    close(ga.g_node_b, gs.g_node_b);
+                }
+                if (wc) {
+                    close(ga.g_chain_end_a, gs.g_chain_end_a);
+                    close(ga.g_chain_end_b, gs.g_chain_end_b);
+                }
+            }
+            struct OutD { std::vector<double> gt, gn, gtr, gs, gw, gsr, ga; };
+            OutD da{
+                std::vector<double>(static_cast<std::size_t>(kNt) * 3U),
+                std::vector<double>(static_cast<std::size_t>(kNt) * 3U),
+                std::vector<double>(kNt),
+                std::vector<double>(static_cast<std::size_t>(kNs) * 3U),
+                std::vector<double>(kNs),
+                std::vector<double>(kNs),
+                std::vector<double>(3U),
+            };
+            Proj2DVjpOut<double> va{
+                da.gt.data(), da.gn.data(), da.gtr.data(),
+                da.gs.data(), da.gw.data(), da.gsr.data(), da.ga.data()};
+            tenuon::ops::detail::biot_savart_2d_proj_vjp_cpu_avx2(
+                otv, lsv, axis, tcv, p2d_adj.data(), va, 1);
+            auto close = [](const std::vector<double>& a, const std::vector<double>& b) {
+                for (std::size_t k = 0; k < a.size(); ++k) {
+                    TENUON_TEST_CHECK(std::abs(a[k] - b[k]) <= 1e-12 * (1.0 + std::abs(b[k])));
+                }
+            };
+            close(da.gt, d1.gt);
+            close(da.gn, d1.gn);
+            close(da.gtr, d1.gtr);
+            close(da.gs, d1.gs);
+            close(da.gw, d1.gw);
+            close(da.gsr, d1.gsr);
+            close(da.ga, d1.ga);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -795,6 +1193,8 @@ int main() {
     test_2d_proj_and_open_polyline<double>();
     test_closed_loop_and_polyline_diff<float>();
     test_closed_loop_and_polyline_diff<double>();
+    test_vjp_determinism_and_fd<float>();
+    test_vjp_determinism_and_fd<double>();
     std::cout << "test_biot_savart: passed\n";
     return 0;
 }

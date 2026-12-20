@@ -14,12 +14,15 @@ __all__ = [
     "axpby",
     "axpbypcz",
     "biot_savart_2d_proj",
+    "biot_savart_2d_proj_vjp",
     "biot_savart_closed_loop_eval",
     "biot_savart_closed_loop_matrix",
     "biot_savart_closed_loop_tensor",
     "biot_savart_open_polyline_eval",
+    "biot_savart_open_polyline_masked_forward",
     "biot_savart_open_polyline_matrix",
     "biot_savart_open_polyline_tensor",
+    "biot_savart_open_polyline_vjp",
     "biot_savart_polyline_diff_eval",
     "biot_savart_polyline_diff_tensor",
     "biot_savart_ray_eval",
@@ -1827,3 +1830,366 @@ def biot_savart_polyline_diff_tensor(
         _coerce_num_threads(num_threads),
     )
     return out
+
+
+def biot_savart_open_polyline_masked_forward(
+    targets,
+    seg_a,
+    seg_b,
+    end_a,
+    end_b,
+    ray_dir,
+    src_rc2,
+    *,
+    target_vec=None,
+    target_rc2=None,
+    src_group=None,
+    target_group=None,
+    target_id=None,
+    src_id=None,
+    target_edge=None,
+    edge_a=None,
+    edge_b=None,
+    weight=None,
+    col_index=None,
+    node_a=None,
+    node_b=None,
+    node_flags=None,
+    edge_ka=None,
+    edge_kb=None,
+    chain_end_a=None,
+    chain_end_b=None,
+    chain_next=None,
+    n_cols: int | None = None,
+    matrix_mode: bool = False,
+    use_cross_group: bool = False,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate masked 5-part open-polyline Biot-Savart matrix rows or vector sums.
+
+    Supports optional split side nodes and continuation chains with
+    topology exclusion masks matching :func:`biot_savart_open_polyline_vjp`.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target point coordinates, shape ``(N_t, 3)``.
+    seg_a, seg_b, end_a, end_b, ray_dir : array_like
+        Source polyline segment endpoints, outer endpoints, and unit ray
+        directions, each of shape ``(N_s, 3)``.
+    src_rc2 : array_like
+        Squared source core radii, shape ``(N_s,)``.
+    target_vec : array_like or None, optional
+        Projection vectors of shape ``(N_t, 3)`` when *matrix_mode* is True.
+    target_rc2 : array_like or None, optional
+        Cross-group squared target core radii, shape ``(N_t,)``.
+    src_group, target_group : array_like or None, optional
+        Integer group identifiers for cross-group cores.
+    target_id, src_id, target_edge, edge_a, edge_b : array_like or None, optional
+        Integer topology exclusion identifiers.
+    weight : array_like or None, optional
+        Source scalar weights, shape ``(N_s,)``.
+    col_index : array_like or None, optional
+        Destination column indices for matrix mode, shape ``(N_s,)``.
+    node_a, node_b, node_flags, edge_ka, edge_kb : array_like or None, optional
+        Optional intermediate side split nodes, flags, and edge identifiers.
+    chain_end_a, chain_end_b, chain_next : array_like or None, optional
+        Optional chain continuation endpoints and flags.
+    n_cols : int or None, optional
+        Output column count in matrix mode. Defaults to ``N_s``.
+    matrix_mode : bool, default=False
+        If True, assemble matrix of shape ``(N_t, n_cols)``. Otherwise return
+        vector sum of shape ``(N_t, 3)``.
+    use_cross_group : bool, default=False
+        Enable cross-group core addition when groups differ.
+    out : array_like or None, optional
+        Optional preallocated output array.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Matrix of shape ``(N_t, n_cols)`` or vector sum of shape ``(N_t, 3)``.
+    """
+    nt = int(targets.shape[0])
+    ns = int(seg_a.shape[0])
+    nc = ns if n_cols is None else int(n_cols)
+    if out is None:
+        out = _alloc_like(targets, (nt, nc) if matrix_mode else (nt, 3))
+    _tenuon.biot_savart_open_polyline_masked_forward_into(
+        targets,
+        target_vec,
+        seg_a,
+        seg_b,
+        end_a,
+        end_b,
+        ray_dir,
+        src_rc2,
+        target_rc2,
+        src_group,
+        target_group,
+        target_id,
+        src_id,
+        target_edge,
+        edge_a,
+        edge_b,
+        weight,
+        col_index,
+        node_a,
+        node_b,
+        node_flags,
+        edge_ka,
+        edge_kb,
+        chain_end_a,
+        chain_end_b,
+        chain_next,
+        nc,
+        bool(matrix_mode),
+        bool(use_cross_group),
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def biot_savart_open_polyline_vjp(
+    targets,
+    target_vec,
+    seg_a,
+    seg_b,
+    end_a,
+    end_b,
+    ray_dir,
+    src_rc2,
+    *,
+    target_rc2=None,
+    src_group=None,
+    target_group=None,
+    target_id=None,
+    src_id=None,
+    target_edge=None,
+    edge_a=None,
+    edge_b=None,
+    weight=None,
+    col_index=None,
+    adj_matrix=None,
+    node_a=None,
+    node_b=None,
+    node_flags=None,
+    edge_ka=None,
+    edge_kb=None,
+    chain_end_a=None,
+    chain_end_b=None,
+    chain_next=None,
+    use_cross_group: bool = False,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Compute deterministic reverse-mode VJP of masked open-polyline Biot-Savart.
+
+    Uses a fixed row-block partition depending only on ``N_t`` and sums source
+    block contributions in ascending order, so outputs are bitwise identical
+    across CPU thread counts.
+
+    Parameters
+    ----------
+    targets, target_vec : array_like
+        Target positions and projection/adjoint vectors, shape ``(N_t, 3)``.
+    seg_a, seg_b, end_a, end_b, ray_dir : array_like
+        Source polyline geometry arrays, shape ``(N_s, 3)``.
+    src_rc2 : array_like
+        Squared source core radii, shape ``(N_s,)``.
+    adj_matrix : array_like or None, optional
+        Matrix-mode output adjoint of shape ``(N_t, n_cols)``. None selects
+        vector-eval mode where *target_vec* holds the output velocity adjoint.
+    node_a, node_b, node_flags, edge_ka, edge_kb : array_like or None, optional
+        Optional intermediate side split nodes, flags, and edge identifiers.
+    chain_end_a, chain_end_b, chain_next : array_like or None, optional
+        Optional chain continuation endpoints and flags.
+    use_cross_group : bool, default=False
+        Enable cross-group core addition when groups differ.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    tuple of array_like
+        ``(g_targets, g_vec, g_target_rc2, g_seg_a, g_seg_b, g_end_a, g_end_b,
+        g_ray_dir, g_src_rc2, g_weight)``, plus ``(g_node_a, g_node_b)`` when
+        split nodes are provided, plus ``(g_chain_end_a, g_chain_end_b)`` when
+        chain endpoints are provided.
+    """
+    nt = int(targets.shape[0])
+    ns = int(seg_a.shape[0])
+    g_targets = _alloc_like(targets, (nt, 3))
+    g_vec = _alloc_like(targets, (nt, 3))
+    g_target_rc2 = _alloc_like(targets, (nt,))
+    g_seg_a = _alloc_like(targets, (ns, 3))
+    g_seg_b = _alloc_like(targets, (ns, 3))
+    g_end_a = _alloc_like(targets, (ns, 3))
+    g_end_b = _alloc_like(targets, (ns, 3))
+    g_ray_dir = _alloc_like(targets, (ns, 3))
+    g_src_rc2 = _alloc_like(targets, (ns,))
+    g_weight = _alloc_like(targets, (ns,))
+    has_nodes = node_a is not None and node_b is not None
+    has_chain = chain_end_a is not None and chain_end_b is not None
+    g_node_a = _alloc_like(targets, (ns, 3)) if has_nodes else None
+    g_node_b = _alloc_like(targets, (ns, 3)) if has_nodes else None
+    g_chain_end_a = _alloc_like(targets, (ns, 3)) if has_chain else None
+    g_chain_end_b = _alloc_like(targets, (ns, 3)) if has_chain else None
+
+    _tenuon.biot_savart_open_polyline_vjp_into(
+        targets,
+        target_vec,
+        seg_a,
+        seg_b,
+        end_a,
+        end_b,
+        ray_dir,
+        src_rc2,
+        target_rc2,
+        src_group,
+        target_group,
+        target_id,
+        src_id,
+        target_edge,
+        edge_a,
+        edge_b,
+        weight,
+        col_index,
+        adj_matrix,
+        node_a,
+        node_b,
+        node_flags,
+        edge_ka,
+        edge_kb,
+        chain_end_a,
+        chain_end_b,
+        chain_next,
+        bool(use_cross_group),
+        g_targets,
+        g_vec,
+        g_target_rc2,
+        g_seg_a,
+        g_seg_b,
+        g_end_a,
+        g_end_b,
+        g_ray_dir,
+        g_src_rc2,
+        g_weight,
+        g_node_a,
+        g_node_b,
+        g_chain_end_a,
+        g_chain_end_b,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    res = (
+        g_targets,
+        g_vec,
+        g_target_rc2,
+        g_seg_a,
+        g_seg_b,
+        g_end_a,
+        g_end_b,
+        g_ray_dir,
+        g_src_rc2,
+        g_weight,
+    )
+    if has_chain:
+        return res + (g_node_a, g_node_b, g_chain_end_a, g_chain_end_b)
+    if has_nodes:
+        return res + (g_node_a, g_node_b)
+    return res
+
+
+def biot_savart_2d_proj_vjp(
+    targets,
+    normals,
+    sources,
+    strength,
+    axis,
+    adj_out,
+    *,
+    rc2=0.0,
+    src_group=None,
+    target_group=None,
+    target_rc2=None,
+    use_cross_group: bool = False,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Compute deterministic reverse-mode VJP of :func:`biot_savart_2d_proj`.
+
+    Parameters
+    ----------
+    targets, normals : array_like
+        Target coordinates and unit projection vectors, shape ``(N_t, 3)``.
+    sources : array_like
+        Source point coordinates, shape ``(N_s, 3)``.
+    strength : array_like
+        Per-source scalar strengths, shape ``(N_s,)``.
+    axis : array_like
+        Unit projection axis vector of length 3.
+    adj_out : array_like
+        Output adjoint vector of shape ``(N_t,)``.
+    rc2 : float or array_like, default=0.0
+        Squared core radius (scalar or shape ``(N_s,)``).
+    src_group, target_group, target_rc2 : array_like or None, optional
+        Optional cross-group core regularization arrays.
+    use_cross_group : bool, default=False
+        Enable cross-group core addition when groups differ.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    tuple of array_like
+        ``(g_targets, g_normals, g_target_rc2, g_sources, g_weight, g_src_rc2,
+        g_axis)``.
+    """
+    nt = int(targets.shape[0])
+    ns = int(sources.shape[0])
+    g_targets = _alloc_like(targets, (nt, 3))
+    g_normals = _alloc_like(targets, (nt, 3))
+    g_target_rc2 = _alloc_like(targets, (nt,))
+    g_sources = _alloc_like(targets, (ns, 3))
+    g_weight = _alloc_like(targets, (ns,))
+    g_src_rc2 = _alloc_like(targets, (ns,))
+    g_axis = _alloc_like(targets, (3,))
+    rc2_arr, rc2_scalar = _split_rc2(rc2)
+    ax = (float(axis[0]), float(axis[1]), float(axis[2]))
+    _tenuon.biot_savart_2d_proj_vjp_into(
+        targets,
+        normals,
+        sources,
+        strength,
+        ax,
+        rc2_arr,
+        rc2_scalar,
+        src_group,
+        target_group,
+        target_rc2,
+        bool(use_cross_group),
+        adj_out,
+        g_targets,
+        g_normals,
+        g_target_rc2,
+        g_sources,
+        g_weight,
+        g_src_rc2,
+        g_axis,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return g_targets, g_normals, g_target_rc2, g_sources, g_weight, g_src_rc2, g_axis

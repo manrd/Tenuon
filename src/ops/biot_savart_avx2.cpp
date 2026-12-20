@@ -566,86 +566,121 @@ void biot_savart_2d_proj_cpu_avx2(
         return;
     }
     const double inv_2pi_s = 2.0 * tenuon::core::Math<double>::inv_4pi();
-    const __m256d inv_2pi = _mm256_set1_pd(inv_2pi_s);
     const __m256d zero = _mm256_setzero_pd();
     const __m256d tiny = _mm256_set1_pd(tenuon::core::Math<double>::eps_floor());
 
-    constexpr tenuon::core::Index kMaxTargetTile = 32;
+    const bool use_cross = target_core.use_cross_group &&
+                           (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
+                           (target_core.target_rc2 != nullptr) &&
+                           (sources.src_group != nullptr || sources.src_group_i64 != nullptr);
+
     const std::int64_t total_pairs =
         static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns);
-    const bool run_par = should_run_parallel(num_threads, total_pairs, 512);
-    const int eff_threads = (num_threads == 0 && total_pairs <= 65536)
-        ? std::min(effective_tile_threads(0), 4)
-        : num_threads;
-    const int tile_threads = effective_tile_threads(eff_threads);
-    const tenuon::core::Index target_tile =
-        choose_simd_target_tile(nt, tile_threads, 2, 4, kMaxTargetTile);
-    const tenuon::core::Index n_tiles = (nt + target_tile - 1) / target_tile;
+    const tenuon::core::Index n_quads = nt / 4;
+    const int n_thr = effective_tile_threads(num_threads);
+    const bool run_par = (num_threads != 1) && (total_pairs >= 65536) && (n_quads >= 2);
 
-    run_parallel_tiles(n_tiles, run_par, eff_threads, [&](tenuon::core::Index tile_idx) {
-        const tenuon::core::Index i_base = tile_idx * target_tile;
-        const tenuon::core::Index tile_len =
-            (i_base + target_tile <= nt) ? target_tile : (nt - i_base);
-        const tenuon::core::Index n_vec = tile_len / 4;
-
-        alignas(32) double qx[kMaxTargetTile], qy[kMaxTargetTile], qz[kMaxTargetTile];
-        alignas(32) double anx[kMaxTargetTile], any[kMaxTargetTile], anz[kMaxTargetTile];
-        alignas(32) double acc[kMaxTargetTile];
-        for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-            const auto tgt = targets.load(i_base + k);
-            qx[k] = tgt.pos.x;
-            qy[k] = tgt.pos.y;
-            qz[k] = tgt.pos.z;
-            // Scalar triple product identity: dot(cross(axis, r), n) == dot(r, cross(n, axis)).
-            const tenuon::core::Vec3<double> an = tenuon::core::cross(tgt.normal, axis);
-            anx[k] = an.x;
-            any[k] = an.y;
-            anz[k] = an.z;
-            acc[k] = 0.0;
-        }
-
-        for (tenuon::core::Index j = 0; j < ns; ++j) {
-            const std::size_t off = static_cast<std::size_t>(j) * 3U;
-            const __m256d px = _mm256_set1_pd(sources.sources[off]);
-            const __m256d py = _mm256_set1_pd(sources.sources[off + 1U]);
-            const __m256d pz = _mm256_set1_pd(sources.sources[off + 2U]);
-            const double rc2_j = load_source_rc2(sources.rc2_src, sources.scalar_rc2, j);
-            const double g_j = sources.strength[j];
-            const __m256d g_fac = _mm256_mul_pd(inv_2pi, _mm256_set1_pd(g_j));
-
-            for (tenuon::core::Index v = 0; v < n_vec; ++v) {
-                const tenuon::core::Index k = v * 4;
-                const __m256d rx = _mm256_sub_pd(_mm256_load_pd(qx + k), px);
-                const __m256d ry = _mm256_sub_pd(_mm256_load_pd(qy + k), py);
-                const __m256d rz = _mm256_sub_pd(_mm256_load_pd(qz + k), pz);
-                const __m256d vn = avx2_dot3(
-                    rx, ry, rz, _mm256_load_pd(anx + k), _mm256_load_pd(any + k), _mm256_load_pd(anz + k));
-                const __m256d rc2 = avx2_load_rc2_vec(
-                    rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
-                const __m256d denom = _mm256_add_pd(avx2_dot3(rx, ry, rz, rx, ry, rz), rc2);
-                const __m256d fac = _mm256_div_pd(g_fac, _mm256_max_pd(denom, tiny));
-                const __m256d term = avx2_select(
-                    _mm256_cmp_pd(denom, zero, _CMP_GT_OQ), _mm256_mul_pd(vn, fac), zero);
-                _mm256_store_pd(acc + k, _mm256_add_pd(_mm256_load_pd(acc + k), term));
-            }
-            for (tenuon::core::Index k = n_vec * 4; k < tile_len; ++k) {
-                const tenuon::core::Vec3<double> r{
-                    qx[k] - sources.sources[off],
-                    qy[k] - sources.sources[off + 1U],
-                    qz[k] - sources.sources[off + 2U]};
-                const double rc2_eff = effective_rc2_any(
-                    rc2_j, i_base + k, j, sources.src_group, sources.src_group_i64, target_core);
-                const double denom = tenuon::core::dot(r, r) + rc2_eff;
-                if (denom > 0.0) {
-                    const double fac = inv_2pi_s * g_j / denom;
-                    acc[k] += (r.x * anx[k] + r.y * any[k] + r.z * anz[k]) * fac;
+    auto run_quad_range = [&](auto use_cross_tag, tenuon::core::Index q0, tenuon::core::Index q1) {
+        constexpr bool kCross = decltype(use_cross_tag)::value;
+        for (tenuon::core::Index q = q0; q < q1; ++q) {
+            const tenuon::core::Index i_base = q * 4;
+            alignas(32) double qx_a[4], qy_a[4], qz_a[4], anx_a[4], any_a[4], anz_a[4];
+            alignas(32) std::int64_t tg_q[4];
+            for (int l = 0; l < 4; ++l) {
+                const auto tgt = targets.load(i_base + l);
+                qx_a[l] = tgt.pos.x;
+                qy_a[l] = tgt.pos.y;
+                qz_a[l] = tgt.pos.z;
+                // Scalar triple product identity: dot(cross(axis, r), n) == dot(r, cross(n, axis)).
+                const tenuon::core::Vec3<double> an = tenuon::core::cross(tgt.normal, axis);
+                anx_a[l] = an.x;
+                any_a[l] = an.y;
+                anz_a[l] = an.z;
+                if constexpr (kCross) {
+                    tg_q[l] = detail::load_group_id(
+                        target_core.target_group, target_core.target_group_i64, i_base + l);
                 }
             }
+            const __m256d qx = _mm256_load_pd(qx_a);
+            const __m256d qy = _mm256_load_pd(qy_a);
+            const __m256d qz = _mm256_load_pd(qz_a);
+            const __m256d anx = _mm256_load_pd(anx_a);
+            const __m256d any = _mm256_load_pd(any_a);
+            const __m256d anz = _mm256_load_pd(anz_a);
+            const __m256i tg_v = kCross ? _mm256_load_si256(reinterpret_cast<const __m256i*>(tg_q)) : _mm256_setzero_si256();
+            const __m256d trc2_v = kCross ? _mm256_loadu_pd(target_core.target_rc2 + i_base) : zero;
+            __m256d acc = zero;
+
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const std::size_t off = static_cast<std::size_t>(j) * 3U;
+                const __m256d rx = _mm256_sub_pd(qx, _mm256_set1_pd(sources.sources[off]));
+                const __m256d ry = _mm256_sub_pd(qy, _mm256_set1_pd(sources.sources[off + 1U]));
+                const __m256d rz = _mm256_sub_pd(qz, _mm256_set1_pd(sources.sources[off + 2U]));
+                const __m256d vn = avx2_dot3(rx, ry, rz, anx, any, anz);
+                __m256d rc2 = _mm256_set1_pd(load_source_rc2(sources.rc2_src, sources.scalar_rc2, j));
+                if constexpr (kCross) {
+                    const std::int64_t sg_j =
+                        detail::load_group_id(sources.src_group, sources.src_group_i64, j);
+                    const __m256d eq_m = _mm256_castsi256_pd(
+                        _mm256_cmpeq_epi64(tg_v, _mm256_set1_epi64x(sg_j)));
+                    rc2 = _mm256_add_pd(rc2, _mm256_andnot_pd(eq_m, trc2_v));
+                }
+                const __m256d denom = _mm256_add_pd(avx2_dot3(rx, ry, rz, rx, ry, rz), rc2);
+                const __m256d g_fac = _mm256_set1_pd(inv_2pi_s * sources.strength[j]);
+                const __m256d fac = _mm256_div_pd(g_fac, _mm256_max_pd(denom, tiny));
+                const __m256d mask = _mm256_cmp_pd(denom, zero, _CMP_GT_OQ);
+                acc = _mm256_fmadd_pd(vn, _mm256_and_pd(mask, fac), acc);
+            }
+            _mm256_storeu_pd(out + i_base, acc);
         }
-        for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-            out[i_base + k] = acc[k];
+    };
+
+    if (run_par) {
+        const tenuon::core::Index n_chunks = std::min(n_quads, static_cast<tenuon::core::Index>(n_thr));
+        auto run_chunk = [&](tenuon::core::Index c) {
+            const tenuon::core::Index q0 = (n_quads * c) / n_chunks;
+            const tenuon::core::Index q1 = (n_quads * (c + 1)) / n_chunks;
+            if (use_cross) {
+                run_quad_range(std::true_type{}, q0, q1);
+            } else {
+                run_quad_range(std::false_type{}, q0, q1);
+            }
+        };
+        tenuon::core::parallel_for(n_chunks, num_threads, run_chunk, tenuon::core::CpuSchedule::Static);
+    } else if (n_quads > 0) {
+        if (use_cross) {
+            run_quad_range(std::true_type{}, 0, n_quads);
+        } else {
+            run_quad_range(std::false_type{}, 0, n_quads);
         }
-    }, tenuon::core::CpuSchedule::Dynamic);
+    }
+
+    for (tenuon::core::Index i = n_quads * 4; i < nt; ++i) {
+        const auto tgt = targets.load(i);
+        const tenuon::core::Vec3<double> an = tenuon::core::cross(tgt.normal, axis);
+        const std::int64_t tg_i = use_cross
+            ? detail::load_group_id(target_core.target_group, target_core.target_group_i64, i)
+            : 0;
+        const double trc2_i = use_cross ? target_core.target_rc2[i] : 0.0;
+        double acc = 0.0;
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            const std::size_t off = static_cast<std::size_t>(j) * 3U;
+            const tenuon::core::Vec3<double> r{
+                tgt.pos.x - sources.sources[off],
+                tgt.pos.y - sources.sources[off + 1U],
+                tgt.pos.z - sources.sources[off + 2U]};
+            const double rc2_j = load_source_rc2(sources.rc2_src, sources.scalar_rc2, j);
+            const std::int64_t sg_j = use_cross
+                ? detail::load_group_id(sources.src_group, sources.src_group_i64, j)
+                : 0;
+            const double rc2_eff = rc2_j + ((use_cross && tg_i != sg_j) ? trc2_i : 0.0);
+            const double denom = tenuon::core::dot(r, r) + rc2_eff;
+            if (denom > 0.0) {
+                acc += (r.x * an.x + r.y * an.y + r.z * an.z) * (inv_2pi_s * sources.strength[j] / denom);
+            }
+        }
+        out[i] = acc;
+    }
 #endif
 }
 

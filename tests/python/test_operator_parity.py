@@ -520,12 +520,64 @@ prc2 = rng.uniform(1e-4, 1e-2, size=8)
 pd_ev = ops.biot_savart_polyline_diff_eval(targets, pp, pidx, pdir, weight=pw, rc2=prc2)
 pd_ten = ops.biot_savart_polyline_diff_tensor(targets, pp, pidx, pdir, rc2=prc2)
 
+vns = 19
+vsa = rng.uniform(-2.0, 2.0, size=(vns, 3))
+vsb = rng.uniform(-2.0, 2.0, size=(vns, 3))
+vna = rng.uniform(-2.0, 2.0, size=(vns, 3))
+vnb = rng.uniform(-2.0, 2.0, size=(vns, 3))
+vea = rng.uniform(-2.0, 2.0, size=(vns, 3))
+veb = rng.uniform(-2.0, 2.0, size=(vns, 3))
+vca = rng.uniform(-2.0, 2.0, size=(vns, 3))
+vcb = rng.uniform(-2.0, 2.0, size=(vns, 3))
+vrd = rng.normal(size=(vns, 3))
+vrd /= np.linalg.norm(vrd, axis=1, keepdims=True)
+vrc2 = rng.uniform(5e-3, 5e-2, size=vns)
+vtrc2 = rng.uniform(5e-3, 5e-2, size=n_t)
+vw = rng.normal(size=vns)
+vsg = (np.arange(vns) % 2).astype(np.int64)
+vtg = (np.arange(n_t) % 2).astype(np.int64)
+vnf = (np.arange(vns) % 3 != 0).astype(np.int8)
+vcn = np.zeros(vns, dtype=np.int8)
+vcn[1:-1:4] = 1
+vcidx = (np.arange(vns) % 7).astype(np.int64)
+vadj = rng.normal(size=(n_t, 7))
+vf_m = ops.biot_savart_open_polyline_masked_forward(
+    targets, vsa, vsb, vea, veb, vrd, vrc2, target_vec=normals, target_rc2=vtrc2,
+    src_group=vsg, target_group=vtg, weight=vw, col_index=vcidx, n_cols=7,
+    node_a=vna, node_b=vnb, node_flags=vnf, chain_end_a=vca, chain_end_b=vcb, chain_next=vcn,
+    matrix_mode=True, use_cross_group=True,
+)
+vf_e = ops.biot_savart_open_polyline_masked_forward(
+    targets, vsa, vsb, vea, veb, vrd, vrc2, target_rc2=vtrc2,
+    src_group=vsg, target_group=vtg, weight=vw,
+    node_a=vna, node_b=vnb, node_flags=vnf, chain_end_a=vca, chain_end_b=vcb, chain_next=vcn,
+    matrix_mode=False, use_cross_group=True,
+)
+vg_plain = ops.biot_savart_open_polyline_vjp(
+    targets, normals, vsa, vsb, vea, veb, vrd, vrc2, target_rc2=vtrc2,
+    src_group=vsg, target_group=vtg, weight=vw, col_index=vcidx, adj_matrix=vadj,
+    use_cross_group=True,
+)
+vg_chain = ops.biot_savart_open_polyline_vjp(
+    targets, normals, vsa, vsb, vea, veb, vrd, vrc2, target_rc2=vtrc2,
+    src_group=vsg, target_group=vtg, weight=vw, col_index=vcidx, adj_matrix=vadj,
+    node_a=vna, node_b=vnb, node_flags=vnf, chain_end_a=vca, chain_end_b=vcb, chain_next=vcn,
+    use_cross_group=True,
+)
+vg_2d = ops.biot_savart_2d_proj_vjp(
+    targets, normals, vsa, vw, np.array([0.0, 1.0, 0.0]), np.ascontiguousarray(vadj[:, 0]), rc2=vrc2,
+    src_group=vsg, target_group=vtg, target_rc2=vtrc2, use_cross_group=True,
+)
+
 np.savez(
     sys.argv[1],
     avx2=np.array([int(tenuon.cpu_has_avx2())]),
     md=md, ms=ms, mv=mv, pd=pd, pr=pr, dsets=dsets, vs=vs, vd=vd, mc=mc, ma=ma,
     ev=ev, mat=mat, ten=ten, cl_ev=cl_ev, cl_mat=cl_mat, cl_ten=cl_ten,
-    pd_ev=pd_ev, pd_ten=pd_ten,
+    pd_ev=pd_ev, pd_ten=pd_ten, vf_m=vf_m, vf_e=vf_e,
+    vg_pt=vg_plain[0], vg_pa=vg_plain[3], vg_pw=vg_plain[9],
+    vg_ct=vg_chain[0], vg_ca=vg_chain[3], vg_ck=vg_chain[10], vg_cc=vg_chain[12],
+    vg_2t=vg_2d[0], vg_2s=vg_2d[3], vg_2w=vg_2d[4], vg_2a=vg_2d[6],
 )
 """
     import tempfile
@@ -546,6 +598,8 @@ np.savez(
             for key in (
                 "md", "ms", "mv", "pd", "pr", "dsets", "vs", "vd", "mc", "ma",
                 "ev", "mat", "ten", "cl_ev", "cl_mat", "cl_ten", "pd_ev", "pd_ten",
+                "vf_m", "vf_e", "vg_pt", "vg_pa", "vg_pw", "vg_ct", "vg_ca",
+                "vg_ck", "vg_cc", "vg_2t", "vg_2s", "vg_2w", "vg_2a",
             ):
                 assert np.allclose(a[key], s[key], rtol=1e-13, atol=1e-14), f"mismatch on {key}"
 

@@ -508,3 +508,431 @@ def test_closed_loop_and_polyline_diff_parity():
     ev_p = ops.biot_savart_closed_loop_eval(targets, corners, weight=weight, rc2=rc2_p)
     ev_full = ops.biot_savart_closed_loop_eval(targets, corners, weight=weight, rc2=rc2_p_full)
     assert np.allclose(ev_p, ev_full, rtol=1e-13, atol=1e-14)
+
+
+def test_biot_savart_vjp_fd_determinism_and_ventorum_parity():
+    rng = np.random.default_rng(202612)
+    nt, ns, nc = 73, 19, 7
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    tvec = rng.normal(size=(nt, 3))
+    seg_a = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    seg_b = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    node_a = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    node_b = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    end_a = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    end_b = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    chain_end_a = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    chain_end_b = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    ray_dir = rng.normal(size=(ns, 3))
+    ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+    src_rc2 = rng.uniform(5e-3, 5e-2, size=ns)
+    target_rc2 = rng.uniform(5e-3, 5e-2, size=nt)
+    weight = rng.normal(size=ns)
+    src_group = (np.arange(ns) % 2).astype(np.int64)
+    target_group = (np.arange(nt) % 2).astype(np.int64)
+    target_id = (np.arange(nt) % 5).astype(np.int64)
+    src_id = (np.arange(ns) % 5).astype(np.int64)
+    target_edge = (np.arange(nt) % 11).astype(np.int64)
+    edge_a = ((np.arange(ns) * 2) % 11).astype(np.int64)
+    edge_b = ((np.arange(ns) * 2 + 1) % 11).astype(np.int64)
+    edge_ka = ((np.arange(ns) * 3) % 11).astype(np.int64)
+    edge_kb = ((np.arange(ns) * 3 + 2) % 11).astype(np.int64)
+    col_index = (np.arange(ns) % nc).astype(np.int64)
+    node_flags = (np.arange(ns) % 3 != 0).astype(np.int8)
+    chain_next = np.zeros(ns, dtype=np.int8)
+    chain_next[1:-1:4] = 1
+    adj_mat = rng.normal(size=(nt, nc))
+
+    # Bitwise invariance across CPU thread counts and central FD verification.
+    h = 1e-6
+    for mode in ("plain", "nodes", "chain"):
+        extra = {}
+        if mode in ("nodes", "chain"):
+            extra.update(
+                node_a=node_a,
+                node_b=node_b,
+                node_flags=node_flags,
+                edge_ka=edge_ka,
+                edge_kb=edge_kb,
+            )
+        if mode == "chain":
+            extra.update(
+                chain_end_a=chain_end_a,
+                chain_end_b=chain_end_b,
+                chain_next=chain_next,
+            )
+
+        g1 = ops.biot_savart_open_polyline_vjp(
+            targets,
+            tvec,
+            seg_a,
+            seg_b,
+            end_a,
+            end_b,
+            ray_dir,
+            src_rc2,
+            target_rc2=target_rc2,
+            src_group=src_group,
+            target_group=target_group,
+            target_id=target_id,
+            src_id=src_id,
+            target_edge=target_edge,
+            edge_a=edge_a,
+            edge_b=edge_b,
+            weight=weight,
+            col_index=col_index,
+            adj_matrix=adj_mat,
+            use_cross_group=True,
+            num_threads=1,
+            **extra,
+        )
+        for n_thr in (2, 4):
+            gn = ops.biot_savart_open_polyline_vjp(
+                targets,
+                tvec,
+                seg_a,
+                seg_b,
+                end_a,
+                end_b,
+                ray_dir,
+                src_rc2,
+                target_rc2=target_rc2,
+                src_group=src_group,
+                target_group=target_group,
+                target_id=target_id,
+                src_id=src_id,
+                target_edge=target_edge,
+                edge_a=edge_a,
+                edge_b=edge_b,
+                weight=weight,
+                col_index=col_index,
+                adj_matrix=adj_mat,
+                use_cross_group=True,
+                num_threads=n_thr,
+                **extra,
+            )
+            for a_arr, b_arr in zip(g1, gn):
+                assert np.array_equal(a_arr, b_arr), f"bitwise drift in mode={mode}"
+
+        def _loss(
+            _t=targets,
+            _v=tvec,
+            _tr=target_rc2,
+            _sa=seg_a,
+            _sb=seg_b,
+            _ea=end_a,
+            _eb=end_b,
+            _rd=ray_dir,
+            _sr=src_rc2,
+            _w=weight,
+            _ex=extra,
+        ):
+            mat = ops.biot_savart_open_polyline_masked_forward(
+                _t,
+                _sa,
+                _sb,
+                _ea,
+                _eb,
+                _rd,
+                _sr,
+                target_vec=_v,
+                target_rc2=_tr,
+                src_group=src_group,
+                target_group=target_group,
+                target_id=target_id,
+                src_id=src_id,
+                target_edge=target_edge,
+                edge_a=edge_a,
+                edge_b=edge_b,
+                weight=_w,
+                col_index=col_index,
+                n_cols=nc,
+                matrix_mode=True,
+                use_cross_group=True,
+                **_ex,
+            )
+            return float(np.sum(mat * adj_mat))
+
+        for name, arr, grad, idx in (
+            ("targets", targets, g1[0], (4, 1)),
+            ("vec", tvec, g1[1], (4, 2)),
+            ("target_rc2", target_rc2, g1[2], (4,)),
+            ("seg_a", seg_a, g1[3], (1, 0)),
+            ("seg_b", seg_b, g1[4], (1, 1)),
+            ("end_a", end_a, g1[5], (1, 2)),
+            ("end_b", end_b, g1[6], (1, 0)),
+            ("ray_dir", ray_dir, g1[7], (1, 2)),
+            ("src_rc2", src_rc2, g1[8], (1,)),
+            ("weight", weight, g1[9], (1,)),
+        ):
+            orig = arr[idx]
+            arr[idx] = orig + h
+            lp = _loss()
+            arr[idx] = orig - h
+            lm = _loss()
+            arr[idx] = orig
+            fd = (lp - lm) / (2.0 * h)
+            assert np.isclose(grad[idx], fd, rtol=1e-6, atol=1e-7), f"FD mismatch on {mode}/{name}"
+
+        if mode == "chain":
+            # Eval mode (adj_matrix=None) FD check on chain_end_a[1, 0].
+            ge = ops.biot_savart_open_polyline_vjp(
+                targets,
+                tvec,
+                seg_a,
+                seg_b,
+                end_a,
+                end_b,
+                ray_dir,
+                src_rc2,
+                target_rc2=target_rc2,
+                src_group=src_group,
+                target_group=target_group,
+                target_id=target_id,
+                src_id=src_id,
+                target_edge=target_edge,
+                edge_a=edge_a,
+                edge_b=edge_b,
+                weight=weight,
+                use_cross_group=True,
+                **extra,
+            )
+
+            def _loss_ev(_ex=extra):
+                ev = ops.biot_savart_open_polyline_masked_forward(
+                    targets,
+                    seg_a,
+                    seg_b,
+                    end_a,
+                    end_b,
+                    ray_dir,
+                    src_rc2,
+                    target_rc2=target_rc2,
+                    src_group=src_group,
+                    target_group=target_group,
+                    target_id=target_id,
+                    src_id=src_id,
+                    target_edge=target_edge,
+                    edge_a=edge_a,
+                    edge_b=edge_b,
+                    weight=weight,
+                    matrix_mode=False,
+                    use_cross_group=True,
+                    **_ex,
+                )
+                return float(np.sum(ev * tvec))
+
+            orig = chain_end_a[1, 0]
+            chain_end_a[1, 0] = orig + h
+            lp = _loss_ev()
+            chain_end_a[1, 0] = orig - h
+            lm = _loss_ev()
+            chain_end_a[1, 0] = orig
+            fd = (lp - lm) / (2.0 * h)
+            assert np.isclose(ge[12][1, 0], fd, rtol=1e-6, atol=1e-7)
+
+    # 2D projected Biot-Savart VJP FD + bitwise thread-count invariance.
+    p2d_src = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    p2d_str = rng.normal(size=ns)
+    axis = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    adj_2d = rng.normal(size=nt)
+    r2_1 = ops.biot_savart_2d_proj_vjp(
+        targets,
+        tvec,
+        p2d_src,
+        p2d_str,
+        axis,
+        adj_2d,
+        rc2=src_rc2,
+        src_group=src_group,
+        target_group=target_group,
+        target_rc2=target_rc2,
+        use_cross_group=True,
+        num_threads=1,
+    )
+    for n_thr in (2, 4):
+        r2_n = ops.biot_savart_2d_proj_vjp(
+            targets,
+            tvec,
+            p2d_src,
+            p2d_str,
+            axis,
+            adj_2d,
+            rc2=src_rc2,
+            src_group=src_group,
+            target_group=target_group,
+            target_rc2=target_rc2,
+            use_cross_group=True,
+            num_threads=n_thr,
+        )
+        for a_arr, b_arr in zip(r2_1, r2_n):
+            assert np.array_equal(a_arr, b_arr)
+
+    def _loss_2d(_ax=axis):
+        out = ops.biot_savart_2d_proj(
+            targets,
+            tvec,
+            p2d_src,
+            p2d_str,
+            _ax,
+            rc2=src_rc2,
+            src_group=src_group,
+            target_group=target_group,
+            target_rc2=target_rc2,
+            use_cross_group=True,
+        )
+        return float(np.sum(out * adj_2d))
+
+    for arr, grad, idx in (
+        (targets, r2_1[0], (3, 0)),
+        (tvec, r2_1[1], (3, 2)),
+        (target_rc2, r2_1[2], (3,)),
+        (p2d_src, r2_1[3], (2, 2)),
+        (p2d_str, r2_1[4], (2,)),
+        (src_rc2, r2_1[5], (2,)),
+    ):
+        orig = arr[idx]
+        arr[idx] = orig + h
+        lp = _loss_2d()
+        arr[idx] = orig - h
+        lm = _loss_2d()
+        arr[idx] = orig
+        fd = (lp - lm) / (2.0 * h)
+        assert np.isclose(grad[idx], fd, rtol=1e-6, atol=1e-7)
+
+    # Ventorum vortex_vjp reference parity (when Ventorum is importable).
+    vv = pytest.importorskip("ventorum.aero.vortex_vjp")
+    node_a_v = node_a.copy()
+    node_b_v = node_b.copy()
+    straight_mask = node_flags == 0
+    node_a_v[straight_mask] = end_a[straight_mask]
+    node_b_v[straight_mask] = end_b[straight_mask]
+    kink_vv = (node_a_v, node_b_v, edge_ka, edge_kb, node_flags, chain_end_a, chain_end_b, chain_next)
+    m_ref = vv.horseshoe_forward(
+        targets,
+        tvec,
+        seg_a,
+        seg_b,
+        end_a,
+        end_b,
+        ray_dir,
+        src_rc2,
+        target_rc2,
+        src_group,
+        target_group,
+        target_id,
+        src_id,
+        target_edge,
+        edge_a,
+        edge_b,
+        weight,
+        col_index,
+        nc,
+        0,
+        True,
+        kink_vv,
+    )
+    m_got = ops.biot_savart_open_polyline_masked_forward(
+        targets,
+        seg_a,
+        seg_b,
+        end_a,
+        end_b,
+        ray_dir,
+        src_rc2,
+        target_vec=tvec,
+        target_rc2=target_rc2,
+        src_group=src_group,
+        target_group=target_group,
+        target_id=target_id,
+        src_id=src_id,
+        target_edge=target_edge,
+        edge_a=edge_a,
+        edge_b=edge_b,
+        weight=weight,
+        col_index=col_index,
+        node_a=node_a_v,
+        node_b=node_b_v,
+        node_flags=node_flags,
+        edge_ka=edge_ka,
+        edge_kb=edge_kb,
+        chain_end_a=chain_end_a,
+        chain_end_b=chain_end_b,
+        chain_next=chain_next,
+        n_cols=nc,
+        matrix_mode=True,
+        use_cross_group=True,
+    )
+    assert np.allclose(m_got, m_ref, rtol=1e-12, atol=1e-13)
+
+    g_ref = vv.horseshoe_vjp(
+        targets,
+        tvec,
+        seg_a,
+        seg_b,
+        end_a,
+        end_b,
+        ray_dir,
+        src_rc2,
+        target_rc2,
+        src_group,
+        target_group,
+        target_id,
+        src_id,
+        target_edge,
+        edge_a,
+        edge_b,
+        weight,
+        col_index,
+        adj_mat,
+        True,
+        kink_vv,
+    )
+    g_got = ops.biot_savart_open_polyline_vjp(
+        targets,
+        tvec,
+        seg_a,
+        seg_b,
+        end_a,
+        end_b,
+        ray_dir,
+        src_rc2,
+        target_rc2=target_rc2,
+        src_group=src_group,
+        target_group=target_group,
+        target_id=target_id,
+        src_id=src_id,
+        target_edge=target_edge,
+        edge_a=edge_a,
+        edge_b=edge_b,
+        weight=weight,
+        col_index=col_index,
+        adj_matrix=adj_mat,
+        use_cross_group=True,
+        node_a=node_a_v,
+        node_b=node_b_v,
+        node_flags=node_flags,
+        edge_ka=edge_ka,
+        edge_kb=edge_kb,
+        chain_end_a=chain_end_a,
+        chain_end_b=chain_end_b,
+        chain_next=chain_next,
+    )
+    for idx_g, (got_a, ref_a) in enumerate(zip(g_got, g_ref)):
+        assert np.allclose(got_a, ref_a, rtol=1e-12, atol=1e-13), f"vortex_vjp mismatch idx={idx_g}"
+
+    t_ref = vv.trefftz_vjp(
+        targets,
+        tvec,
+        p2d_src,
+        p2d_str,
+        axis,
+        src_rc2,
+        target_rc2,
+        src_group,
+        target_group,
+        True,
+        adj_2d,
+    )
+    for idx_t, (got_a, ref_a) in enumerate(zip(r2_1, t_ref)):
+        assert np.allclose(got_a, ref_a, rtol=1e-12, atol=1e-13), f"trefftz_vjp mismatch idx={idx_t}"

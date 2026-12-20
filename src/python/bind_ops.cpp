@@ -2108,6 +2108,799 @@ void bind_ops(nb::module_& m) {
         nb::arg("out"),
         nb::arg("stream") = nullptr,
         nb::arg("num_threads") = 0);
+
+    // -----------------------------------------------------------------------
+    // Deterministic reverse-mode Biot-Savart VJP operators
+    // -----------------------------------------------------------------------
+    auto is_i8_or_bool = [](const nb::dlpack::dtype& d) {
+        return d.lanes == 1 && d.bits == 8 &&
+               (d.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) ||
+                d.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool));
+    };
+
+    auto check_opt_idx = [](const std::optional<nb::ndarray<nb::ro>>& arr,
+                            tenuon::core::Backend backend,
+                            tenuon::core::Index len,
+                            const char* name) {
+        if (!arr.has_value()) {
+            return;
+        }
+        require_1d_len(*arr, len, name);
+        require_matching_backend(backend, *arr, name);
+        if (!(is_int32(arr->dtype()) || is_int64(arr->dtype()))) {
+            throw nb::value_error((std::string(name) + " must be int32 or int64").c_str());
+        }
+    };
+
+    auto check_opt_flag = [is_i8_or_bool](const std::optional<nb::ndarray<nb::ro>>& arr,
+                                          tenuon::core::Backend backend,
+                                          tenuon::core::Index len,
+                                          const char* name) {
+        if (!arr.has_value()) {
+            return;
+        }
+        require_1d_len(*arr, len, name);
+        require_matching_backend(backend, *arr, name);
+        if (!(is_i8_or_bool(arr->dtype()) || is_int64(arr->dtype()))) {
+            throw nb::value_error((std::string(name) + " must be int8, bool, or int64").c_str());
+        }
+    };
+
+    m.def(
+        "biot_savart_open_polyline_masked_forward_into",
+        [check_opt_idx, check_opt_flag, is_i8_or_bool](
+            const nb::ndarray<nb::ro>& targets,
+            const std::optional<nb::ndarray<nb::ro>>& target_vec,
+            const nb::ndarray<nb::ro>& seg_a,
+            const nb::ndarray<nb::ro>& seg_b,
+            const nb::ndarray<nb::ro>& end_a,
+            const nb::ndarray<nb::ro>& end_b,
+            const nb::ndarray<nb::ro>& ray_dir,
+            const nb::ndarray<nb::ro>& src_rc2,
+            const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+            const std::optional<nb::ndarray<nb::ro>>& src_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_id,
+            const std::optional<nb::ndarray<nb::ro>>& src_id,
+            const std::optional<nb::ndarray<nb::ro>>& target_edge,
+            const std::optional<nb::ndarray<nb::ro>>& edge_a,
+            const std::optional<nb::ndarray<nb::ro>>& edge_b,
+            const std::optional<nb::ndarray<nb::ro>>& weight,
+            const std::optional<nb::ndarray<nb::ro>>& col_index,
+            const std::optional<nb::ndarray<nb::ro>>& node_a,
+            const std::optional<nb::ndarray<nb::ro>>& node_b,
+            const std::optional<nb::ndarray<nb::ro>>& node_flags,
+            const std::optional<nb::ndarray<nb::ro>>& edge_ka,
+            const std::optional<nb::ndarray<nb::ro>>& edge_kb,
+            const std::optional<nb::ndarray<nb::ro>>& chain_end_a,
+            const std::optional<nb::ndarray<nb::ro>>& chain_end_b,
+            const std::optional<nb::ndarray<nb::ro>>& chain_next,
+            tenuon::core::Index n_cols,
+            bool matrix_mode,
+            bool use_cross_group,
+            const nb::ndarray<>& out,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(seg_a, "seg_a");
+            require_vec3_array(seg_b, "seg_b");
+            require_vec3_array(end_a, "end_a");
+            require_vec3_array(end_b, "end_b");
+            require_vec3_array(ray_dir, "ray_dir");
+            require_c_contiguous(src_rc2, "src_rc2");
+            require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto ns = tenuon::core::checked_index(seg_a.shape(0), "seg_a");
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            if (static_cast<tenuon::core::Index>(seg_b.shape(0)) != ns ||
+                static_cast<tenuon::core::Index>(end_a.shape(0)) != ns ||
+                static_cast<tenuon::core::Index>(end_b.shape(0)) != ns ||
+                static_cast<tenuon::core::Index>(ray_dir.shape(0)) != ns) {
+                throw nb::value_error("All source geometry arrays must have shape (N_s, 3)");
+            }
+            require_1d_len(src_rc2, ns, "src_rc2");
+            for (const auto& pair : {std::pair{&seg_a, "seg_a"}, std::pair{&seg_b, "seg_b"},
+                                     std::pair{&end_a, "end_a"}, std::pair{&end_b, "end_b"},
+                                     std::pair{&ray_dir, "ray_dir"}, std::pair{&src_rc2, "src_rc2"}}) {
+                require_matching_backend(backend, *pair.first, pair.second);
+                require_matching_dtype(dt, *pair.first, pair.second);
+            }
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, out, "out");
+            if (matrix_mode) {
+                if (!target_vec.has_value()) {
+                    throw nb::value_error("target_vec is required when matrix_mode is true");
+                }
+                require_vec3_array(*target_vec, "target_vec");
+                if (static_cast<tenuon::core::Index>(target_vec->shape(0)) != nt) {
+                    throw nb::value_error("target_vec must have shape (N_t, 3)");
+                }
+                require_matching_backend(backend, *target_vec, "target_vec");
+                require_matching_dtype(dt, *target_vec, "target_vec");
+                if (out.ndim() != 2 ||
+                    static_cast<tenuon::core::Index>(out.shape(0)) != nt ||
+                    static_cast<tenuon::core::Index>(out.shape(1)) != n_cols) {
+                    throw nb::value_error("out must have shape (N_t, n_cols) in matrix mode");
+                }
+            } else {
+                require_vec3_array(out, "out");
+                if (static_cast<tenuon::core::Index>(out.shape(0)) != nt) {
+                    throw nb::value_error("out must have shape (N_t, 3) in eval mode");
+                }
+            }
+            if (target_rc2.has_value()) {
+                require_1d_len(*target_rc2, nt, "target_rc2");
+                require_matching_backend(backend, *target_rc2, "target_rc2");
+                require_matching_dtype(dt, *target_rc2, "target_rc2");
+            }
+            if (weight.has_value()) {
+                require_1d_len(*weight, ns, "weight");
+                require_matching_backend(backend, *weight, "weight");
+                require_matching_dtype(dt, *weight, "weight");
+            }
+            check_opt_idx(src_group, backend, ns, "src_group");
+            check_opt_idx(target_group, backend, nt, "target_group");
+            check_opt_idx(target_id, backend, nt, "target_id");
+            check_opt_idx(src_id, backend, ns, "src_id");
+            check_opt_idx(target_edge, backend, nt, "target_edge");
+            check_opt_idx(edge_a, backend, ns, "edge_a");
+            check_opt_idx(edge_b, backend, ns, "edge_b");
+            check_opt_idx(col_index, backend, ns, "col_index");
+            if (node_a.has_value() != node_b.has_value()) {
+                throw nb::value_error("node_a and node_b must both be provided or both be None");
+            }
+            if (node_a.has_value()) {
+                require_vec3_array(*node_a, "node_a");
+                require_vec3_array(*node_b, "node_b");
+                if (static_cast<tenuon::core::Index>(node_a->shape(0)) != ns ||
+                    static_cast<tenuon::core::Index>(node_b->shape(0)) != ns) {
+                    throw nb::value_error("node_a and node_b must have shape (N_s, 3)");
+                }
+                require_matching_backend(backend, *node_a, "node_a");
+                require_matching_backend(backend, *node_b, "node_b");
+                require_matching_dtype(dt, *node_a, "node_a");
+                require_matching_dtype(dt, *node_b, "node_b");
+                check_opt_flag(node_flags, backend, ns, "node_flags");
+                check_opt_idx(edge_ka, backend, ns, "edge_ka");
+                check_opt_idx(edge_kb, backend, ns, "edge_kb");
+            }
+            if (chain_end_a.has_value() != chain_end_b.has_value()) {
+                throw nb::value_error("chain_end_a and chain_end_b must both be provided or both be None");
+            }
+            if (chain_end_a.has_value()) {
+                require_vec3_array(*chain_end_a, "chain_end_a");
+                require_vec3_array(*chain_end_b, "chain_end_b");
+                if (static_cast<tenuon::core::Index>(chain_end_a->shape(0)) != ns ||
+                    static_cast<tenuon::core::Index>(chain_end_b->shape(0)) != ns) {
+                    throw nb::value_error("chain_end_a and chain_end_b must have shape (N_s, 3)");
+                }
+                require_matching_backend(backend, *chain_end_a, "chain_end_a");
+                require_matching_backend(backend, *chain_end_b, "chain_end_b");
+                require_matching_dtype(dt, *chain_end_a, "chain_end_a");
+                require_matching_dtype(dt, *chain_end_b, "chain_end_b");
+                check_opt_flag(chain_next, backend, ns, "chain_next");
+            }
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                tenuon::ops::MaskedTargetView<Real> tv{};
+                tv.pos = static_cast<const Real*>(targets.data());
+                tv.vec = target_vec.has_value() ? static_cast<const Real*>(target_vec->data()) : nullptr;
+                tv.target_rc2 = target_rc2.has_value() ? static_cast<const Real*>(target_rc2->data()) : nullptr;
+                if (target_group.has_value()) {
+                    if (is_int32(target_group->dtype())) tv.target_group = static_cast<const std::int32_t*>(target_group->data());
+                    else tv.target_group_i64 = static_cast<const std::int64_t*>(target_group->data());
+                }
+                if (target_id.has_value()) {
+                    if (is_int32(target_id->dtype())) tv.target_id = static_cast<const std::int32_t*>(target_id->data());
+                    else tv.target_id_i64 = static_cast<const std::int64_t*>(target_id->data());
+                }
+                if (target_edge.has_value()) {
+                    if (is_int32(target_edge->dtype())) tv.target_edge = static_cast<const std::int32_t*>(target_edge->data());
+                    else tv.target_edge_i64 = static_cast<const std::int64_t*>(target_edge->data());
+                }
+                tv.use_cross_group = use_cross_group;
+                tv.size = nt;
+
+                tenuon::ops::MaskedPolylineView<Real> sv{};
+                sv.seg_a = static_cast<const Real*>(seg_a.data());
+                sv.seg_b = static_cast<const Real*>(seg_b.data());
+                sv.end_a = static_cast<const Real*>(end_a.data());
+                sv.end_b = static_cast<const Real*>(end_b.data());
+                sv.ray_dir = static_cast<const Real*>(ray_dir.data());
+                sv.src_rc2 = static_cast<const Real*>(src_rc2.data());
+                sv.weight = weight.has_value() ? static_cast<const Real*>(weight->data()) : nullptr;
+                if (src_group.has_value()) {
+                    if (is_int32(src_group->dtype())) sv.src_group = static_cast<const std::int32_t*>(src_group->data());
+                    else sv.src_group_i64 = static_cast<const std::int64_t*>(src_group->data());
+                }
+                if (src_id.has_value()) {
+                    if (is_int32(src_id->dtype())) sv.src_id = static_cast<const std::int32_t*>(src_id->data());
+                    else sv.src_id_i64 = static_cast<const std::int64_t*>(src_id->data());
+                }
+                if (edge_a.has_value()) {
+                    if (is_int32(edge_a->dtype())) sv.edge_a = static_cast<const std::int32_t*>(edge_a->data());
+                    else sv.edge_a_i64 = static_cast<const std::int64_t*>(edge_a->data());
+                }
+                if (edge_b.has_value()) {
+                    if (is_int32(edge_b->dtype())) sv.edge_b = static_cast<const std::int32_t*>(edge_b->data());
+                    else sv.edge_b_i64 = static_cast<const std::int64_t*>(edge_b->data());
+                }
+                if (col_index.has_value()) {
+                    if (is_int32(col_index->dtype())) sv.col_index = static_cast<const std::int32_t*>(col_index->data());
+                    else sv.col_index_i64 = static_cast<const std::int64_t*>(col_index->data());
+                }
+                if (node_a.has_value()) {
+                    sv.node_a = static_cast<const Real*>(node_a->data());
+                    sv.node_b = static_cast<const Real*>(node_b->data());
+                    if (node_flags.has_value()) {
+                        if (is_i8_or_bool(node_flags->dtype())) sv.node_flags = static_cast<const std::int8_t*>(node_flags->data());
+                        else sv.node_flags_i64 = static_cast<const std::int64_t*>(node_flags->data());
+                    }
+                    if (edge_ka.has_value()) {
+                        if (is_int32(edge_ka->dtype())) sv.edge_ka = static_cast<const std::int32_t*>(edge_ka->data());
+                        else sv.edge_ka_i64 = static_cast<const std::int64_t*>(edge_ka->data());
+                    }
+                    if (edge_kb.has_value()) {
+                        if (is_int32(edge_kb->dtype())) sv.edge_kb = static_cast<const std::int32_t*>(edge_kb->data());
+                        else sv.edge_kb_i64 = static_cast<const std::int64_t*>(edge_kb->data());
+                    }
+                }
+                if (chain_end_a.has_value()) {
+                    sv.chain_end_a = static_cast<const Real*>(chain_end_a->data());
+                    sv.chain_end_b = static_cast<const Real*>(chain_end_b->data());
+                    if (chain_next.has_value()) {
+                        if (is_i8_or_bool(chain_next->dtype())) sv.chain_next = static_cast<const std::int8_t*>(chain_next->data());
+                        else sv.chain_next_i64 = static_cast<const std::int64_t*>(chain_next->data());
+                    }
+                }
+                sv.size = ns;
+                Real* out_ptr = static_cast<Real*>(out.data());
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_biot_savart_open_polyline_masked_forward_cpu<Real>(
+                        tv, sv, n_cols, matrix_mode,
+                        matrix_mode ? out_ptr : nullptr,
+                        matrix_mode ? nullptr : out_ptr,
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_biot_savart_open_polyline_masked_forward_cuda<Real>(
+                        tv, sv, n_cols, matrix_mode,
+                        matrix_mode ? out_ptr : nullptr,
+                        matrix_mode ? nullptr : out_ptr,
+                        resolve_cuda_stream(stream));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("targets"),
+        nb::arg("target_vec") = nb::none(),
+        nb::arg("seg_a"),
+        nb::arg("seg_b"),
+        nb::arg("end_a"),
+        nb::arg("end_b"),
+        nb::arg("ray_dir"),
+        nb::arg("src_rc2"),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("src_group") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_id") = nb::none(),
+        nb::arg("src_id") = nb::none(),
+        nb::arg("target_edge") = nb::none(),
+        nb::arg("edge_a") = nb::none(),
+        nb::arg("edge_b") = nb::none(),
+        nb::arg("weight") = nb::none(),
+        nb::arg("col_index") = nb::none(),
+        nb::arg("node_a") = nb::none(),
+        nb::arg("node_b") = nb::none(),
+        nb::arg("node_flags") = nb::none(),
+        nb::arg("edge_ka") = nb::none(),
+        nb::arg("edge_kb") = nb::none(),
+        nb::arg("chain_end_a") = nb::none(),
+        nb::arg("chain_end_b") = nb::none(),
+        nb::arg("chain_next") = nb::none(),
+        nb::arg("n_cols"),
+        nb::arg("matrix_mode"),
+        nb::arg("use_cross_group") = false,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "biot_savart_open_polyline_vjp_into",
+        [check_opt_idx, check_opt_flag, is_i8_or_bool](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& target_vec,
+            const nb::ndarray<nb::ro>& seg_a,
+            const nb::ndarray<nb::ro>& seg_b,
+            const nb::ndarray<nb::ro>& end_a,
+            const nb::ndarray<nb::ro>& end_b,
+            const nb::ndarray<nb::ro>& ray_dir,
+            const nb::ndarray<nb::ro>& src_rc2,
+            const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+            const std::optional<nb::ndarray<nb::ro>>& src_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_id,
+            const std::optional<nb::ndarray<nb::ro>>& src_id,
+            const std::optional<nb::ndarray<nb::ro>>& target_edge,
+            const std::optional<nb::ndarray<nb::ro>>& edge_a,
+            const std::optional<nb::ndarray<nb::ro>>& edge_b,
+            const std::optional<nb::ndarray<nb::ro>>& weight,
+            const std::optional<nb::ndarray<nb::ro>>& col_index,
+            const std::optional<nb::ndarray<nb::ro>>& adj_matrix,
+            const std::optional<nb::ndarray<nb::ro>>& node_a,
+            const std::optional<nb::ndarray<nb::ro>>& node_b,
+            const std::optional<nb::ndarray<nb::ro>>& node_flags,
+            const std::optional<nb::ndarray<nb::ro>>& edge_ka,
+            const std::optional<nb::ndarray<nb::ro>>& edge_kb,
+            const std::optional<nb::ndarray<nb::ro>>& chain_end_a,
+            const std::optional<nb::ndarray<nb::ro>>& chain_end_b,
+            const std::optional<nb::ndarray<nb::ro>>& chain_next,
+            bool use_cross_group,
+            const nb::ndarray<>& g_targets,
+            const nb::ndarray<>& g_vec,
+            const nb::ndarray<>& g_target_rc2,
+            const nb::ndarray<>& g_seg_a,
+            const nb::ndarray<>& g_seg_b,
+            const nb::ndarray<>& g_end_a,
+            const nb::ndarray<>& g_end_b,
+            const nb::ndarray<>& g_ray_dir,
+            const nb::ndarray<>& g_src_rc2,
+            const nb::ndarray<>& g_weight,
+            const std::optional<nb::ndarray<>>& g_node_a,
+            const std::optional<nb::ndarray<>>& g_node_b,
+            const std::optional<nb::ndarray<>>& g_chain_end_a,
+            const std::optional<nb::ndarray<>>& g_chain_end_b,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(target_vec, "target_vec");
+            require_vec3_array(seg_a, "seg_a");
+            require_vec3_array(seg_b, "seg_b");
+            require_vec3_array(end_a, "end_a");
+            require_vec3_array(end_b, "end_b");
+            require_vec3_array(ray_dir, "ray_dir");
+            require_c_contiguous(src_rc2, "src_rc2");
+            tenuon::core::validate_num_threads(num_threads);
+
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto ns = tenuon::core::checked_index(seg_a.shape(0), "seg_a");
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            if (static_cast<tenuon::core::Index>(target_vec.shape(0)) != nt) {
+                throw nb::value_error("target_vec must have shape (N_t, 3)");
+            }
+            if (static_cast<tenuon::core::Index>(seg_b.shape(0)) != ns ||
+                static_cast<tenuon::core::Index>(end_a.shape(0)) != ns ||
+                static_cast<tenuon::core::Index>(end_b.shape(0)) != ns ||
+                static_cast<tenuon::core::Index>(ray_dir.shape(0)) != ns) {
+                throw nb::value_error("All source geometry arrays must have shape (N_s, 3)");
+            }
+            require_1d_len(src_rc2, ns, "src_rc2");
+            require_matching_backend(backend, target_vec, "target_vec");
+            require_matching_dtype(dt, target_vec, "target_vec");
+            for (const auto& pair : {std::pair{&seg_a, "seg_a"}, std::pair{&seg_b, "seg_b"},
+                                     std::pair{&end_a, "end_a"}, std::pair{&end_b, "end_b"},
+                                     std::pair{&ray_dir, "ray_dir"}, std::pair{&src_rc2, "src_rc2"}}) {
+                require_matching_backend(backend, *pair.first, pair.second);
+                require_matching_dtype(dt, *pair.first, pair.second);
+            }
+            if (target_rc2.has_value()) {
+                require_1d_len(*target_rc2, nt, "target_rc2");
+                require_matching_backend(backend, *target_rc2, "target_rc2");
+                require_matching_dtype(dt, *target_rc2, "target_rc2");
+            }
+            if (weight.has_value()) {
+                require_1d_len(*weight, ns, "weight");
+                require_matching_backend(backend, *weight, "weight");
+                require_matching_dtype(dt, *weight, "weight");
+            }
+            tenuon::core::Index n_cols = ns;
+            const bool has_adj = adj_matrix.has_value();
+            if (has_adj) {
+                require_c_contiguous(*adj_matrix, "adj_matrix");
+                if (adj_matrix->ndim() != 2 || static_cast<tenuon::core::Index>(adj_matrix->shape(0)) != nt) {
+                    throw nb::value_error("adj_matrix must have shape (N_t, n_cols)");
+                }
+                n_cols = tenuon::core::checked_index(adj_matrix->shape(1), "adj_matrix");
+                require_matching_backend(backend, *adj_matrix, "adj_matrix");
+                require_matching_dtype(dt, *adj_matrix, "adj_matrix");
+            }
+            check_opt_idx(src_group, backend, ns, "src_group");
+            check_opt_idx(target_group, backend, nt, "target_group");
+            check_opt_idx(target_id, backend, nt, "target_id");
+            check_opt_idx(src_id, backend, ns, "src_id");
+            check_opt_idx(target_edge, backend, nt, "target_edge");
+            check_opt_idx(edge_a, backend, ns, "edge_a");
+            check_opt_idx(edge_b, backend, ns, "edge_b");
+            check_opt_idx(col_index, backend, ns, "col_index");
+            if (node_a.has_value() != node_b.has_value()) {
+                throw nb::value_error("node_a and node_b must both be provided or both be None");
+            }
+            if (node_a.has_value()) {
+                require_vec3_array(*node_a, "node_a");
+                require_vec3_array(*node_b, "node_b");
+                if (static_cast<tenuon::core::Index>(node_a->shape(0)) != ns ||
+                    static_cast<tenuon::core::Index>(node_b->shape(0)) != ns) {
+                    throw nb::value_error("node_a and node_b must have shape (N_s, 3)");
+                }
+                require_matching_backend(backend, *node_a, "node_a");
+                require_matching_backend(backend, *node_b, "node_b");
+                require_matching_dtype(dt, *node_a, "node_a");
+                require_matching_dtype(dt, *node_b, "node_b");
+                check_opt_flag(node_flags, backend, ns, "node_flags");
+                check_opt_idx(edge_ka, backend, ns, "edge_ka");
+                check_opt_idx(edge_kb, backend, ns, "edge_kb");
+                if (!g_node_a.has_value() || !g_node_b.has_value()) {
+                    throw nb::value_error("g_node_a and g_node_b are required when node_a/node_b are provided");
+                }
+                require_vec3_array(*g_node_a, "g_node_a");
+                require_vec3_array(*g_node_b, "g_node_b");
+                require_matching_backend(backend, *g_node_a, "g_node_a");
+                require_matching_backend(backend, *g_node_b, "g_node_b");
+                require_matching_dtype(dt, *g_node_a, "g_node_a");
+                require_matching_dtype(dt, *g_node_b, "g_node_b");
+            }
+            if (chain_end_a.has_value() != chain_end_b.has_value()) {
+                throw nb::value_error("chain_end_a and chain_end_b must both be provided or both be None");
+            }
+            if (chain_end_a.has_value()) {
+                require_vec3_array(*chain_end_a, "chain_end_a");
+                require_vec3_array(*chain_end_b, "chain_end_b");
+                if (static_cast<tenuon::core::Index>(chain_end_a->shape(0)) != ns ||
+                    static_cast<tenuon::core::Index>(chain_end_b->shape(0)) != ns) {
+                    throw nb::value_error("chain_end_a and chain_end_b must have shape (N_s, 3)");
+                }
+                require_matching_backend(backend, *chain_end_a, "chain_end_a");
+                require_matching_backend(backend, *chain_end_b, "chain_end_b");
+                require_matching_dtype(dt, *chain_end_a, "chain_end_a");
+                require_matching_dtype(dt, *chain_end_b, "chain_end_b");
+                check_opt_flag(chain_next, backend, ns, "chain_next");
+                if (!g_chain_end_a.has_value() || !g_chain_end_b.has_value()) {
+                    throw nb::value_error("g_chain_end_a and g_chain_end_b are required when chain_end_a/b are provided");
+                }
+                require_vec3_array(*g_chain_end_a, "g_chain_end_a");
+                require_vec3_array(*g_chain_end_b, "g_chain_end_b");
+                require_matching_backend(backend, *g_chain_end_a, "g_chain_end_a");
+                require_matching_backend(backend, *g_chain_end_b, "g_chain_end_b");
+                require_matching_dtype(dt, *g_chain_end_a, "g_chain_end_a");
+                require_matching_dtype(dt, *g_chain_end_b, "g_chain_end_b");
+            }
+            for (const auto& pair : {std::pair{&g_targets, "g_targets"}, std::pair{&g_vec, "g_vec"},
+                                     std::pair{&g_seg_a, "g_seg_a"}, std::pair{&g_seg_b, "g_seg_b"},
+                                     std::pair{&g_end_a, "g_end_a"}, std::pair{&g_end_b, "g_end_b"},
+                                     std::pair{&g_ray_dir, "g_ray_dir"}}) {
+                require_vec3_array(*pair.first, pair.second);
+                require_matching_backend(backend, *pair.first, pair.second);
+                require_matching_dtype(dt, *pair.first, pair.second);
+            }
+            require_1d_len(g_target_rc2, nt, "g_target_rc2");
+            require_1d_len(g_src_rc2, ns, "g_src_rc2");
+            require_1d_len(g_weight, ns, "g_weight");
+            for (const auto& pair : {std::pair{&g_target_rc2, "g_target_rc2"},
+                                     std::pair{&g_src_rc2, "g_src_rc2"},
+                                     std::pair{&g_weight, "g_weight"}}) {
+                require_matching_backend(backend, *pair.first, pair.second);
+                require_matching_dtype(dt, *pair.first, pair.second);
+            }
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                tenuon::ops::MaskedTargetView<Real> tv{};
+                tv.pos = static_cast<const Real*>(targets.data());
+                tv.vec = static_cast<const Real*>(target_vec.data());
+                tv.target_rc2 = target_rc2.has_value() ? static_cast<const Real*>(target_rc2->data()) : nullptr;
+                if (target_group.has_value()) {
+                    if (is_int32(target_group->dtype())) tv.target_group = static_cast<const std::int32_t*>(target_group->data());
+                    else tv.target_group_i64 = static_cast<const std::int64_t*>(target_group->data());
+                }
+                if (target_id.has_value()) {
+                    if (is_int32(target_id->dtype())) tv.target_id = static_cast<const std::int32_t*>(target_id->data());
+                    else tv.target_id_i64 = static_cast<const std::int64_t*>(target_id->data());
+                }
+                if (target_edge.has_value()) {
+                    if (is_int32(target_edge->dtype())) tv.target_edge = static_cast<const std::int32_t*>(target_edge->data());
+                    else tv.target_edge_i64 = static_cast<const std::int64_t*>(target_edge->data());
+                }
+                tv.use_cross_group = use_cross_group;
+                tv.size = nt;
+
+                tenuon::ops::MaskedPolylineView<Real> sv{};
+                sv.seg_a = static_cast<const Real*>(seg_a.data());
+                sv.seg_b = static_cast<const Real*>(seg_b.data());
+                sv.end_a = static_cast<const Real*>(end_a.data());
+                sv.end_b = static_cast<const Real*>(end_b.data());
+                sv.ray_dir = static_cast<const Real*>(ray_dir.data());
+                sv.src_rc2 = static_cast<const Real*>(src_rc2.data());
+                sv.weight = weight.has_value() ? static_cast<const Real*>(weight->data()) : nullptr;
+                if (src_group.has_value()) {
+                    if (is_int32(src_group->dtype())) sv.src_group = static_cast<const std::int32_t*>(src_group->data());
+                    else sv.src_group_i64 = static_cast<const std::int64_t*>(src_group->data());
+                }
+                if (src_id.has_value()) {
+                    if (is_int32(src_id->dtype())) sv.src_id = static_cast<const std::int32_t*>(src_id->data());
+                    else sv.src_id_i64 = static_cast<const std::int64_t*>(src_id->data());
+                }
+                if (edge_a.has_value()) {
+                    if (is_int32(edge_a->dtype())) sv.edge_a = static_cast<const std::int32_t*>(edge_a->data());
+                    else sv.edge_a_i64 = static_cast<const std::int64_t*>(edge_a->data());
+                }
+                if (edge_b.has_value()) {
+                    if (is_int32(edge_b->dtype())) sv.edge_b = static_cast<const std::int32_t*>(edge_b->data());
+                    else sv.edge_b_i64 = static_cast<const std::int64_t*>(edge_b->data());
+                }
+                if (col_index.has_value()) {
+                    if (is_int32(col_index->dtype())) sv.col_index = static_cast<const std::int32_t*>(col_index->data());
+                    else sv.col_index_i64 = static_cast<const std::int64_t*>(col_index->data());
+                }
+                if (node_a.has_value()) {
+                    sv.node_a = static_cast<const Real*>(node_a->data());
+                    sv.node_b = static_cast<const Real*>(node_b->data());
+                    if (node_flags.has_value()) {
+                        if (is_i8_or_bool(node_flags->dtype())) sv.node_flags = static_cast<const std::int8_t*>(node_flags->data());
+                        else sv.node_flags_i64 = static_cast<const std::int64_t*>(node_flags->data());
+                    }
+                    if (edge_ka.has_value()) {
+                        if (is_int32(edge_ka->dtype())) sv.edge_ka = static_cast<const std::int32_t*>(edge_ka->data());
+                        else sv.edge_ka_i64 = static_cast<const std::int64_t*>(edge_ka->data());
+                    }
+                    if (edge_kb.has_value()) {
+                        if (is_int32(edge_kb->dtype())) sv.edge_kb = static_cast<const std::int32_t*>(edge_kb->data());
+                        else sv.edge_kb_i64 = static_cast<const std::int64_t*>(edge_kb->data());
+                    }
+                }
+                if (chain_end_a.has_value()) {
+                    sv.chain_end_a = static_cast<const Real*>(chain_end_a->data());
+                    sv.chain_end_b = static_cast<const Real*>(chain_end_b->data());
+                    if (chain_next.has_value()) {
+                        if (is_i8_or_bool(chain_next->dtype())) sv.chain_next = static_cast<const std::int8_t*>(chain_next->data());
+                        else sv.chain_next_i64 = static_cast<const std::int64_t*>(chain_next->data());
+                    }
+                }
+                sv.size = ns;
+
+                tenuon::ops::PolylineVjpOut<Real> vo{
+                    static_cast<Real*>(g_targets.data()),
+                    static_cast<Real*>(g_vec.data()),
+                    static_cast<Real*>(g_target_rc2.data()),
+                    static_cast<Real*>(g_seg_a.data()),
+                    static_cast<Real*>(g_seg_b.data()),
+                    static_cast<Real*>(g_end_a.data()),
+                    static_cast<Real*>(g_end_b.data()),
+                    static_cast<Real*>(g_ray_dir.data()),
+                    static_cast<Real*>(g_src_rc2.data()),
+                    static_cast<Real*>(g_weight.data()),
+                    g_node_a.has_value() ? static_cast<Real*>(g_node_a->data()) : nullptr,
+                    g_node_b.has_value() ? static_cast<Real*>(g_node_b->data()) : nullptr,
+                    g_chain_end_a.has_value() ? static_cast<Real*>(g_chain_end_a->data()) : nullptr,
+                    g_chain_end_b.has_value() ? static_cast<Real*>(g_chain_end_b->data()) : nullptr,
+                };
+                const Real* adj_ptr = has_adj ? static_cast<const Real*>(adj_matrix->data()) : nullptr;
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_biot_savart_open_polyline_vjp_cpu<Real>(
+                        tv, sv, adj_ptr, n_cols, has_adj, vo, num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_biot_savart_open_polyline_vjp_cuda<Real>(
+                        tv, sv, adj_ptr, n_cols, has_adj, vo, resolve_cuda_stream(stream));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("targets"),
+        nb::arg("target_vec"),
+        nb::arg("seg_a"),
+        nb::arg("seg_b"),
+        nb::arg("end_a"),
+        nb::arg("end_b"),
+        nb::arg("ray_dir"),
+        nb::arg("src_rc2"),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("src_group") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_id") = nb::none(),
+        nb::arg("src_id") = nb::none(),
+        nb::arg("target_edge") = nb::none(),
+        nb::arg("edge_a") = nb::none(),
+        nb::arg("edge_b") = nb::none(),
+        nb::arg("weight") = nb::none(),
+        nb::arg("col_index") = nb::none(),
+        nb::arg("adj_matrix") = nb::none(),
+        nb::arg("node_a") = nb::none(),
+        nb::arg("node_b") = nb::none(),
+        nb::arg("node_flags") = nb::none(),
+        nb::arg("edge_ka") = nb::none(),
+        nb::arg("edge_kb") = nb::none(),
+        nb::arg("chain_end_a") = nb::none(),
+        nb::arg("chain_end_b") = nb::none(),
+        nb::arg("chain_next") = nb::none(),
+        nb::arg("use_cross_group") = false,
+        nb::arg("g_targets"),
+        nb::arg("g_vec"),
+        nb::arg("g_target_rc2"),
+        nb::arg("g_seg_a"),
+        nb::arg("g_seg_b"),
+        nb::arg("g_end_a"),
+        nb::arg("g_end_b"),
+        nb::arg("g_ray_dir"),
+        nb::arg("g_src_rc2"),
+        nb::arg("g_weight"),
+        nb::arg("g_node_a") = nb::none(),
+        nb::arg("g_node_b") = nb::none(),
+        nb::arg("g_chain_end_a") = nb::none(),
+        nb::arg("g_chain_end_b") = nb::none(),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "biot_savart_2d_proj_vjp_into",
+        [](
+            const nb::ndarray<nb::ro>& targets,
+            const nb::ndarray<nb::ro>& normals,
+            const nb::ndarray<nb::ro>& sources,
+            const nb::ndarray<nb::ro>& strength,
+            std::tuple<double, double, double> axis,
+            const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+            double rc2_scalar,
+            const std::optional<nb::ndarray<nb::ro>>& src_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_group,
+            const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+            bool use_cross_group,
+            const nb::ndarray<nb::ro>& adj_out,
+            const nb::ndarray<>& g_targets,
+            const nb::ndarray<>& g_normals,
+            const nb::ndarray<>& g_target_rc2,
+            const nb::ndarray<>& g_sources,
+            const nb::ndarray<>& g_weight,
+            const nb::ndarray<>& g_src_rc2,
+            const nb::ndarray<>& g_axis,
+            const tenuon::core::Stream* stream,
+            int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(normals, "normals");
+            require_vec3_array(sources, "sources");
+            require_c_contiguous(strength, "strength");
+            require_c_contiguous(adj_out, "adj_out");
+            tenuon::core::validate_num_threads(num_threads);
+
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto ns = tenuon::core::checked_index(sources.shape(0), "sources");
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            if (static_cast<tenuon::core::Index>(normals.shape(0)) != nt) {
+                throw nb::value_error("normals must have shape (N_t, 3)");
+            }
+            require_1d_len(strength, ns, "strength");
+            require_1d_len(adj_out, nt, "adj_out");
+            for (const auto& pair : {std::pair{&normals, "normals"}, std::pair{&sources, "sources"},
+                                     std::pair{&strength, "strength"}, std::pair{&adj_out, "adj_out"}}) {
+                require_matching_backend(backend, *pair.first, pair.second);
+                require_matching_dtype(dt, *pair.first, pair.second);
+            }
+            if (rc2_arr.has_value()) {
+                require_1d_len(*rc2_arr, ns, "rc2_arr");
+                require_matching_backend(backend, *rc2_arr, "rc2_arr");
+                require_matching_dtype(dt, *rc2_arr, "rc2_arr");
+            }
+            const nb::ndarray<nb::ro>* sg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tr_ptr = nullptr;
+            validate_optional_group_arrays(
+                backend, dt, nt, ns, src_group, target_group, target_rc2, use_cross_group,
+                sg_ptr, tg_ptr, tr_ptr);
+            require_vec3_array(g_targets, "g_targets");
+            require_vec3_array(g_normals, "g_normals");
+            require_vec3_array(g_sources, "g_sources");
+            require_1d_len(g_target_rc2, nt, "g_target_rc2");
+            require_1d_len(g_weight, ns, "g_weight");
+            require_1d_len(g_src_rc2, ns, "g_src_rc2");
+            require_1d_len(g_axis, 3, "g_axis");
+            for (const auto& pair : {std::pair{&g_targets, "g_targets"}, std::pair{&g_normals, "g_normals"},
+                                     std::pair{&g_target_rc2, "g_target_rc2"}, std::pair{&g_sources, "g_sources"},
+                                     std::pair{&g_weight, "g_weight"}, std::pair{&g_src_rc2, "g_src_rc2"},
+                                     std::pair{&g_axis, "g_axis"}}) {
+                require_matching_backend(backend, *pair.first, pair.second);
+                require_matching_dtype(dt, *pair.first, pair.second);
+            }
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                tenuon::ops::OrientedTargetView<Real> tv{
+                    static_cast<const Real*>(targets.data()),
+                    static_cast<const Real*>(normals.data()),
+                    nt,
+                };
+                tenuon::ops::Line2DSourceView<Real> sv{
+                    static_cast<const Real*>(sources.data()),
+                    static_cast<const Real*>(strength.data()),
+                    rc2_arr.has_value() ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
+                    static_cast<Real>(rc2_scalar),
+                    (sg_ptr != nullptr && is_int32(sg_ptr->dtype()))
+                        ? static_cast<const std::int32_t*>(sg_ptr->data())
+                        : nullptr,
+                    ns,
+                    (sg_ptr != nullptr && is_int64(sg_ptr->dtype()))
+                        ? static_cast<const std::int64_t*>(sg_ptr->data())
+                        : nullptr,
+                };
+                tenuon::ops::TargetCoreView<Real> tcv{
+                    (tg_ptr != nullptr && is_int32(tg_ptr->dtype()))
+                        ? static_cast<const std::int32_t*>(tg_ptr->data())
+                        : nullptr,
+                    tr_ptr != nullptr ? static_cast<const Real*>(tr_ptr->data()) : nullptr,
+                    use_cross_group,
+                    (tg_ptr != nullptr && is_int64(tg_ptr->dtype()))
+                        ? static_cast<const std::int64_t*>(tg_ptr->data())
+                        : nullptr,
+                };
+                tenuon::core::Vec3<Real> ax{
+                    static_cast<Real>(std::get<0>(axis)),
+                    static_cast<Real>(std::get<1>(axis)),
+                    static_cast<Real>(std::get<2>(axis)),
+                };
+                tenuon::ops::Proj2DVjpOut<Real> vo{
+                    static_cast<Real*>(g_targets.data()),
+                    static_cast<Real*>(g_normals.data()),
+                    static_cast<Real*>(g_target_rc2.data()),
+                    static_cast<Real*>(g_sources.data()),
+                    static_cast<Real*>(g_weight.data()),
+                    static_cast<Real*>(g_src_rc2.data()),
+                    static_cast<Real*>(g_axis.data()),
+                };
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_biot_savart_2d_proj_vjp_cpu<Real>(
+                        tv, sv, ax, tcv, static_cast<const Real*>(adj_out.data()), vo, num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_biot_savart_2d_proj_vjp_cuda<Real>(
+                        tv, sv, ax, tcv, static_cast<const Real*>(adj_out.data()), vo,
+                        resolve_cuda_stream(stream));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) run.template operator()<double>();
+            else if (is_float32(dt)) run.template operator()<float>();
+            else throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+        },
+        nb::arg("targets"),
+        nb::arg("normals"),
+        nb::arg("sources"),
+        nb::arg("strength"),
+        nb::arg("axis"),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("src_group") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("use_cross_group") = false,
+        nb::arg("adj_out"),
+        nb::arg("g_targets"),
+        nb::arg("g_normals"),
+        nb::arg("g_target_rc2"),
+        nb::arg("g_sources"),
+        nb::arg("g_weight"),
+        nb::arg("g_src_rc2"),
+        nb::arg("g_axis"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
 }
 
 }  // namespace tenuon::py
