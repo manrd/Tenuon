@@ -33,6 +33,7 @@ dependencies = [
 Homepage = "https://github.com/manrd/Tenuon"
 Repository = "https://github.com/manrd/Tenuon"
 Issues = "https://github.com/manrd/Tenuon/issues"
+Changelog = "https://github.com/manrd/Tenuon/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
@@ -52,6 +53,7 @@ sdist.include = [
     "python/**/*",
     "LICENSE",
     "README.md",
+    "CHANGELOG.md",
 ]
 cmake.define.TENUON_BUILD_PYTHON = "ON"
 cmake.define.TENUON_BUILD_TESTS = "OFF"

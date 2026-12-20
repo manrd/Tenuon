@@ -49,8 +49,9 @@ pytest -v tests/python
 
 ## Copyright and licenses (never)
 
-- **Never** copy, translate, or closely paraphrase source code from another software tool, regardless of its license.
-- Work from published mathematical methods (papers, books, technical reports) and cite those primary sources in headers and documentation.
+- **Never** copy, translate, or closely paraphrase source code from other repositories or software tools (including sibling or external repositories), regardless of license.
+- You may inspect other repositories read-only for context, interface conventions, or understanding. Do not copy code structure, comments, or implementation details.
+- Implement kernels clean-room from published mathematical methods (papers, books, technical reports) and cite those primary sources in headers and documentation. Keep shared mathematical formulations within reason.
 - **Never** add a third-party dependency without maintainer approval. Keep Python dependency versions bounded in `pyproject.toml`.
 
 ## Security (never)
