@@ -21,6 +21,20 @@ void block3_schur_reduce_cpu_avx2(
     double* scale,
     int num_threads);
 
+void block3_schur_rhs_reduce_cpu_avx2(
+    const double* jac,
+    const double* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    const double* b0,
+    const bool* bad,
+    const std::int64_t* pivots,
+    const double* scale,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    double* b,
+    int num_threads);
+
 void block3_schur_recover_cpu_avx2(
     const double* a,
     const double* b,

@@ -123,7 +123,6 @@ void block3_schur_reduce_cpu_avx2(
                     double* wr = w + r * w_stride;
                     wr[0] = jrow[3 * g];
                     wr[1] = jrow[3 * g + 2];
-                    wr[2] = rk[row];
                     for (tenuon::core::Index j = 0; j < n; ++j) {
                         wr[j + 3] = jrow[3 * j + 1];
                     }
@@ -137,7 +136,6 @@ void block3_schur_reduce_cpu_avx2(
                         for (int v = 0; v < 2; ++v) {
                             const double f = jrow[3 * ux + 2 * v];
                             if (f != 0.0) {
-                                wr[2] -= f * b[v * b_plane + k * n + ux];
                                 const double* a_row = a + v * a_plane + k * n * n + ux * n;
                                 const __m256d fv = _mm256_set1_pd(f);
                                 tenuon::core::Index j = 0;
@@ -174,14 +172,14 @@ void block3_schur_reduce_cpu_avx2(
                     double* wpiv = w + pivot * w_stride;
                     double* wv = w + v * w_stride;
                     wpiv[v] = wv[v];
-                    // Keep columns 1..2 scalar with exact x / d and non-FMA subtraction
-                    // so block3_schur_rhs_reduce reproduces the RHS column bit for bit.
-                    tenuon::core::Index j = static_cast<tenuon::core::Index>(v + 1);
-                    for (; j < 3 && j < w_stride; ++j) {
-                        const double x = wpiv[j];
-                        wpiv[j] = wv[j];
-                        wv[j] = x / d;
+                    if (v == 0) {
+                        const double x1 = wpiv[1];
+                        wpiv[1] = wv[1];
+                        wv[1] = x1 / d;
                     }
+                    // Column 2 (RHS) is reduced by detail::block3_apply_rhs_step
+                    // after pivoting so block3_schur_rhs_reduce matches bit for bit.
+                    tenuon::core::Index j = 3;
                     const double inv_d = 1.0 / d;
                     const __m256d inv_dv = _mm256_set1_pd(inv_d);
                     for (; j + 4 <= w_stride; j += 4) {
@@ -200,10 +198,10 @@ void block3_schur_reduce_cpu_avx2(
                             double* wr = w + r * w_stride;
                             const double f = wr[v];
                             sclk[6 * g + 3 * v + r] = f;
-                            tenuon::core::Index jj = static_cast<tenuon::core::Index>(v + 1);
-                            for (; jj < 3 && jj < w_stride; ++jj) {
-                                wr[jj] -= f * wv[jj];
+                            if (v == 0) {
+                                wr[1] -= f * wv[1];
                             }
+                            tenuon::core::Index jj = 3;
                             const __m256d fv = _mm256_set1_pd(f);
                             for (; jj + 4 <= w_stride; jj += 4) {
                                 const __m256d wrv = _mm256_loadu_pd(wr + jj);
@@ -230,9 +228,21 @@ void block3_schur_reduce_cpu_avx2(
                     break;
                 }
 
+                double w0 = 0.0;
+                double w1 = 0.0;
+                double w2 = 0.0;
+                block3_init_rhs_with_parents(
+                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u, w0, w1, w2);
+                const double* sg = sclk + 6 * g;
+                block3_apply_rhs_step(
+                    w0, w1, w2, pivk[2 * g], pivk[2 * g + 1],
+                    sg[0], sg[1], sg[2], sg[3], sg[4], sg[5]);
+                b[k * n + g] = w0;
+                b[b_plane + k * n + g] = w1;
+                b[2 * b_plane + k * n + g] = w2;
+
                 for (int r = 0; r < 3; ++r) {
                     const double* wr = w + r * w_stride;
-                    b[r * b_plane + k * n + g] = wr[2];
                     double* a_dst = a + r * a_plane + k * n * n + g * n;
                     tenuon::core::Index j = 0;
                     for (; j + 4 <= n; j += 4) {
@@ -245,6 +255,23 @@ void block3_schur_reduce_cpu_avx2(
             }
         },
         tenuon::core::CpuSchedule::Static);
+}
+
+void block3_schur_rhs_reduce_cpu_avx2(
+    const double* jac,
+    const double* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    const double* b0,
+    const bool* bad,
+    const std::int64_t* pivots,
+    const double* scale,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    double* b,
+    int num_threads) {
+    block3_schur_rhs_reduce_cpu<double>(
+        jac, rhs, order, parents, b0, bad, pivots, scale, batch, n, b, num_threads);
 }
 
 void block3_schur_recover_cpu_avx2(
@@ -484,6 +511,23 @@ void block3_schur_reduce_cpu_avx2(
     int num_threads) {
     block3_schur_reduce_cpu<double>(
         jac, rhs, order, parents, batch, n, a, b, bad, pivots, scale, num_threads);
+}
+
+void block3_schur_rhs_reduce_cpu_avx2(
+    const double* jac,
+    const double* rhs,
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    const double* b0,
+    const bool* bad,
+    const std::int64_t* pivots,
+    const double* scale,
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    double* b,
+    int num_threads) {
+    block3_schur_rhs_reduce_cpu<double>(
+        jac, rhs, order, parents, b0, bad, pivots, scale, batch, n, b, num_threads);
 }
 
 void block3_schur_recover_cpu_avx2(

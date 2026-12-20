@@ -135,18 +135,18 @@ void test_block_elim_cpu() {
 
 #if TENUON_ENABLE_CUDA && defined(__CUDACC__)
 void test_cuda_smoke() {
-    if (!tenuon::core::cuda_available()) {
+    if (!tenuon::core::has_cuda_backend()) {
         return;
     }
     tenuon::core::Stream st(tenuon::core::Backend::Cuda);
     const std::vector<double> h_t = {0.5, 0.4, 1.5, 0.8};
     const std::vector<double> h_s = {0.0, 0.1, 1.0, 0.2};
     const std::vector<double> h_e = {1.0, 0.2, 2.0, 0.1};
-    tenuon::core::DeviceBuffer<double> d_t({2, 2}, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_s({2, 2}, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_e({2, 2}, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_o1({2, 2}, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_o2({2, 2}, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<double> d_t(h_t.size(), st, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<double> d_s(h_s.size(), st, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<double> d_e(h_e.size(), st, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<double> d_o1(4U, st, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<double> d_o2(4U, st, tenuon::core::Backend::Cuda);
     d_t.copy_from_host(h_t.data(), h_t.size(), st);
     d_s.copy_from_host(h_s.data(), h_s.size(), st);
     d_e.copy_from_host(h_e.data(), h_e.size(), st);

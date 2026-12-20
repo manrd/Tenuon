@@ -76,6 +76,52 @@ TENUON_HD TENUON_FORCEINLINE void block3_set_row_val(
 }
 
 template <typename Real>
+TENUON_HD TENUON_FORCEINLINE void block3_init_rhs_with_parents(
+    const Real* jk,
+    const Real* rk,
+    const Real* b,
+    tenuon::core::Index k,
+    tenuon::core::Index n,
+    tenuon::core::Index n3,
+    tenuon::core::Index b_plane,
+    tenuon::core::Index g,
+    std::int64_t p_u,
+    std::int64_t q_u,
+    Real& w0,
+    Real& w1,
+    Real& w2) noexcept {
+    w0 = rk[3 * g];
+    w1 = rk[3 * g + 1];
+    w2 = rk[3 * g + 2];
+    const Real* jrow0 = jk + (3 * g) * n3;
+    const Real* jrow1 = jk + (3 * g + 1) * n3;
+    const Real* jrow2 = jk + (3 * g + 2) * n3;
+
+    if (p_u >= 0) {
+        const auto ux = static_cast<tenuon::core::Index>(p_u);
+        const Real b0u = b[k * n + ux];
+        const Real b1u = b[b_plane + k * n + ux];
+        w0 -= jrow0[3 * ux] * b0u;
+        w0 -= jrow0[3 * ux + 2] * b1u;
+        w1 -= jrow1[3 * ux] * b0u;
+        w1 -= jrow1[3 * ux + 2] * b1u;
+        w2 -= jrow2[3 * ux] * b0u;
+        w2 -= jrow2[3 * ux + 2] * b1u;
+    }
+    if (q_u >= 0) {
+        const auto ux = static_cast<tenuon::core::Index>(q_u);
+        const Real b0u = b[k * n + ux];
+        const Real b1u = b[b_plane + k * n + ux];
+        w0 -= jrow0[3 * ux] * b0u;
+        w0 -= jrow0[3 * ux + 2] * b1u;
+        w1 -= jrow1[3 * ux] * b0u;
+        w1 -= jrow1[3 * ux + 2] * b1u;
+        w2 -= jrow2[3 * ux] * b0u;
+        w2 -= jrow2[3 * ux + 2] * b1u;
+    }
+}
+
+template <typename Real>
 TENUON_HD TENUON_FORCEINLINE void block3_apply_rhs_step(
     Real& w0,
     Real& w1,
@@ -179,7 +225,6 @@ inline void block3_schur_reduce_cpu(
                     Real* wr = w + r * w_stride;
                     wr[0] = jrow[3 * g];
                     wr[1] = jrow[3 * g + 2];
-                    wr[2] = rk[row];
                     for (tenuon::core::Index j = 0; j < n; ++j) {
                         wr[j + 3] = jrow[3 * j + 1];
                     }
@@ -193,7 +238,6 @@ inline void block3_schur_reduce_cpu(
                         for (int v = 0; v < 2; ++v) {
                             const Real f = jrow[3 * ux + 2 * v];
                             if (f != Real(0)) {
-                                wr[2] -= f * b[v * b_plane + k * n + ux];
                                 const Real* a_row = a + v * a_plane + k * n * n + ux * n;
                                 for (tenuon::core::Index j = 0; j < n; ++j) {
                                     wr[j + 3] -= f * a_row[j];
@@ -223,14 +267,15 @@ inline void block3_schur_reduce_cpu(
                     Real* wpiv = w + pivot * w_stride;
                     Real* wv = w + v * w_stride;
                     wpiv[v] = wv[v];
-                    tenuon::core::Index j = v + 1;
-                    for (; j < 3 && j < w_stride; ++j) {
-                        const Real x = wpiv[j];
-                        wpiv[j] = wv[j];
-                        wv[j] = x / d;
+                    if (v == 0) {
+                        const Real x1 = wpiv[1];
+                        wpiv[1] = wv[1];
+                        wv[1] = x1 / d;
                     }
+                    // Column 2 (RHS) is reduced by detail::block3_apply_rhs_step
+                    // after pivoting so RHS replay matches bit for bit.
                     const Real inv_d = Real(1) / d;
-                    for (; j < w_stride; ++j) {
+                    for (tenuon::core::Index j = 3; j < w_stride; ++j) {
                         const Real x = wpiv[j];
                         wpiv[j] = wv[j];
                         wv[j] = x * inv_d;
@@ -240,7 +285,10 @@ inline void block3_schur_reduce_cpu(
                             Real* wr = w + r * w_stride;
                             const Real f = wr[v];
                             sclk[6 * g + 3 * v + r] = f;
-                            for (tenuon::core::Index jj = v + 1; jj < w_stride; ++jj) {
+                            if (v == 0) {
+                                wr[1] -= f * wv[1];
+                            }
+                            for (tenuon::core::Index jj = 3; jj < w_stride; ++jj) {
                                 wr[jj] -= f * wv[jj];
                             }
                         }
@@ -260,9 +308,21 @@ inline void block3_schur_reduce_cpu(
                     break;
                 }
 
+                Real w0 = Real(0);
+                Real w1 = Real(0);
+                Real w2 = Real(0);
+                detail::block3_init_rhs_with_parents(
+                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u, w0, w1, w2);
+                const Real* sg = sclk + 6 * g;
+                detail::block3_apply_rhs_step(
+                    w0, w1, w2, pivk[2 * g], pivk[2 * g + 1],
+                    sg[0], sg[1], sg[2], sg[3], sg[4], sg[5]);
+                b[k * n + g] = w0;
+                b[b_plane + k * n + g] = w1;
+                b[2 * b_plane + k * n + g] = w2;
+
                 for (int r = 0; r < 3; ++r) {
                     const Real* wr = w + r * w_stride;
-                    b[r * b_plane + k * n + g] = wr[2];
                     Real* a_dst = a + r * a_plane + k * n * n + g * n;
                     for (tenuon::core::Index j = 0; j < n; ++j) {
                         a_dst[j] = wr[j + 3];
@@ -318,35 +378,11 @@ inline void block3_schur_rhs_reduce_cpu(
                 const auto g = static_cast<tenuon::core::Index>(ok[i]);
                 const std::int64_t p_u = pk[2 * g];
                 const std::int64_t q_u = pk[2 * g + 1];
-                Real w0 = rk[3 * g];
-                Real w1 = rk[3 * g + 1];
-                Real w2 = rk[3 * g + 2];
-                const Real* jrow0 = jk + (3 * g) * n3;
-                const Real* jrow1 = jk + (3 * g + 1) * n3;
-                const Real* jrow2 = jk + (3 * g + 2) * n3;
-
-                if (p_u >= 0) {
-                    const auto ux = static_cast<tenuon::core::Index>(p_u);
-                    const Real b0u = b[k * n + ux];
-                    const Real b1u = b[b_plane + k * n + ux];
-                    w0 -= jrow0[3 * ux] * b0u;
-                    w0 -= jrow0[3 * ux + 2] * b1u;
-                    w1 -= jrow1[3 * ux] * b0u;
-                    w1 -= jrow1[3 * ux + 2] * b1u;
-                    w2 -= jrow2[3 * ux] * b0u;
-                    w2 -= jrow2[3 * ux + 2] * b1u;
-                }
-                if (q_u >= 0) {
-                    const auto ux = static_cast<tenuon::core::Index>(q_u);
-                    const Real b0u = b[k * n + ux];
-                    const Real b1u = b[b_plane + k * n + ux];
-                    w0 -= jrow0[3 * ux] * b0u;
-                    w0 -= jrow0[3 * ux + 2] * b1u;
-                    w1 -= jrow1[3 * ux] * b0u;
-                    w1 -= jrow1[3 * ux + 2] * b1u;
-                    w2 -= jrow2[3 * ux] * b0u;
-                    w2 -= jrow2[3 * ux + 2] * b1u;
-                }
+                Real w0 = Real(0);
+                Real w1 = Real(0);
+                Real w2 = Real(0);
+                detail::block3_init_rhs_with_parents(
+                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u, w0, w1, w2);
                 const Real* sg = sclk + 6 * g;
                 detail::block3_apply_rhs_step(
                     w0, w1, w2, pivk[2 * g], pivk[2 * g + 1],

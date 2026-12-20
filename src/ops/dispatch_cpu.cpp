@@ -897,6 +897,13 @@ void launch_block3_schur_rhs_reduce_cpu(
     tenuon::core::Index n,
     Real* b,
     int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::block3_schur_rhs_reduce_cpu_avx2(
+                jac, rhs, order, parents, b0, bad, pivots, scale, batch, n, b, num_threads);
+            return;
+        }
+    }
     block3_schur_rhs_reduce_cpu<Real>(
         jac, rhs, order, parents, b0, bad, pivots, scale, batch, n, b, num_threads);
 }
