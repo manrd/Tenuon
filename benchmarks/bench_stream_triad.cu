@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include <chrono>
 #include <cmath>
 #include <cstddef>

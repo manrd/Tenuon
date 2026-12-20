@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
 #include <stdexcept>
@@ -205,47 +206,82 @@ void tiled_assemble_cpu(
     TargetView targets,
     SourceView sources,
     tenuon::core::MatrixView<OutReal> out,
-    Functor functor) {
+    Functor functor,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
     if (nt <= 0 || ns <= 0) {
         return;
     }
 
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto t = targets.load(i);
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            out.at(i, j) = static_cast<OutReal>(functor.entry(t, sources.load(j)));
+        }
+    };
+    auto run_col = [&](tenuon::core::Index j) {
+        const auto s = sources.load(j);
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            out.at(i, j) = static_cast<OutReal>(functor.entry(targets.load(i), s));
+        }
+    };
+
     if (out.layout == tenuon::core::Layout::RowMajor) {
-        if constexpr (GuidedOmp) {
+        if (num_threads == 1) {
+            for (tenuon::core::Index i = 0; i < nt; ++i) {
+                run_row(i);
+            }
+        } else if (num_threads > 1) {
+            if constexpr (GuidedOmp) {
+                #pragma omp parallel for num_threads(num_threads) schedule(guided)
+                for (tenuon::core::Index i = 0; i < nt; ++i) {
+                    run_row(i);
+                }
+            } else {
+                #pragma omp parallel for num_threads(num_threads) schedule(static)
+                for (tenuon::core::Index i = 0; i < nt; ++i) {
+                    run_row(i);
+                }
+            }
+        } else if constexpr (GuidedOmp) {
             #pragma omp parallel for schedule(guided)
             for (tenuon::core::Index i = 0; i < nt; ++i) {
-                const auto t = targets.load(i);
-                for (tenuon::core::Index j = 0; j < ns; ++j) {
-                    out.at(i, j) = static_cast<OutReal>(functor.entry(t, sources.load(j)));
-                }
+                run_row(i);
             }
         } else {
             #pragma omp parallel for schedule(static)
             for (tenuon::core::Index i = 0; i < nt; ++i) {
-                const auto t = targets.load(i);
-                for (tenuon::core::Index j = 0; j < ns; ++j) {
-                    out.at(i, j) = static_cast<OutReal>(functor.entry(t, sources.load(j)));
-                }
+                run_row(i);
             }
         }
     } else {
-        if constexpr (GuidedOmp) {
+        if (num_threads == 1) {
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                run_col(j);
+            }
+        } else if (num_threads > 1) {
+            if constexpr (GuidedOmp) {
+                #pragma omp parallel for num_threads(num_threads) schedule(guided)
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    run_col(j);
+                }
+            } else {
+                #pragma omp parallel for num_threads(num_threads) schedule(static)
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    run_col(j);
+                }
+            }
+        } else if constexpr (GuidedOmp) {
             #pragma omp parallel for schedule(guided)
             for (tenuon::core::Index j = 0; j < ns; ++j) {
-                const auto s = sources.load(j);
-                for (tenuon::core::Index i = 0; i < nt; ++i) {
-                    out.at(i, j) = static_cast<OutReal>(functor.entry(targets.load(i), s));
-                }
+                run_col(j);
             }
         } else {
             #pragma omp parallel for schedule(static)
             for (tenuon::core::Index j = 0; j < ns; ++j) {
-                const auto s = sources.load(j);
-                for (tenuon::core::Index i = 0; i < nt; ++i) {
-                    out.at(i, j) = static_cast<OutReal>(functor.entry(targets.load(i), s));
-                }
+                run_col(j);
             }
         }
     }
@@ -262,7 +298,8 @@ void tiled_assemble(
     tenuon::core::MatrixView<OutReal> out,
     Functor functor,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     static_assert(BLOCK_SIZE > 0 && (BLOCK_SIZE % 32 == 0),
                   "BLOCK_SIZE must be a positive multiple of warp size 32");
     static_assert(TILE_SIZE > 0, "TILE_SIZE must be positive");
@@ -273,7 +310,7 @@ void tiled_assemble(
     }
 
     if (backend == tenuon::core::Backend::Cpu) {
-        tiled_assemble_cpu<GuidedOmp>(targets, sources, out, functor);
+        tiled_assemble_cpu<GuidedOmp>(targets, sources, out, functor, num_threads);
         return;
     }
 
@@ -307,7 +344,9 @@ void tiled_assemble_dual_cpu(
     SourceView sources,
     tenuon::core::MatrixView<OutReal> out_a,
     tenuon::core::MatrixView<OutReal> out_b,
-    Functor functor) {
+    Functor functor,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
     if (nt <= 0 || ns <= 0) {
@@ -317,72 +356,89 @@ void tiled_assemble_dual_cpu(
     const tenuon::core::Layout layout =
         (out_a.ptr != nullptr) ? out_a.layout : out_b.layout;
 
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto t = targets.load(i);
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            OutReal val_a = OutReal(0);
+            OutReal val_b = OutReal(0);
+            functor.entries(t, sources.at_ref(j), val_a, val_b);
+            if (out_a.ptr != nullptr) {
+                out_a.at(i, j) = val_a;
+            }
+            if (out_b.ptr != nullptr) {
+                out_b.at(i, j) = val_b;
+            }
+        }
+    };
+    auto run_col = [&](tenuon::core::Index j) {
+        const auto& s = sources.at_ref(j);
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            OutReal val_a = OutReal(0);
+            OutReal val_b = OutReal(0);
+            functor.entries(targets.load(i), s, val_a, val_b);
+            if (out_a.ptr != nullptr) {
+                out_a.at(i, j) = val_a;
+            }
+            if (out_b.ptr != nullptr) {
+                out_b.at(i, j) = val_b;
+            }
+        }
+    };
+
     if (layout == tenuon::core::Layout::RowMajor) {
-        if constexpr (GuidedOmp) {
+        if (num_threads == 1) {
+            for (tenuon::core::Index i = 0; i < nt; ++i) {
+                run_row(i);
+            }
+        } else if (num_threads > 1) {
+            if constexpr (GuidedOmp) {
+                #pragma omp parallel for num_threads(num_threads) schedule(guided)
+                for (tenuon::core::Index i = 0; i < nt; ++i) {
+                    run_row(i);
+                }
+            } else {
+                #pragma omp parallel for num_threads(num_threads) schedule(static)
+                for (tenuon::core::Index i = 0; i < nt; ++i) {
+                    run_row(i);
+                }
+            }
+        } else if constexpr (GuidedOmp) {
             #pragma omp parallel for schedule(guided)
             for (tenuon::core::Index i = 0; i < nt; ++i) {
-                const auto t = targets.load(i);
-                for (tenuon::core::Index j = 0; j < ns; ++j) {
-                    OutReal val_a = OutReal(0);
-                    OutReal val_b = OutReal(0);
-                    functor.entries(t, sources.at_ref(j), val_a, val_b);
-                    if (out_a.ptr != nullptr) {
-                        out_a.at(i, j) = val_a;
-                    }
-                    if (out_b.ptr != nullptr) {
-                        out_b.at(i, j) = val_b;
-                    }
-                }
+                run_row(i);
             }
         } else {
             #pragma omp parallel for schedule(static)
             for (tenuon::core::Index i = 0; i < nt; ++i) {
-                const auto t = targets.load(i);
-                for (tenuon::core::Index j = 0; j < ns; ++j) {
-                    OutReal val_a = OutReal(0);
-                    OutReal val_b = OutReal(0);
-                    functor.entries(t, sources.at_ref(j), val_a, val_b);
-                    if (out_a.ptr != nullptr) {
-                        out_a.at(i, j) = val_a;
-                    }
-                    if (out_b.ptr != nullptr) {
-                        out_b.at(i, j) = val_b;
-                    }
-                }
+                run_row(i);
             }
         }
     } else {
-        if constexpr (GuidedOmp) {
+        if (num_threads == 1) {
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                run_col(j);
+            }
+        } else if (num_threads > 1) {
+            if constexpr (GuidedOmp) {
+                #pragma omp parallel for num_threads(num_threads) schedule(guided)
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    run_col(j);
+                }
+            } else {
+                #pragma omp parallel for num_threads(num_threads) schedule(static)
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    run_col(j);
+                }
+            }
+        } else if constexpr (GuidedOmp) {
             #pragma omp parallel for schedule(guided)
             for (tenuon::core::Index j = 0; j < ns; ++j) {
-                const auto& s = sources.at_ref(j);
-                for (tenuon::core::Index i = 0; i < nt; ++i) {
-                    OutReal val_a = OutReal(0);
-                    OutReal val_b = OutReal(0);
-                    functor.entries(targets.load(i), s, val_a, val_b);
-                    if (out_a.ptr != nullptr) {
-                        out_a.at(i, j) = val_a;
-                    }
-                    if (out_b.ptr != nullptr) {
-                        out_b.at(i, j) = val_b;
-                    }
-                }
+                run_col(j);
             }
         } else {
             #pragma omp parallel for schedule(static)
             for (tenuon::core::Index j = 0; j < ns; ++j) {
-                const auto& s = sources.at_ref(j);
-                for (tenuon::core::Index i = 0; i < nt; ++i) {
-                    OutReal val_a = OutReal(0);
-                    OutReal val_b = OutReal(0);
-                    functor.entries(targets.load(i), s, val_a, val_b);
-                    if (out_a.ptr != nullptr) {
-                        out_a.at(i, j) = val_a;
-                    }
-                    if (out_b.ptr != nullptr) {
-                        out_b.at(i, j) = val_b;
-                    }
-                }
+                run_col(j);
             }
         }
     }
@@ -400,7 +456,8 @@ void tiled_assemble_dual(
     tenuon::core::MatrixView<OutReal> out_b,
     Functor functor,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     static_assert(BLOCK_SIZE > 0 && (BLOCK_SIZE % 32 == 0),
                   "BLOCK_SIZE must be a positive multiple of warp size 32");
     static_assert(TILE_SIZE > 0, "TILE_SIZE must be positive");
@@ -411,7 +468,7 @@ void tiled_assemble_dual(
     }
 
     if (backend == tenuon::core::Backend::Cpu) {
-        tiled_assemble_dual_cpu<GuidedOmp>(targets, sources, out_a, out_b, functor);
+        tiled_assemble_dual_cpu<GuidedOmp>(targets, sources, out_a, out_b, functor, num_threads);
         return;
     }
 

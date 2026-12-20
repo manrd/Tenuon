@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include <nanobind/nanobind.h>
 
 namespace nb = nanobind;

@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
 #include <cstddef>
@@ -78,6 +79,13 @@ enum class Backend : std::uint8_t {
     Cpu = 1,
     Cuda = 2,
 };
+
+/// Validate optional CPU OpenMP thread count (0 = runtime default, >= 1 = explicit count).
+inline void validate_num_threads(int num_threads) {
+    if (num_threads < 0) {
+        throw std::invalid_argument("num_threads must be >= 0 (0 uses OpenMP default)");
+    }
+}
 
 /// Convert a host size_t dimension to 32-bit Index with overflow checking.
 [[nodiscard]] inline Index checked_index(std::size_t n, const char* name) {

@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include "tenuon/ops/dispatch.hpp"
 
 #include "tenuon/interact/vec_ops.cuh"

@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
 // Domain-neutral regularized Biot-Savart line-integral operators.
@@ -449,7 +450,8 @@ void biot_savart_segment_eval(
     Regularization reg,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream,
-    AccumulateMode acc_mode = AccumulateMode::Auto) {
+    AccumulateMode acc_mode = AccumulateMode::Auto,
+    int num_threads = 0) {
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
     auto run = [&](auto reg_tag) {
         constexpr Regularization R = decltype(reg_tag)::value;
@@ -457,12 +459,12 @@ void biot_savart_segment_eval(
             tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
                 targets, sources, out,
                 SegmentReduceFunctor<Real, R, false, double>{},
-                backend, stream);
+                backend, stream, num_threads);
         } else {
             tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
                 targets, sources, out,
                 SegmentReduceFunctor<Real, R, true, float>{},
-                backend, stream);
+                backend, stream, num_threads);
         }
     };
     switch (reg) {
@@ -486,25 +488,26 @@ void biot_savart_segment_matrix(
     tenuon::core::MatrixView<Real> out,
     Regularization reg,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     switch (reg) {
         case Regularization::FiniteScully:
             tenuon::interact::tiled_assemble<BLOCK_SIZE>(
                 targets, sources, out,
                 SegmentMatrixFunctor<Real, Regularization::FiniteScully>{},
-                backend, stream);
+                backend, stream, num_threads);
             return;
         case Regularization::Algebraic:
             tenuon::interact::tiled_assemble<BLOCK_SIZE>(
                 targets, sources, out,
                 SegmentMatrixFunctor<Real, Regularization::Algebraic>{},
-                backend, stream);
+                backend, stream, num_threads);
             return;
         case Regularization::Cutoff:
             tenuon::interact::tiled_assemble<BLOCK_SIZE>(
                 targets, sources, out,
                 SegmentMatrixFunctor<Real, Regularization::Cutoff>{},
-                backend, stream);
+                backend, stream, num_threads);
             return;
     }
 }
@@ -518,7 +521,8 @@ void biot_savart_ray_eval(
     Regularization reg,
     tenuon::core::Backend backend,
     const tenuon::core::Stream& stream,
-    AccumulateMode acc_mode = AccumulateMode::Auto) {
+    AccumulateMode acc_mode = AccumulateMode::Auto,
+    int num_threads = 0) {
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
     auto run = [&](auto reg_tag) {
         constexpr Regularization R = decltype(reg_tag)::value;
@@ -526,12 +530,12 @@ void biot_savart_ray_eval(
             tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
                 targets, sources, out,
                 RayReduceFunctor<Real, R, false, double>{},
-                backend, stream);
+                backend, stream, num_threads);
         } else {
             tenuon::interact::tiled_reduce<BLOCK_SIZE, TARGETS_PER_THREAD>(
                 targets, sources, out,
                 RayReduceFunctor<Real, R, true, float>{},
-                backend, stream);
+                backend, stream, num_threads);
         }
     };
     switch (reg) {
@@ -555,25 +559,26 @@ void biot_savart_ray_matrix(
     tenuon::core::MatrixView<Real> out,
     Regularization reg,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     switch (reg) {
         case Regularization::FiniteScully:
             tenuon::interact::tiled_assemble<BLOCK_SIZE>(
                 targets, sources, out,
                 RayMatrixFunctor<Real, Regularization::FiniteScully>{},
-                backend, stream);
+                backend, stream, num_threads);
             return;
         case Regularization::Algebraic:
             tenuon::interact::tiled_assemble<BLOCK_SIZE>(
                 targets, sources, out,
                 RayMatrixFunctor<Real, Regularization::Algebraic>{},
-                backend, stream);
+                backend, stream, num_threads);
             return;
         case Regularization::Cutoff:
             tenuon::interact::tiled_assemble<BLOCK_SIZE>(
                 targets, sources, out,
                 RayMatrixFunctor<Real, Regularization::Cutoff>{},
-                backend, stream);
+                backend, stream, num_threads);
             return;
     }
 }

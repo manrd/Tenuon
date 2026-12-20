@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
 #include "tenuon/core/config.hpp"
@@ -18,14 +19,16 @@ void launch_biot_savart_segment_eval_cpu(
     SegmentSourceView<Real> sources,
     tenuon::core::Vec3AoS<Real> out,
     Regularization reg,
-    AccumulateMode acc_mode = AccumulateMode::Auto);
+    AccumulateMode acc_mode = AccumulateMode::Auto,
+    int num_threads = 0);
 
 template <typename Real>
 void launch_biot_savart_segment_matrix_cpu(
     OrientedTargetView<Real> targets,
     SegmentSourceView<Real> sources,
     tenuon::core::MatrixView<Real> out,
-    Regularization reg);
+    Regularization reg,
+    int num_threads = 0);
 
 template <typename Real>
 void launch_biot_savart_ray_eval_cpu(
@@ -33,21 +36,24 @@ void launch_biot_savart_ray_eval_cpu(
     RaySourceView<Real> sources,
     tenuon::core::Vec3AoS<Real> out,
     Regularization reg,
-    AccumulateMode acc_mode = AccumulateMode::Auto);
+    AccumulateMode acc_mode = AccumulateMode::Auto,
+    int num_threads = 0);
 
 template <typename Real>
 void launch_biot_savart_ray_matrix_cpu(
     OrientedTargetView<Real> targets,
     RaySourceView<Real> sources,
     tenuon::core::MatrixView<Real> out,
-    Regularization reg);
+    Regularization reg,
+    int num_threads = 0);
 
 template <typename Real>
 void launch_axpby_cpu(
     Real alpha,
     tenuon::core::Span<const Real> x,
     Real beta,
-    tenuon::core::Span<Real> y);
+    tenuon::core::Span<Real> y,
+    int num_threads = 0);
 
 template <typename Real>
 void launch_axpbypcz_cpu(
@@ -58,7 +64,8 @@ void launch_axpbypcz_cpu(
     Real gamma,
     tenuon::core::Span<const Real> z,
     Real delta,
-    tenuon::core::Span<Real> w);
+    tenuon::core::Span<Real> w,
+    int num_threads = 0);
 
 template <typename Real>
 void launch_fused_update_vec3_cpu(
@@ -67,7 +74,8 @@ void launch_fused_update_vec3_cpu(
     tenuon::core::ConstVec3AoS<Real> v1,
     Real c2,
     tenuon::core::ConstVec3AoS<Real> v2,
-    tenuon::core::Vec3<Real> c0);
+    tenuon::core::Vec3<Real> c0,
+    int num_threads = 0);
 
 // ---------------------------------------------------------------------------
 // Planar Laplace CPU entry points (FP64 compute; float or double matrix out)
@@ -80,7 +88,8 @@ void launch_laplace_polygon_matrices_cpu(
     double far_field_ratio,
     FarFieldMode far_mode,
     tenuon::core::MatrixView<OutReal> out_double,
-    tenuon::core::MatrixView<OutReal> out_single);
+    tenuon::core::MatrixView<OutReal> out_single,
+    int num_threads = 0);
 
 void launch_laplace_polygon_eval_cpu(
     tenuon::core::ConstVec3AoS<double> targets,
@@ -89,7 +98,8 @@ void launch_laplace_polygon_eval_cpu(
     PlaneLimit plane_limit,
     double far_field_ratio,
     FarFieldMode far_mode,
-    PotentialAndGradOutputView<double> out);
+    PotentialAndGradOutputView<double> out,
+    int num_threads = 0);
 
 void launch_laplace_polygon_single_matvec_cpu(
     tenuon::core::ConstVec3AoS<double> targets,
@@ -99,7 +109,8 @@ void launch_laplace_polygon_single_matvec_cpu(
     PlaneLimit plane_limit,
     double far_field_ratio,
     FarFieldMode far_mode,
-    double* out);
+    double* out,
+    int num_threads = 0);
 
 #if TENUON_CUDA_ENABLED
 // ---------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
 import pathlib
 
 import numpy as np
@@ -310,3 +311,28 @@ def test_laplace_cuda_parity_torch():
     assert np.allclose(d_gpu.cpu().numpy(), d_cpu, rtol=1e-12, atol=1e-13)
     assert np.allclose(s_gpu.cpu().numpy(), s_cpu, rtol=1e-12, atol=1e-13)
     assert np.allclose(rhs_gpu.cpu().numpy(), rhs_cpu, rtol=1e-12, atol=1e-13)
+
+
+def test_laplace_readonly_inputs_and_num_threads():
+    corners = _build_unit_icosphere_triangles(subdivisions=1)
+    targets = np.array([[0.1, -0.2, 0.05], [3.0, -1.5, 0.8], [0.5, 0.2, -0.4]], dtype=np.float64)
+    sigma = np.linspace(-1.0, 1.0, corners.shape[0] * 3, dtype=np.float64).reshape(-1, 3)
+    for arr in (corners, targets, sigma):
+        arr.setflags(write=False)
+
+    geom_def = ops.precompute_polygons_3d(corners)
+    geom_t1 = ops.precompute_polygons_3d(corners, num_threads=1)
+    d_def, s_def = ops.laplace_polygon_matrices(targets, geom_def)
+    d_t1, s_t1 = ops.laplace_polygon_matrices(targets, geom_t1, num_threads=1)
+    d_t2, s_t2 = ops.laplace_polygon_matrices(targets, geom_def, num_threads=2)
+    assert np.array_equal(d_t1, d_def)
+    assert np.array_equal(s_t1, s_def)
+    assert np.array_equal(d_t2, d_def)
+    assert np.array_equal(s_t2, s_def)
+
+    r_def = ops.laplace_polygon_single_matvec(targets, geom_def, sigma)
+    r_t1 = ops.laplace_polygon_single_matvec(targets, geom_def, sigma, num_threads=1)
+    assert np.array_equal(r_t1, r_def)
+
+    with pytest.raises(ValueError, match="num_threads"):
+        ops.laplace_polygon_matrices(targets, geom_def, num_threads=-1)

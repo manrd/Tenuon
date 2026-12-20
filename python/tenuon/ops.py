@@ -1,3 +1,4 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Domain-neutral mathematical operators for Tenuon."""
 
 from __future__ import annotations
@@ -85,6 +86,16 @@ def _alloc_like(ref, shape: tuple[int, ...], *, order: str = "C", dtype=None):
     return np.empty(shape, dtype=np_dt, order=order)
 
 
+def _coerce_num_threads(num_threads: int | None) -> int:
+    """Normalize optional CPU OpenMP thread count to 0 (default) or a positive integer."""
+    if num_threads is None:
+        return 0
+    val = int(num_threads)
+    if val < 0:
+        raise ValueError(f"num_threads must be >= 0 or None, got {val}.")
+    return val
+
+
 def _split_reg_radius(reg_radius):
     """Split scalar or 1D array regularization radius into (array_or_None, scalar)."""
     if np.ndim(reg_radius) == 0:
@@ -103,6 +114,7 @@ def biot_savart_segment_eval(
     accumulate: str = "auto",
     out=None,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Evaluate regularized Biot-Savart velocity sums from finite segments.
 
@@ -136,7 +148,7 @@ def biot_savart_segment_eval(
     reg_arr, reg_scalar = _split_reg_radius(reg_radius)
     _tenuon.biot_savart_segment_eval_into(
         targets, seg_a, seg_b, strength, reg_arr, reg_scalar, out,
-        regularization, accumulate, _coerce_stream(stream),
+        regularization, accumulate, _coerce_stream(stream), _coerce_num_threads(num_threads),
     )
     return out
 
@@ -152,6 +164,7 @@ def biot_savart_segment_matrix(
     layout: str = "row_major",
     out=None,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Assemble normal-projected Biot-Savart influence matrix for finite segments.
 
@@ -185,7 +198,7 @@ def biot_savart_segment_matrix(
     reg_arr, reg_scalar = _split_reg_radius(reg_radius)
     _tenuon.biot_savart_segment_matrix_into(
         targets, normals, seg_a, seg_b, reg_arr, reg_scalar, out,
-        regularization, _coerce_stream(stream),
+        regularization, _coerce_stream(stream), _coerce_num_threads(num_threads),
     )
     return out
 
@@ -201,6 +214,7 @@ def biot_savart_ray_eval(
     accumulate: str = "auto",
     out=None,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Evaluate regularized Biot-Savart velocity sums from semi-infinite rays.
 
@@ -233,7 +247,7 @@ def biot_savart_ray_eval(
     reg_arr, reg_scalar = _split_reg_radius(reg_radius)
     _tenuon.biot_savart_ray_eval_into(
         targets, origin, direction, strength, reg_arr, reg_scalar, out,
-        regularization, accumulate, _coerce_stream(stream),
+        regularization, accumulate, _coerce_stream(stream), _coerce_num_threads(num_threads),
     )
     return out
 
@@ -249,6 +263,7 @@ def biot_savart_ray_matrix(
     layout: str = "row_major",
     out=None,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Assemble normal-projected Biot-Savart influence matrix for semi-infinite rays.
 
@@ -282,12 +297,12 @@ def biot_savart_ray_matrix(
     reg_arr, reg_scalar = _split_reg_radius(reg_radius)
     _tenuon.biot_savart_ray_matrix_into(
         targets, normals, origin, direction, reg_arr, reg_scalar, out,
-        regularization, _coerce_stream(stream),
+        regularization, _coerce_stream(stream), _coerce_num_threads(num_threads),
     )
     return out
 
 
-def axpby(alpha: float, x, beta: float, y, *, stream=None):
+def axpby(alpha: float, x, beta: float, y, *, stream=None, num_threads: int | None = None):
     """Update ``y <- alpha * x + beta * y`` in place.
 
     Parameters
@@ -304,7 +319,7 @@ def axpby(alpha: float, x, beta: float, y, *, stream=None):
     array_like
         The updated *y* array.
     """
-    _tenuon.axpby(float(alpha), x, float(beta), y, _coerce_stream(stream))
+    _tenuon.axpby(float(alpha), x, float(beta), y, _coerce_stream(stream), _coerce_num_threads(num_threads))
     return y
 
 
@@ -319,6 +334,7 @@ def axpbypcz(
     *,
     out=None,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Compute ``w <- alpha * x + beta * y + gamma * z + delta``.
 
@@ -341,7 +357,8 @@ def axpbypcz(
     if out is None:
         out = _alloc_like(x, tuple(x.shape))
     _tenuon.axpbypcz(
-        float(alpha), x, float(beta), y, float(gamma), z, float(delta), out, _coerce_stream(stream)
+        float(alpha), x, float(beta), y, float(gamma), z, float(delta), out,
+        _coerce_stream(stream), _coerce_num_threads(num_threads),
     )
     return out
 
@@ -355,6 +372,7 @@ def fused_update_vec3(
     c0: tuple[float, float, float] = (0.0, 0.0, 0.0),
     *,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Update ``x <- x + c1 * v1 + c2 * v2 + c0`` in place on ``(N, 3)`` arrays.
 
@@ -382,6 +400,7 @@ def fused_update_vec3(
         v2,
         (float(c0[0]), float(c0[1]), float(c0[2])),
         _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
     )
     return x
 
@@ -485,6 +504,7 @@ def precompute_polygons_3d(
     n_verts=None,
     *,
     stream=None,
+    num_threads: int | None = None,
 ) -> Polygon3DGeom:
     """Precompute planar 3D polygon geometry in float64 for Laplace layer operators.
 
@@ -512,10 +532,11 @@ def precompute_polygons_3d(
         Precomputed float64 geometry handle on the same backend as *vertices*.
     """
     st = _coerce_stream(stream)
+    nt = _coerce_num_threads(num_threads)
     if indices is None:
-        return _tenuon.precompute_polygons_3d_corners(vertices, st)
+        return _tenuon.precompute_polygons_3d_corners(vertices, st, nt)
     corners = _gather_indexed_corners(vertices, indices, n_verts)
-    return _tenuon.precompute_polygons_3d_corners(corners, st)
+    return _tenuon.precompute_polygons_3d_corners(corners, st, nt)
 
 
 def laplace_polygon_matrices(
@@ -530,6 +551,7 @@ def laplace_polygon_matrices(
     out_double=None,
     out_single=None,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Assemble double-layer and single-layer Laplace matrices in a fused FP64 pass.
 
@@ -587,6 +609,7 @@ def laplace_polygon_matrices(
         out_double,
         out_single,
         _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
     )
     return out_double, out_single
 
@@ -604,6 +627,7 @@ def laplace_polygon_eval(
     out_phi=None,
     out_grad=None,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Evaluate matrix-free Laplace layer potential and gradient in float64.
 
@@ -654,6 +678,7 @@ def laplace_polygon_eval(
         out_phi,
         out_grad,
         _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
     )
     return out_phi, out_grad
 
@@ -668,6 +693,7 @@ def laplace_polygon_single_matvec(
     far_field_mode: str = "quadrupole",
     out=None,
     stream=None,
+    num_threads: int | None = None,
 ):
     """Compute matrix-free single-layer product ``B @ density`` in float64.
 
@@ -713,6 +739,7 @@ def laplace_polygon_single_matvec(
         far_field_mode,
         out_2d,
         _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
     )
     if out is not None:
         return out

@@ -1,3 +1,4 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
 cmake_minimum_required(VERSION 3.22)
 
 project(tenuon VERSION 0.1.0 LANGUAGES CXX)

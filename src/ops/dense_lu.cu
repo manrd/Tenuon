@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include "tenuon/ops/dense_lu.hpp"
 
 #include <stdexcept>

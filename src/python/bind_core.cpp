@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include <cstddef>
 #include <cstdint>
 #include <cstring>

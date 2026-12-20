@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
 #include <cstddef>
@@ -16,7 +17,8 @@ namespace nb = nanobind;
 namespace tenuon::py {
 
 /// Verify that a DLPack ndarray is C-contiguous (row-major with unit inner stride).
-inline void require_c_contiguous(const nb::ndarray<>& arr, const char* name) {
+template <typename... Args>
+inline void require_c_contiguous(const nb::ndarray<Args...>& arr, const char* name) {
     if (!arr.is_valid()) {
         throw nb::value_error((std::string(name) + " is not a valid array").c_str());
     }
@@ -38,8 +40,9 @@ inline void require_c_contiguous(const nb::ndarray<>& arr, const char* name) {
 }
 
 /// Verify that a 2D DLPack ndarray is either C-contiguous (RowMajor) or F-contiguous (ColMajor).
+template <typename... Args>
 inline tenuon::core::Layout require_2d_contiguous_layout(
-    const nb::ndarray<>& arr, const char* name) {
+    const nb::ndarray<Args...>& arr, const char* name) {
     if (!arr.is_valid() || arr.ndim() != 2U) {
         throw nb::value_error((std::string(name) + " must be a 2D array").c_str());
     }
@@ -65,7 +68,8 @@ inline tenuon::core::Layout require_2d_contiguous_layout(
 }
 
 /// Map DLPack device_type to tenuon::core::Backend.
-inline tenuon::core::Backend backend_from_dlpack(const nb::ndarray<>& arr, const char* name) {
+template <typename... Args>
+inline tenuon::core::Backend backend_from_dlpack(const nb::ndarray<Args...>& arr, const char* name) {
     const int dev = arr.device_type();
     if (dev == nb::device::cpu::value || dev == nb::device::cuda_host::value) {
         return tenuon::core::Backend::Cpu;

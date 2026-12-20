@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include "tenuon/core/stream.hpp"
 
 #include <stdexcept>

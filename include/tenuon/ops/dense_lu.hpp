@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
 // Optional cuSOLVER dense LU factorization wrapper (guarded by TENUON_ENABLE_CUSOLVER).

@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -137,7 +138,8 @@ tenuon::ops::FarFieldMode parse_far_field_mode(const std::string& name) {
         ("Unknown far_field_mode '" + name + "'; expected 'quadrupole' or 'monopole'").c_str());
 }
 
-void require_vec3(const nb::ndarray<>& arr, const char* name) {
+template <typename... Args>
+void require_vec3(const nb::ndarray<Args...>& arr, const char* name) {
     require_c_contiguous(arr, name);
     if (arr.ndim() != 2U || arr.shape(1) != 3U) {
         throw nb::value_error((std::string(name) + " must have shape (N, 3)").c_str());
@@ -146,7 +148,7 @@ void require_vec3(const nb::ndarray<>& arr, const char* name) {
 
 template <typename OutReal>
 void dispatch_laplace_matrices_impl(
-    const nb::ndarray<>& targets,
+    const nb::ndarray<nb::ro>& targets,
     const PyPolygon3DGeom& geom,
     tenuon::ops::PlaneLimit plane_limit,
     double far_field_ratio,
@@ -155,7 +157,8 @@ void dispatch_laplace_matrices_impl(
     tenuon::core::Layout layout_d,
     const nb::ndarray<>* out_single,
     tenuon::core::Layout layout_s,
-    const tenuon::core::Stream* stream_ptr) {
+    const tenuon::core::Stream* stream_ptr,
+    int num_threads) {
     const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
 
     tenuon::core::ConstVec3AoS<double> t_view{static_cast<const double*>(targets.data()), nt};
@@ -174,7 +177,7 @@ void dispatch_laplace_matrices_impl(
 
     if (geom.backend == tenuon::core::Backend::Cpu) {
         tenuon::ops::launch_laplace_polygon_matrices_cpu<OutReal>(
-            t_view, p_view, plane_limit, far_field_ratio, far_mode, m_d, m_s);
+            t_view, p_view, plane_limit, far_field_ratio, far_mode, m_d, m_s, num_threads);
     } else {
 #if TENUON_CUDA_ENABLED
         const auto& st = resolve_cuda_stream_for_py(stream_ptr, "laplace_polygon_matrices");
@@ -209,8 +212,9 @@ void bind_laplace(nb::module_& m) {
 
     m.def(
         "precompute_polygons_3d_corners",
-        [](const nb::ndarray<>& corners, const tenuon::core::Stream* stream) {
+        [](const nb::ndarray<nb::ro>& corners, const tenuon::core::Stream* stream, int num_threads) {
             require_c_contiguous(corners, "corners");
+            tenuon::core::validate_num_threads(num_threads);
             if (corners.ndim() != 3U || corners.shape(1) != 4U || corners.shape(2) != 3U) {
                 throw nb::value_error("corners must have shape (M, 4, 3)");
             }
@@ -231,7 +235,7 @@ void bind_laplace(nb::module_& m) {
                 static_cast<std::size_t>(n_polys), st, backend);
             if (backend == tenuon::core::Backend::Cpu) {
                 tenuon::ops::precompute_polygons_3d_from_corners_cpu<double>(
-                    static_cast<const double*>(corners.data()), n_polys, buf.data());
+                    static_cast<const double*>(corners.data()), n_polys, buf.data(), num_threads);
             } else {
 #if TENUON_CUDA_ENABLED
                 tenuon::ops::launch_precompute_polygons_3d_cuda(
@@ -248,19 +252,22 @@ void bind_laplace(nb::module_& m) {
             return geom;
         },
         nb::arg("corners"),
-        nb::arg("stream") = nullptr);
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
 
     m.def(
         "laplace_polygon_matrices_into",
-        [](const nb::ndarray<>& targets,
+        [](const nb::ndarray<nb::ro>& targets,
            const PyPolygon3DGeom& poly_geom,
            const std::string& plane_limit,
            double far_field_ratio,
            const std::string& far_field_mode,
            const std::optional<nb::ndarray<>>& out_double,
            const std::optional<nb::ndarray<>>& out_single,
-           const tenuon::core::Stream* stream) {
+           const tenuon::core::Stream* stream,
+           int num_threads) {
             require_vec3(targets, "targets");
+            tenuon::core::validate_num_threads(num_threads);
             tenuon::ops::validate_far_field_ratio(far_field_ratio);
             if (!is_float64(targets.dtype())) {
                 throw nb::value_error("Planar Laplace targets must have dtype float64");
@@ -319,10 +326,12 @@ void bind_laplace(nb::module_& m) {
             nb::gil_scoped_release release;
             if (is_float64(out_dt)) {
                 dispatch_laplace_matrices_impl<double>(
-                    targets, poly_geom, pl, far_field_ratio, fm, d_ptr, layout_d, s_ptr, layout_s, stream);
+                    targets, poly_geom, pl, far_field_ratio, fm, d_ptr, layout_d, s_ptr, layout_s,
+                    stream, num_threads);
             } else if (is_float32(out_dt)) {
                 dispatch_laplace_matrices_impl<float>(
-                    targets, poly_geom, pl, far_field_ratio, fm, d_ptr, layout_d, s_ptr, layout_s, stream);
+                    targets, poly_geom, pl, far_field_ratio, fm, d_ptr, layout_d, s_ptr, layout_s,
+                    stream, num_threads);
             } else {
                 throw std::invalid_argument("Matrix outputs must have dtype float64 or float32");
             }
@@ -334,22 +343,25 @@ void bind_laplace(nb::module_& m) {
         nb::arg("far_field_mode") = "quadrupole",
         nb::arg("out_double") = nb::none(),
         nb::arg("out_single") = nb::none(),
-        nb::arg("stream") = nullptr);
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
 
     m.def(
         "laplace_polygon_eval_into",
-        [](const nb::ndarray<>& targets,
+        [](const nb::ndarray<nb::ro>& targets,
            const PyPolygon3DGeom& poly_geom,
-           const std::optional<nb::ndarray<>>& single_density,
-           const std::optional<nb::ndarray<>>& double_density,
+           const std::optional<nb::ndarray<nb::ro>>& single_density,
+           const std::optional<nb::ndarray<nb::ro>>& double_density,
            double reg_radius,
            const std::string& plane_limit,
            double far_field_ratio,
            const std::string& far_field_mode,
            const std::optional<nb::ndarray<>>& out_phi,
            const std::optional<nb::ndarray<>>& out_grad,
-           const tenuon::core::Stream* stream) {
+           const tenuon::core::Stream* stream,
+           int num_threads) {
             require_vec3(targets, "targets");
+            tenuon::core::validate_num_threads(num_threads);
             tenuon::ops::validate_far_field_ratio(far_field_ratio);
             if (!is_float64(targets.dtype())) {
                 throw nb::value_error("Planar Laplace evaluation requires float64 arrays");
@@ -359,8 +371,8 @@ void bind_laplace(nb::module_& m) {
                 throw nb::value_error("targets and poly_geom must reside on the same backend");
             }
 
-            const nb::ndarray<>* sd_ptr = nullptr;
-            const nb::ndarray<>* dd_ptr = nullptr;
+            const nb::ndarray<nb::ro>* sd_ptr = nullptr;
+            const nb::ndarray<nb::ro>* dd_ptr = nullptr;
             if (single_density.has_value()) {
                 require_c_contiguous(*single_density, "single_density");
                 if (single_density->ndim() != 1U ||
@@ -432,7 +444,7 @@ void bind_laplace(nb::module_& m) {
             nb::gil_scoped_release release;
             if (backend == tenuon::core::Backend::Cpu) {
                 tenuon::ops::launch_laplace_polygon_eval_cpu(
-                    t_view, p_view, reg_radius, pl, far_field_ratio, fm, o_view);
+                    t_view, p_view, reg_radius, pl, far_field_ratio, fm, o_view, num_threads);
             } else {
 #if TENUON_CUDA_ENABLED
                 const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_eval");
@@ -454,21 +466,24 @@ void bind_laplace(nb::module_& m) {
         nb::arg("far_field_mode") = "quadrupole",
         nb::arg("out_phi") = nb::none(),
         nb::arg("out_grad") = nb::none(),
-        nb::arg("stream") = nullptr);
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
 
     m.def(
         "laplace_polygon_single_matvec_into",
-        [](const nb::ndarray<>& targets,
+        [](const nb::ndarray<nb::ro>& targets,
            const PyPolygon3DGeom& poly_geom,
-           const nb::ndarray<>& sigma,
+           const nb::ndarray<nb::ro>& sigma,
            const std::string& plane_limit,
            double far_field_ratio,
            const std::string& far_field_mode,
            const nb::ndarray<>& out,
-           const tenuon::core::Stream* stream) {
+           const tenuon::core::Stream* stream,
+           int num_threads) {
             require_vec3(targets, "targets");
             require_c_contiguous(sigma, "sigma");
             require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
             tenuon::ops::validate_far_field_ratio(far_field_ratio);
             if (!is_float64(targets.dtype()) || !is_float64(sigma.dtype()) || !is_float64(out.dtype())) {
                 throw nb::value_error("laplace_polygon_single_matvec requires float64 arrays");
@@ -498,7 +513,7 @@ void bind_laplace(nb::module_& m) {
             if (backend == tenuon::core::Backend::Cpu) {
                 tenuon::ops::launch_laplace_polygon_single_matvec_cpu(
                     t_view, p_view, static_cast<const double*>(sigma.data()), n_cols,
-                    pl, far_field_ratio, fm, static_cast<double*>(out.data()));
+                    pl, far_field_ratio, fm, static_cast<double*>(out.data()), num_threads);
             } else {
 #if TENUON_CUDA_ENABLED
                 const auto& st = resolve_cuda_stream_for_py(stream, "laplace_polygon_single_matvec");
@@ -518,7 +533,8 @@ void bind_laplace(nb::module_& m) {
         nb::arg("far_field_ratio") = 5.0,
         nb::arg("far_field_mode") = "quadrupole",
         nb::arg("out"),
-        nb::arg("stream") = nullptr);
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
 }
 
 }  // namespace tenuon::py

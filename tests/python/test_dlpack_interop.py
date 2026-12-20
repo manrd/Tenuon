@@ -1,3 +1,4 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
 import numpy as np
 import pytest
 

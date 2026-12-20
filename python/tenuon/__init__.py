@@ -1,3 +1,4 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Tenuon compute kernel library."""
 
 from __future__ import annotations

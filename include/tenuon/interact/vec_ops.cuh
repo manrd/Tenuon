@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
 #include <stdexcept>
@@ -88,8 +89,10 @@ void axpby(
     Real beta,
     tenuon::core::Span<Real> y,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     tenuon::core::require_concrete_backend(backend, "axpby");
+    tenuon::core::validate_num_threads(num_threads);
     if (x.size != y.size) {
         throw std::invalid_argument("axpby: x and y must have identical lengths");
     }
@@ -102,14 +105,36 @@ void axpby(
     if (backend == tenuon::core::Backend::Cpu) {
         if (aliased) {
             const Real factor = alpha + beta;
-            #pragma omp parallel for schedule(static)
-            for (tenuon::core::Index i = 0; i < y.size; ++i) {
-                y[i] *= factor;
+            if (num_threads == 1) {
+                for (tenuon::core::Index i = 0; i < y.size; ++i) {
+                    y[i] *= factor;
+                }
+            } else if (num_threads > 1) {
+                #pragma omp parallel for num_threads(num_threads) schedule(static)
+                for (tenuon::core::Index i = 0; i < y.size; ++i) {
+                    y[i] *= factor;
+                }
+            } else {
+                #pragma omp parallel for schedule(static)
+                for (tenuon::core::Index i = 0; i < y.size; ++i) {
+                    y[i] *= factor;
+                }
             }
         } else {
-            #pragma omp parallel for schedule(static)
-            for (tenuon::core::Index i = 0; i < y.size; ++i) {
-                y[i] = tenuon::core::Math<Real>::fma(alpha, x[i], beta * y[i]);
+            if (num_threads == 1) {
+                for (tenuon::core::Index i = 0; i < y.size; ++i) {
+                    y[i] = tenuon::core::Math<Real>::fma(alpha, x[i], beta * y[i]);
+                }
+            } else if (num_threads > 1) {
+                #pragma omp parallel for num_threads(num_threads) schedule(static)
+                for (tenuon::core::Index i = 0; i < y.size; ++i) {
+                    y[i] = tenuon::core::Math<Real>::fma(alpha, x[i], beta * y[i]);
+                }
+            } else {
+                #pragma omp parallel for schedule(static)
+                for (tenuon::core::Index i = 0; i < y.size; ++i) {
+                    y[i] = tenuon::core::Math<Real>::fma(alpha, x[i], beta * y[i]);
+                }
             }
         }
         return;
@@ -144,8 +169,10 @@ void axpbypcz(
     Real delta,
     tenuon::core::Span<Real> w,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     tenuon::core::require_concrete_backend(backend, "axpbypcz");
+    tenuon::core::validate_num_threads(num_threads);
     if (x.size != w.size || y.size != w.size || z.size != w.size) {
         throw std::invalid_argument("axpbypcz: all spans must have identical lengths");
     }
@@ -154,11 +181,25 @@ void axpbypcz(
     }
 
     if (backend == tenuon::core::Backend::Cpu) {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index i = 0; i < w.size; ++i) {
+        auto run_i = [&](tenuon::core::Index i) {
             Real acc = tenuon::core::Math<Real>::fma(alpha, x[i], delta);
             acc = tenuon::core::Math<Real>::fma(beta, y[i], acc);
             w[i] = tenuon::core::Math<Real>::fma(gamma, z[i], acc);
+        };
+        if (num_threads == 1) {
+            for (tenuon::core::Index i = 0; i < w.size; ++i) {
+                run_i(i);
+            }
+        } else if (num_threads > 1) {
+            #pragma omp parallel for num_threads(num_threads) schedule(static)
+            for (tenuon::core::Index i = 0; i < w.size; ++i) {
+                run_i(i);
+            }
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (tenuon::core::Index i = 0; i < w.size; ++i) {
+                run_i(i);
+            }
         }
         return;
     }
@@ -188,8 +229,10 @@ void fused_update_vec3(
     V2View v2,
     tenuon::core::Vec3<Real> c0,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     tenuon::core::require_concrete_backend(backend, "fused_update_vec3");
+    tenuon::core::validate_num_threads(num_threads);
     if (v1.size != x.size || v2.size != x.size) {
         throw std::invalid_argument("fused_update_vec3: all vector views must have identical lengths");
     }
@@ -198,8 +241,7 @@ void fused_update_vec3(
     }
 
     if (backend == tenuon::core::Backend::Cpu) {
-        #pragma omp parallel for schedule(static)
-        for (tenuon::core::Index i = 0; i < x.size; ++i) {
+        auto run_i = [&](tenuon::core::Index i) {
             const auto xi = x.load(i);
             const auto a = v1.load(i);
             const auto b = v2.load(i);
@@ -211,6 +253,21 @@ void fused_update_vec3(
             res.z = tenuon::core::Math<Real>::fma(
                 c1, a.z, tenuon::core::Math<Real>::fma(c2, b.z, xi.z + c0.z));
             x.store(i, res);
+        };
+        if (num_threads == 1) {
+            for (tenuon::core::Index i = 0; i < x.size; ++i) {
+                run_i(i);
+            }
+        } else if (num_threads > 1) {
+            #pragma omp parallel for num_threads(num_threads) schedule(static)
+            for (tenuon::core::Index i = 0; i < x.size; ++i) {
+                run_i(i);
+            }
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (tenuon::core::Index i = 0; i < x.size; ++i) {
+                run_i(i);
+            }
         }
         return;
     }

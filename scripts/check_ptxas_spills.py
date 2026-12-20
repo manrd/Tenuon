@@ -1,3 +1,4 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Audit nvcc --ptxas-options=-v build logs for zero local-memory spills."""
 
 from __future__ import annotations

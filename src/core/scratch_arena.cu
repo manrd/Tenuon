@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include "tenuon/core/scratch_arena.hpp"
 
 #include <cstdlib>

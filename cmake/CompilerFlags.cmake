@@ -1,3 +1,4 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
 # Per-target compiler and linker flag helpers for Tenuon.
 # Supports Windows MSVC, Linux GCC/Clang, and optional CUDA nvcc.
 #

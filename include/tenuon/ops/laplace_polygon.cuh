@@ -1,3 +1,4 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
 // Domain-neutral 3D planar polygon Laplace layer-potential operators.
@@ -295,15 +296,31 @@ template <typename Real>
 void precompute_polygons_3d_from_corners_cpu(
     const Real* TENUON_RESTRICT corners,
     tenuon::core::Index n_polys,
-    Polygon3DElement<Real>* TENUON_RESTRICT out) {
-    #pragma omp parallel for schedule(static)
-    for (tenuon::core::Index m = 0; m < n_polys; ++m) {
+    Polygon3DElement<Real>* TENUON_RESTRICT out,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    auto run_m = [&](tenuon::core::Index m) {
         const std::size_t base = static_cast<std::size_t>(m) * 12U;
         const tenuon::core::Vec3<Real> p0{corners[base + 0U], corners[base + 1U], corners[base + 2U]};
         const tenuon::core::Vec3<Real> p1{corners[base + 3U], corners[base + 4U], corners[base + 5U]};
         const tenuon::core::Vec3<Real> p2{corners[base + 6U], corners[base + 7U], corners[base + 8U]};
         const tenuon::core::Vec3<Real> p3{corners[base + 9U], corners[base + 10U], corners[base + 11U]};
         out[m] = build_polygon3d_element(p0, p1, p2, p3);
+    };
+    if (num_threads == 1) {
+        for (tenuon::core::Index m = 0; m < n_polys; ++m) {
+            run_m(m);
+        }
+    } else if (num_threads > 1) {
+        #pragma omp parallel for num_threads(num_threads) schedule(static)
+        for (tenuon::core::Index m = 0; m < n_polys; ++m) {
+            run_m(m);
+        }
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (tenuon::core::Index m = 0; m < n_polys; ++m) {
+            run_m(m);
+        }
     }
 }
 
@@ -871,11 +888,12 @@ void laplace_polygon_matrices(
     tenuon::core::MatrixView<OutReal> out_double,
     tenuon::core::MatrixView<OutReal> out_single,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     validate_far_field_ratio(far_field_ratio);
     LaplaceDualMatrixFunctor<OutReal> fn{plane_limit, far_field_ratio, far_mode};
     tenuon::interact::tiled_assemble_dual<BLOCK_SIZE, kPolygonTileSize, /*GuidedOmp=*/true>(
-        targets, polys, out_double, out_single, fn, backend, stream);
+        targets, polys, out_double, out_single, fn, backend, stream, num_threads);
 }
 
 /// Launch matrix-free FP64 evaluation of total Laplace potential and/or gradient.
@@ -889,12 +907,13 @@ void laplace_polygon_eval(
     FarFieldMode far_mode,
     PotentialAndGradOutputView<double> out,
     tenuon::core::Backend backend,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    int num_threads = 0) {
     validate_far_field_ratio(far_field_ratio);
     const bool want_grad = (out.grad != nullptr);
     LaplaceEvalReduceFunctor fn{reg_radius, plane_limit, far_field_ratio, far_mode, want_grad};
     tenuon::interact::tiled_reduce<BLOCK_SIZE, 1, kPolygonTileSize, /*GuidedOmp=*/true>(
-        targets, polys, out, fn, backend, stream);
+        targets, polys, out, fn, backend, stream, num_threads);
 }
 
 /// Matrix-free single-layer multi-column product R = B @ sigma (shape N_t x K) on CPU.
@@ -906,8 +925,10 @@ inline void laplace_polygon_single_matvec_cpu(
     PlaneLimit plane_limit,
     double far_field_ratio,
     FarFieldMode far_mode,
-    double* TENUON_RESTRICT out) {
+    double* TENUON_RESTRICT out,
+    int num_threads = 0) {
     validate_far_field_ratio(far_field_ratio);
+    tenuon::core::validate_num_threads(num_threads);
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index np = polys.size;
     if (nt <= 0 || np <= 0 || n_cols <= 0) {
@@ -915,8 +936,7 @@ inline void laplace_polygon_single_matvec_cpu(
     }
 
     constexpr tenuon::core::Index kRegCols = 6;
-    #pragma omp parallel for schedule(guided)
-    for (tenuon::core::Index i = 0; i < nt; ++i) {
+    auto run_row = [&](tenuon::core::Index i) {
         const auto xp = targets.load(i);
         double* row_out = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols);
         if (n_cols <= kRegCols) {
@@ -944,6 +964,22 @@ inline void laplace_polygon_single_matvec_cpu(
                     row_out[c] += phi_s * sig_j[c];
                 }
             }
+        }
+    };
+
+    if (num_threads == 1) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else if (num_threads > 1) {
+        #pragma omp parallel for num_threads(num_threads) schedule(guided)
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        #pragma omp parallel for schedule(guided)
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
         }
     }
 }

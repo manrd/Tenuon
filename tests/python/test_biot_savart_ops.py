@@ -1,3 +1,4 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
 import numpy as np
 import pytest
 
@@ -159,3 +160,29 @@ def test_biot_savart_parity_with_ventorum():
         targets, seg_a, direction, strength, rc, regularization="finite_scully"
     )
     assert np.allclose(tenuon_ray_vel, ref_ray_vel, rtol=1e-13, atol=1e-14)
+
+
+def test_readonly_inputs_and_num_threads():
+    rng = np.random.default_rng(42)
+    targets = rng.normal(size=(16, 3))
+    normals = rng.normal(size=(16, 3))
+    seg_a = rng.normal(size=(24, 3))
+    seg_b = seg_a + rng.normal(size=(24, 3))
+    strength = rng.normal(size=24)
+    reg = rng.uniform(0.01, 0.1, size=24)
+
+    for arr in (targets, normals, seg_a, seg_b, strength, reg):
+        arr.setflags(write=False)
+
+    v_def = ops.biot_savart_segment_eval(targets, seg_a, seg_b, strength, reg)
+    v_t1 = ops.biot_savart_segment_eval(targets, seg_a, seg_b, strength, reg, num_threads=1)
+    v_t2 = ops.biot_savart_segment_eval(targets, seg_a, seg_b, strength, reg, num_threads=2)
+    assert np.allclose(v_t1, v_def, rtol=1e-14, atol=1e-15)
+    assert np.allclose(v_t2, v_def, rtol=1e-14, atol=1e-15)
+
+    m_def = ops.biot_savart_segment_matrix(targets, normals, seg_a, seg_b, reg)
+    m_t1 = ops.biot_savart_segment_matrix(targets, normals, seg_a, seg_b, reg, num_threads=1)
+    assert np.array_equal(m_t1, m_def)
+
+    with pytest.raises(ValueError, match="num_threads"):
+        ops.biot_savart_segment_eval(targets, seg_a, seg_b, strength, reg, num_threads=-1)
