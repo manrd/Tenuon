@@ -10,6 +10,29 @@
 
 namespace tenuon::interact {
 
+namespace detail {
+
+template <int BLOCK_SIZE, int TILE_SIZE, typename TargetView, typename SourceView,
+          typename OutReal, typename Functor>
+void tiled_assemble_cuda(
+    TargetView targets,
+    SourceView sources,
+    tenuon::core::MatrixView<OutReal> out,
+    Functor functor,
+    const tenuon::core::Stream& stream);
+
+template <int BLOCK_SIZE, int TILE_SIZE, typename TargetView, typename SourceView,
+          typename OutReal, typename Functor>
+void tiled_assemble_dual_cuda(
+    TargetView targets,
+    SourceView sources,
+    tenuon::core::MatrixView<OutReal> out_a,
+    tenuon::core::MatrixView<OutReal> out_b,
+    Functor functor,
+    const tenuon::core::Stream& stream);
+
+}  // namespace detail
+
 #if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
@@ -194,6 +217,57 @@ __global__ void tiled_assemble_dual_rowmajor_kernel(
     }
 }
 
+template <int BLOCK_SIZE, int TILE_SIZE, typename TargetView, typename SourceView,
+          typename OutReal, typename Functor>
+void tiled_assemble_cuda(
+    TargetView targets,
+    SourceView sources,
+    tenuon::core::MatrixView<OutReal> out,
+    Functor functor,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "tiled_assemble");
+    if (out.layout == tenuon::core::Layout::ColMajor) {
+        const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        tiled_assemble_colmajor_kernel<
+            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
+            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
+    } else {
+        const int grid = static_cast<int>((sources.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        tiled_assemble_rowmajor_kernel<
+            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
+            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
+    }
+    TENUON_GPU_CHECK(cudaGetLastError());
+}
+
+template <int BLOCK_SIZE, int TILE_SIZE, typename TargetView, typename SourceView,
+          typename OutReal, typename Functor>
+void tiled_assemble_dual_cuda(
+    TargetView targets,
+    SourceView sources,
+    tenuon::core::MatrixView<OutReal> out_a,
+    tenuon::core::MatrixView<OutReal> out_b,
+    Functor functor,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "tiled_assemble_dual");
+    const tenuon::core::Layout layout =
+        (out_a.ptr != nullptr) ? out_a.layout : out_b.layout;
+    if (layout == tenuon::core::Layout::ColMajor) {
+        const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        tiled_assemble_dual_colmajor_kernel<
+            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
+            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(
+                targets, sources, out_a, out_b, functor);
+    } else {
+        const int grid = static_cast<int>((sources.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        tiled_assemble_dual_rowmajor_kernel<
+            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
+            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(
+                targets, sources, out_a, out_b, functor);
+    }
+    TENUON_GPU_CHECK(cudaGetLastError());
+}
+
 }  // namespace detail
 #endif
 
@@ -314,20 +388,9 @@ void tiled_assemble(
         return;
     }
 
-#if TENUON_GPU_DEVICE_COMPILATION
-    tenuon::core::require_gpu_stream(stream, "tiled_assemble");
-    if (out.layout == tenuon::core::Layout::ColMajor) {
-        const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        detail::tiled_assemble_colmajor_kernel<
-            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
-            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
-    } else {
-        const int grid = static_cast<int>((sources.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        detail::tiled_assemble_rowmajor_kernel<
-            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
-            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
-    }
-    TENUON_GPU_CHECK(cudaGetLastError());
+#if TENUON_GPU_ENABLED
+    detail::tiled_assemble_cuda<BLOCK_SIZE, TILE_SIZE>(
+        targets, sources, out, functor, stream);
 #else
     (void)stream;
     throw std::runtime_error("tiled_assemble: CUDA backend requested, but CUDA is disabled");
@@ -472,22 +535,9 @@ void tiled_assemble_dual(
         return;
     }
 
-#if TENUON_GPU_DEVICE_COMPILATION
-    tenuon::core::require_gpu_stream(stream, "tiled_assemble_dual");
-    const tenuon::core::Layout layout =
-        (out_a.ptr != nullptr) ? out_a.layout : out_b.layout;
-    if (layout == tenuon::core::Layout::ColMajor) {
-        const int grid = static_cast<int>((targets.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        detail::tiled_assemble_dual_colmajor_kernel<
-            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
-            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out_a, out_b, functor);
-    } else {
-        const int grid = static_cast<int>((sources.size + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        detail::tiled_assemble_dual_rowmajor_kernel<
-            TargetView, SourceView, OutReal, Functor, BLOCK_SIZE, TILE_SIZE>
-            <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out_a, out_b, functor);
-    }
-    TENUON_GPU_CHECK(cudaGetLastError());
+#if TENUON_GPU_ENABLED
+    detail::tiled_assemble_dual_cuda<BLOCK_SIZE, TILE_SIZE>(
+        targets, sources, out_a, out_b, functor, stream);
 #else
     (void)stream;
     throw std::runtime_error("tiled_assemble_dual: CUDA backend requested, but CUDA is disabled");

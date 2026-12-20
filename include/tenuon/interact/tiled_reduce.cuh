@@ -10,6 +10,19 @@
 
 namespace tenuon::interact {
 
+namespace detail {
+
+template <int BLOCK_SIZE, int TARGETS_PER_THREAD, int TILE_SIZE,
+          typename TargetView, typename SourceView, typename OutputView, typename Functor>
+void tiled_reduce_cuda(
+    TargetView targets,
+    SourceView sources,
+    OutputView out,
+    Functor functor,
+    const tenuon::core::Stream& stream);
+
+}  // namespace detail
+
 #if TENUON_GPU_DEVICE_COMPILATION
 namespace detail {
 
@@ -76,6 +89,23 @@ __global__ void tiled_reduce_kernel(
             out.store(idx, functor.finalize(reg_t[k], reg_acc[k]));
         }
     }
+}
+
+template <int BLOCK_SIZE, int TARGETS_PER_THREAD, int TILE_SIZE,
+          typename TargetView, typename SourceView, typename OutputView, typename Functor>
+void tiled_reduce_cuda(
+    TargetView targets,
+    SourceView sources,
+    OutputView out,
+    Functor functor,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "tiled_reduce");
+    const int targets_per_block = BLOCK_SIZE * TARGETS_PER_THREAD;
+    const int grid = static_cast<int>((targets.size + targets_per_block - 1) / targets_per_block);
+    tiled_reduce_kernel<
+        TargetView, SourceView, OutputView, Functor, BLOCK_SIZE, TARGETS_PER_THREAD, TILE_SIZE>
+        <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 }  // namespace detail
@@ -170,14 +200,9 @@ void tiled_reduce(
         return;
     }
 
-#if TENUON_GPU_DEVICE_COMPILATION
-    tenuon::core::require_gpu_stream(stream, "tiled_reduce");
-    const int targets_per_block = BLOCK_SIZE * TARGETS_PER_THREAD;
-    const int grid = static_cast<int>((targets.size + targets_per_block - 1) / targets_per_block);
-    detail::tiled_reduce_kernel<
-        TargetView, SourceView, OutputView, Functor, BLOCK_SIZE, TARGETS_PER_THREAD, TILE_SIZE>
-        <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
-    TENUON_GPU_CHECK(cudaGetLastError());
+#if TENUON_GPU_ENABLED
+    detail::tiled_reduce_cuda<BLOCK_SIZE, TARGETS_PER_THREAD, TILE_SIZE>(
+        targets, sources, out, functor, stream);
 #else
     (void)stream;
     throw std::runtime_error("tiled_reduce: CUDA backend requested, but CUDA is disabled");
