@@ -339,12 +339,12 @@ template <typename Real>
 /// FiniteScully segment forward + reverse-mode VJP in one register-clean pass.
 template <typename Real>
 TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_seg_scully_vjp(
-    const tenuon::core::Vec3<Real>& p,
-    const tenuon::core::Vec3<Real>& a,
-    const tenuon::core::Vec3<Real>& b,
+    tenuon::core::Vec3<Real> p,
+    tenuon::core::Vec3<Real> a,
+    tenuon::core::Vec3<Real> b,
     Real rc2,
     Real floor,
-    const tenuon::core::Vec3<Real>& u,
+    tenuon::core::Vec3<Real> u,
     tenuon::core::Vec3<Real>& gP,
     tenuon::core::Vec3<Real>& gA,
     tenuon::core::Vec3<Real>& gB,
@@ -494,12 +494,12 @@ template <typename Real>
 /// FiniteScully semi-infinite ray forward + reverse-mode VJP.
 template <typename Real>
 TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_ray_scully_vjp(
-    const tenuon::core::Vec3<Real>& p,
-    const tenuon::core::Vec3<Real>& a,
-    const tenuon::core::Vec3<Real>& d,
+    tenuon::core::Vec3<Real> p,
+    tenuon::core::Vec3<Real> a,
+    tenuon::core::Vec3<Real> d,
     Real rc2,
     Real floor,
-    const tenuon::core::Vec3<Real>& u,
+    tenuon::core::Vec3<Real> u,
     tenuon::core::Vec3<Real>& gP,
     tenuon::core::Vec3<Real>& gA,
     tenuon::core::Vec3<Real>& gD,
@@ -874,26 +874,21 @@ TENUON_HD void eval_masked_vjp_row(
             auto gbe = Vec3<Real>::zero();
             Real grc2 = Real(0);
 
-            const auto zero3 = Vec3<Real>::zero();
-            eval_seg_scully_vjp(
-                p, a, b, rc2, floor, (own != sources.load_id(j)) ? u : zero3,
-                gP, ga, gb, grc2);
-            {
+            if (own != sources.load_id(j)) {
+                eval_seg_scully_vjp(p, a, b, rc2, floor, u, gP, ga, gb, grc2);
+            }
+            if (edge != sources.load_edge_a(j)) {
                 auto g_la_a = Vec3<Real>::zero();
-                eval_seg_scully_vjp(
-                    p, ak, a, rc2, floor, (edge != sources.load_edge_a(j)) ? u_side : zero3,
-                    gP, g_la_a, ga, grc2);
+                eval_seg_scully_vjp(p, ak, a, rc2, floor, u_side, gP, g_la_a, ga, grc2);
                 if (is_node) {
                     gak = gak + g_la_a;
                 } else {
                     gat = gat + g_la_a;
                 }
             }
-            {
+            if (edge != sources.load_edge_b(j)) {
                 auto g_lb_b = Vec3<Real>::zero();
-                eval_seg_scully_vjp(
-                    p, b, bk, rc2, floor, (edge != sources.load_edge_b(j)) ? u_side : zero3,
-                    gP, gb, g_lb_b, grc2);
+                eval_seg_scully_vjp(p, b, bk, rc2, floor, u_side, gP, gb, g_lb_b, grc2);
                 if (is_node) {
                     gbk = gbk + g_lb_b;
                 } else {
@@ -903,12 +898,12 @@ TENUON_HD void eval_masked_vjp_row(
             if (is_node) {
                 const auto ae = sources.load_vec3(sources.chain_end_a, j);
                 const auto be = sources.load_vec3(sources.chain_end_b, j);
-                eval_seg_scully_vjp(
-                    p, ae, ak, rc2, floor, (edge != sources.load_edge_ka(j)) ? u_side : zero3,
-                    gP, gae, gak, grc2);
-                eval_seg_scully_vjp(
-                    p, bk, be, rc2, floor, (edge != sources.load_edge_kb(j)) ? u_side : zero3,
-                    gP, gbk, gbe, grc2);
+                if (edge != sources.load_edge_ka(j)) {
+                    eval_seg_scully_vjp(p, ae, ak, rc2, floor, u_side, gP, gae, gak, grc2);
+                }
+                if (edge != sources.load_edge_kb(j)) {
+                    eval_seg_scully_vjp(p, bk, be, rc2, floor, u_side, gP, gbk, gbe, grc2);
+                }
             }
             eval_ray_scully_vjp(p, bt, d, rc2, floor, u, gP, gbt, gd, grc2);
             eval_ray_scully_vjp(p, at, d, rc2, floor, u * Real(-1), gP, gat, gd, grc2);
