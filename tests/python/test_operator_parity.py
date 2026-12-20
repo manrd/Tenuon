@@ -728,3 +728,58 @@ def test_double_sets_velocities_layout_parity_with_ventorum():
     b = rng.normal(size=(65, 97))
     assert np.array_equal(ops.matrix_copy_layout(a, layout="col_major"), p3d_nb.copy_to_fortran_numba(a))
     assert np.array_equal(ops.matrix_add_layout(a, b, layout="col_major"), p3d_nb.add_to_fortran_numba(a, b))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_laplace_line_singularity_eval_parity_and_edges(dtype):
+    rng = np.random.default_rng(707)
+    nt, ns = 37, 23
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3)).astype(dtype)
+    sources = rng.uniform(-1.5, 1.5, size=(ns, 3)).astype(dtype)
+    # Shift targets away from sources to avoid accidental exact coincidence.
+    targets[:, 2] += dtype(3.0)
+    monopole = rng.normal(size=(ns,)).astype(dtype)
+    dipole = rng.normal(size=(ns, 3)).astype(dtype)
+
+    delta = targets[:, None, :].astype(np.float64) - sources[None, :, :].astype(np.float64)
+    r2 = np.einsum("ijk,ijk->ij", delta, delta)
+    radial = monopole[None, :].astype(np.float64) - 3.0 * np.einsum(
+        "ijk,jk->ij", delta, dipole.astype(np.float64)
+    ) / r2
+    ref = np.sum(
+        (radial[:, :, None] * delta + dipole[None, :, :].astype(np.float64))
+        / (r2 * np.sqrt(r2))[:, :, None],
+        axis=1,
+    ) / (4.0 * np.pi)
+
+    got = ops.laplace_line_singularity_eval(targets, sources, monopole, dipole)
+    assert got.dtype == dtype
+    assert got.shape == (nt, 3)
+    rtol = 1e-12 if dtype == np.float64 else 1e-5
+    atol = 1e-13 if dtype == np.float64 else 1e-6
+    assert np.allclose(got, ref.astype(dtype), rtol=rtol, atol=atol)
+
+    # Preallocated output path.
+    out = np.empty_like(targets)
+    res = ops.laplace_line_singularity_eval(targets, sources, monopole, dipole, out=out, num_threads=2)
+    assert res is out
+    assert np.allclose(out, ref.astype(dtype), rtol=rtol, atol=atol)
+
+    # Coincident singularity raises ValueError on CPU.
+    bad_targets = targets.copy()
+    bad_targets[5] = sources[3]
+    with pytest.raises(ValueError, match="coincides"):
+        ops.laplace_line_singularity_eval(bad_targets, sources, monopole, dipole)
+
+    # Empty edge cases (N_t = 0 and N_s = 0).
+    empty_t = np.empty((0, 3), dtype=dtype)
+    empty_out = ops.laplace_line_singularity_eval(empty_t, sources, monopole, dipole)
+    assert empty_out.shape == (0, 3)
+    assert empty_out.dtype == dtype
+
+    empty_s = np.empty((0, 3), dtype=dtype)
+    empty_m = np.empty((0,), dtype=dtype)
+    zero_out = ops.laplace_line_singularity_eval(targets, empty_s, empty_m, empty_s)
+    assert zero_out.shape == (nt, 3)
+    assert zero_out.dtype == dtype
+    assert np.all(zero_out == 0)

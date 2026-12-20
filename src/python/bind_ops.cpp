@@ -3852,6 +3852,88 @@ void bind_ops(nb::module_& m) {
         nb::arg("ok"),
         nb::arg("stream") = nullptr,
         nb::arg("num_threads") = 0);
+
+    m.def(
+        "laplace_line_singularity_eval_into",
+        [](const nb::ndarray<nb::ro>& targets,
+           const nb::ndarray<nb::ro>& sources,
+           const nb::ndarray<nb::ro>& monopole,
+           const nb::ndarray<nb::ro>& dipole,
+           const nb::ndarray<>& out,
+           const tenuon::core::Stream* stream,
+           int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(sources, "sources");
+            require_vec3_array(dipole, "dipole");
+            require_vec3_array(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            const auto ns = static_cast<std::size_t>(sources.shape(0));
+            if (dipole.shape(0) != ns) {
+                throw nb::value_error("dipole must have the same number of rows as sources");
+            }
+            if (out.shape(0) != targets.shape(0)) {
+                throw nb::value_error("out must have shape (N_t, 3)");
+            }
+            require_1d_len(monopole, ns, "monopole");
+
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, sources, "sources");
+            require_matching_backend(backend, monopole, "monopole");
+            require_matching_backend(backend, dipole, "dipole");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, sources, "sources");
+            require_matching_dtype(dt, monopole, "monopole");
+            require_matching_dtype(dt, dipole, "dipole");
+            require_matching_dtype(dt, out, "out");
+
+            const auto n_t = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto n_s = tenuon::core::checked_index(sources.shape(0), "sources");
+
+            nb::gil_scoped_release release;
+            auto run = [&]<typename Real>() {
+                if (backend == tenuon::core::Backend::Cpu) {
+                    tenuon::ops::launch_laplace_line_singularity_eval_cpu<Real>(
+                        static_cast<const Real*>(targets.data()),
+                        n_t,
+                        static_cast<const Real*>(sources.data()),
+                        static_cast<const Real*>(monopole.data()),
+                        static_cast<const Real*>(dipole.data()),
+                        n_s,
+                        static_cast<Real*>(out.data()),
+                        num_threads);
+                } else {
+#if TENUON_CUDA_ENABLED
+                    tenuon::ops::launch_laplace_line_singularity_eval_cuda<Real>(
+                        static_cast<const Real*>(targets.data()),
+                        n_t,
+                        static_cast<const Real*>(sources.data()),
+                        static_cast<const Real*>(monopole.data()),
+                        static_cast<const Real*>(dipole.data()),
+                        n_s,
+                        static_cast<Real*>(out.data()),
+                        resolve_cuda_stream_for_py(stream, "laplace_line_singularity_eval"));
+#else
+                    (void)stream;
+                    throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+                }
+            };
+            if (is_float64(dt)) {
+                run.template operator()<double>();
+            } else if (is_float32(dt)) {
+                run.template operator()<float>();
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("sources"),
+        nb::arg("monopole"),
+        nb::arg("dipole"),
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
 }
 
 }  // namespace tenuon::py

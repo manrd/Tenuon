@@ -117,6 +117,14 @@ def pack_results(nt, ns):
         p_targets, geom_a, geom_b, pair_scale=-0.5, density=density, far_field_ratio=4.0
     )
 
+    # 3D line-singularity monopole + dipole evaluation.
+    ls_targets = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    ls_targets[:, 2] += 2.5
+    ls_sources = rng.uniform(-1.5, 1.5, size=(ns, 3))
+    ls_mono = rng.normal(size=(ns,))
+    ls_dipole = rng.normal(size=(ns, 3))
+    line_sing = ops.laplace_line_singularity_eval(ls_targets, ls_sources, ls_mono, ls_dipole)
+
     return {
         "bs2d": bs2d.tolist(),
         "bs2d_cg": bs2d_cg.tolist(),
@@ -136,6 +144,7 @@ def pack_results(nt, ns):
         "ps_mat": ps_mat.tolist(),
         "pair_d": pair_d.tolist(),
         "pair_rhs": pair_rhs.tolist(),
+        "line_sing": line_sing.tolist(),
     }
 
 out = {f"nt_{nt}": pack_results(nt, 17) for nt in (13, 29)}

@@ -43,6 +43,7 @@ __all__ = [
     "laplace_2d_segment_velocity_const",
     "laplace_2d_segment_velocity_eval",
     "laplace_2d_segment_velocity_linear",
+    "laplace_line_singularity_eval",
     "laplace_polygon_double_sets",
     "laplace_polygon_eval",
     "laplace_polygon_matrices",
@@ -2808,3 +2809,55 @@ def linear_residual_check(
         _coerce_num_threads(num_threads),
     )
     return o
+
+
+def laplace_line_singularity_eval(
+    targets,
+    sources,
+    monopole,
+    dipole,
+    *,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate 3D point monopole and dipole Laplace vector sums.
+
+    Computes ``(1 / (4 * pi)) * sum_j (1 / r^3) *
+    ((monopole[j] - 3 * dot(r, dipole[j]) / r^2) * r + dipole[j])``
+    where ``r = targets[i] - sources[j]``.
+
+    Parameters
+    ----------
+    targets : array_like
+        Evaluation point coordinates, shape ``(N_t, 3)``, C-contiguous.
+    sources : array_like
+        Singularity coordinates, shape ``(N_s, 3)``, C-contiguous.
+    monopole : array_like
+        Scalar monopole strengths, shape ``(N_s,)``, C-contiguous.
+    dipole : array_like
+        Vector dipole strengths, shape ``(N_s, 3)``, C-contiguous.
+    out : array_like or None, optional
+        Preallocated output array of shape ``(N_t, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Induced vector field of shape ``(N_t, 3)``.
+    """
+    if out is None:
+        out = _alloc_like(targets, (int(targets.shape[0]), 3))
+    _tenuon.laplace_line_singularity_eval_into(
+        targets,
+        sources,
+        monopole,
+        dipole,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out

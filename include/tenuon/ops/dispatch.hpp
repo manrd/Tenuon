@@ -11,6 +11,7 @@
 #include "tenuon/ops/block_elim.cuh"
 #include "tenuon/ops/laplace_2d.cuh"
 #include "tenuon/ops/laplace_polygon.cuh"
+#include "tenuon/ops/laplace_singularity.cuh"
 #include "tenuon/ops/matrix_layout.cuh"
 
 namespace tenuon::ops {
@@ -425,6 +426,17 @@ void launch_linear_residual_check_cpu(
     bool* ok,
     int num_threads = 0);
 
+template <typename Real>
+void launch_laplace_line_singularity_eval_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* sources,
+    const Real* monopole,
+    const Real* dipole,
+    tenuon::core::Index n_s,
+    Real* out,
+    int num_threads = 0);
+
 #if TENUON_CUDA_ENABLED
 // ---------------------------------------------------------------------------
 // Biot-Savart and vec_ops CUDA entry points
@@ -834,6 +846,17 @@ void launch_linear_residual_check_cuda(
     tenuon::core::Index batch,
     tenuon::core::Index n3,
     bool* ok,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_laplace_line_singularity_eval_cuda(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* sources,
+    const Real* monopole,
+    const Real* dipole,
+    tenuon::core::Index n_s,
+    Real* out,
     const tenuon::core::Stream& stream);
 #endif
 

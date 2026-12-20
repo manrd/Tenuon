@@ -98,6 +98,8 @@ set(TENUON_OPS_CPU_SOURCES
     src/ops/laplace_polygon_avx512.cpp
     src/ops/laplace_2d_avx2.cpp
     src/ops/laplace_2d_avx512.cpp
+    src/ops/laplace_singularity_avx2.cpp
+    src/ops/laplace_singularity_avx512.cpp
     src/ops/block_elim_avx2.cpp
     src/ops/matrix_layout_avx2.cpp
 )
@@ -118,6 +120,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
             src/ops/biot_savart_vjp_avx2.cpp
             src/ops/laplace_polygon_avx2.cpp
             src/ops/laplace_2d_avx2.cpp
+            src/ops/laplace_singularity_avx2.cpp
             src/ops/block_elim_avx2.cpp
             src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
@@ -126,6 +129,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
             src/ops/biot_savart_avx512.cpp
             src/ops/laplace_polygon_avx512.cpp
             src/ops/laplace_2d_avx512.cpp
+            src/ops/laplace_singularity_avx512.cpp
             PROPERTIES COMPILE_OPTIONS "/arch:AVX512"
         )
     else()
@@ -135,6 +139,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
             src/ops/biot_savart_vjp_avx2.cpp
             src/ops/laplace_polygon_avx2.cpp
             src/ops/laplace_2d_avx2.cpp
+            src/ops/laplace_singularity_avx2.cpp
             src/ops/block_elim_avx2.cpp
             src/ops/matrix_layout_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off"
@@ -143,6 +148,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
             src/ops/biot_savart_avx512.cpp
             src/ops/laplace_polygon_avx512.cpp
             src/ops/laplace_2d_avx512.cpp
+            src/ops/laplace_singularity_avx512.cpp
             PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mfma;-ffp-contract=off"
         )
     endif()

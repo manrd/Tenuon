@@ -11,6 +11,8 @@
 #include "tenuon/ops/laplace_2d_avx512.hpp"
 #include "tenuon/ops/laplace_polygon_avx2.hpp"
 #include "tenuon/ops/laplace_polygon_avx512.hpp"
+#include "tenuon/ops/laplace_singularity_avx2.hpp"
+#include "tenuon/ops/laplace_singularity_avx512.hpp"
 #include "tenuon/ops/matrix_layout_avx2.hpp"
 
 #ifndef TENUON_HAVE_AVX2_DISPATCH
@@ -1166,5 +1168,38 @@ template void launch_linear_residual_check_cpu<float>(
     const float*, const float*, const float*, tenuon::core::Index, tenuon::core::Index, bool*, int);
 template void launch_linear_residual_check_cpu<double>(
     const double*, const double*, const double*, tenuon::core::Index, tenuon::core::Index, bool*, int);
+
+template <typename Real>
+void launch_laplace_line_singularity_eval_cpu(
+    const Real* targets,
+    tenuon::core::Index n_t,
+    const Real* sources,
+    const Real* monopole,
+    const Real* dipole,
+    tenuon::core::Index n_s,
+    Real* out,
+    int num_threads) {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
+            detail::laplace_line_singularity_eval_cpu_avx512(
+                targets, n_t, sources, monopole, dipole, n_s, out, num_threads);
+            return;
+        }
+        if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+            detail::laplace_line_singularity_eval_cpu_avx2(
+                targets, n_t, sources, monopole, dipole, n_s, out, num_threads);
+            return;
+        }
+    }
+    laplace_line_singularity_eval_cpu<Real>(
+        targets, n_t, sources, monopole, dipole, n_s, out, num_threads);
+}
+
+template void launch_laplace_line_singularity_eval_cpu<float>(
+    const float*, tenuon::core::Index, const float*, const float*, const float*,
+    tenuon::core::Index, float*, int);
+template void launch_laplace_line_singularity_eval_cpu<double>(
+    const double*, tenuon::core::Index, const double*, const double*, const double*,
+    tenuon::core::Index, double*, int);
 
 }  // namespace tenuon::ops
