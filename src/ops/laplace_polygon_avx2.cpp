@@ -1355,7 +1355,9 @@ void laplace_polygon_velocity_single_cpu_avx2(
                         const __m256d rx = _mm256_sub_pd(txv, _mm256_set1_pd(hp.fx));
                         const __m256d ry = _mm256_sub_pd(tyv, _mm256_set1_pd(hp.fy));
                         const __m256d rz = _mm256_sub_pd(tzv, _mm256_set1_pd(hp.fz));
-                        const __m256d r2 = _mm256_fmadd_pd(rz, rz, _mm256_fmadd_pd(ry, ry, _mm256_mul_pd(rx, rx)));
+                        const __m256d r2 = _mm256_add_pd(
+                            _mm256_add_pd(_mm256_mul_pd(rx, rx), _mm256_mul_pd(ry, ry)),
+                            _mm256_mul_pd(rz, rz));
                         const __m256d far_cmp = _mm256_cmp_pd(r2, _mm256_set1_pd(hp.far_thresh_sq), _CMP_GT_OQ);
                         const int far_mask = _mm256_movemask_pd(far_cmp);
                         if (far_mask == 0xF) {
@@ -1582,7 +1584,9 @@ void laplace_polygon_velocity_double_cpu_avx2(
                         const __m256d rx = _mm256_sub_pd(txv, _mm256_set1_pd(hp.fx));
                         const __m256d ry = _mm256_sub_pd(tyv, _mm256_set1_pd(hp.fy));
                         const __m256d rz = _mm256_sub_pd(tzv, _mm256_set1_pd(hp.fz));
-                        const __m256d r2 = _mm256_fmadd_pd(rz, rz, _mm256_fmadd_pd(ry, ry, _mm256_mul_pd(rx, rx)));
+                        const __m256d r2 = _mm256_add_pd(
+                            _mm256_add_pd(_mm256_mul_pd(rx, rx), _mm256_mul_pd(ry, ry)),
+                            _mm256_mul_pd(rz, rz));
                         far_cmp = _mm256_cmp_pd(r2, _mm256_set1_pd(hp.far_thresh_sq), _CMP_GT_OQ);
                         far_mask = _mm256_movemask_pd(far_cmp);
                         if (far_mask != 0) {

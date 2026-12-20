@@ -905,6 +905,20 @@ void test_double_sets_and_velocities() {
             0.0, 3.0, FarFieldMode::Quadrupole, vd_avx.data(), 0);
         for (std::size_t k = 0; k < vel_sz; ++k) {
             TENUON_TEST_CHECK(std::abs(vs_avx[k] - vs_cpu[k]) <= 1e-13 * (1.0 + std::abs(vs_cpu[k])));
+            if (std::abs(vd_avx[k] - vd_cpu[k]) > 1e-13 * (1.0 + std::abs(vd_cpu[k]))) {
+                const std::size_t base = (k / 3U) * 3U;
+                const double vec_norm = std::sqrt(
+                    vd_cpu[base] * vd_cpu[base] +
+                    vd_cpu[base + 1U] * vd_cpu[base + 1U] +
+                    vd_cpu[base + 2U] * vd_cpu[base + 2U]);
+                std::cerr << "vd mismatch i=" << (k / (static_cast<std::size_t>(n_polys) * 3U))
+                          << " j=" << ((k / 3U) % static_cast<std::size_t>(n_polys))
+                          << " c=" << (k % 3U)
+                          << " avx=" << vd_avx[k]
+                          << " cpu=" << vd_cpu[k]
+                          << " diff=" << std::abs(vd_avx[k] - vd_cpu[k])
+                          << " vec_norm=" << vec_norm << "\n";
+            }
             TENUON_TEST_CHECK(std::abs(vd_avx[k] - vd_cpu[k]) <= 1e-13 * (1.0 + std::abs(vd_cpu[k])));
         }
     }
