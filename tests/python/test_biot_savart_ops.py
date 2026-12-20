@@ -186,3 +186,173 @@ def test_readonly_inputs_and_num_threads():
 
     with pytest.raises(ValueError, match="num_threads"):
         ops.biot_savart_segment_eval(targets, seg_a, seg_b, strength, reg, num_threads=-1)
+
+
+def test_2d_proj_and_open_polyline_standalone():
+    rng = np.random.default_rng(314)
+    nt, ns, nv, ncols = 37, 29, 6, 11
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    normals = rng.normal(size=(nt, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    sources = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    strength = rng.uniform(-3.0, 3.0, size=ns)
+    rc2 = rng.uniform(0.002, 0.04, size=ns)
+    target_rc2 = rng.uniform(0.002, 0.04, size=nt)
+    src_group = np.arange(ns, dtype=np.int32) % 3
+    target_group = np.arange(nt, dtype=np.int32) % 3
+    col_index = np.arange(ns, dtype=np.int32) % ncols
+    axis = (1.0, 0.0, 0.0)
+
+    verts = np.empty((ns, nv, 3), dtype=np.float64)
+    for j in range(ns):
+        cur = rng.uniform(-2.0, 2.0, size=3)
+        for m in range(nv):
+            if m > 0 and not (m == 1 and j % 2 == 0):
+                cur = cur + np.array([0.25, 0.1, -0.05]) + rng.uniform(-0.1, 0.1, size=3)
+            verts[j, m] = cur
+    ray_dir = rng.normal(size=(ns, 3))
+    ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+    for arr in (targets, normals, sources, strength, rc2, target_rc2, src_group, target_group, col_index, verts, ray_dir):
+        arr.setflags(write=False)
+
+    # Standalone 2D projected check.
+    got_2d = ops.biot_savart_2d_proj(
+        targets, normals, sources, strength, axis, rc2,
+        src_group=src_group, target_group=target_group, target_rc2=target_rc2,
+        use_cross_group=True, num_threads=1,
+    )
+    r = targets[:, None, :] - sources[None, :, :]
+    v = np.cross(np.asarray(axis)[None, None, :], r)
+    c2 = rc2[None, :] + np.where(target_group[:, None] != src_group[None, :], target_rc2[:, None], 0.0)
+    ref_2d = np.sum(
+        np.sum(v * normals[:, None, :], axis=2) * (strength[None, :] / (2.0 * np.pi))
+        / (np.sum(r * r, axis=2) + c2),
+        axis=1,
+    )
+    assert np.allclose(got_2d, ref_2d, rtol=1e-13, atol=1e-14)
+
+    # Standalone open polyline eval vs matrix(scatter) vs tensor across parts.
+    for inc_seg, inc_ray in ((True, True), (True, False), (False, True)):
+        vel = ops.biot_savart_open_polyline_eval(
+            targets, verts, ray_dir=ray_dir, strength=strength, rc2=rc2,
+            src_group=src_group, target_group=target_group, target_rc2=target_rc2,
+            use_cross_group=True, include_segments=inc_seg, include_rays=inc_ray,
+        )
+        tens = ops.biot_savart_open_polyline_tensor(
+            targets, verts, ray_dir=ray_dir, scale=strength, rc2=rc2,
+            src_group=src_group, target_group=target_group, target_rc2=target_rc2,
+            use_cross_group=True, include_segments=inc_seg, include_rays=inc_ray,
+        )
+        mat = ops.biot_savart_open_polyline_matrix(
+            targets, normals, verts, ray_dir=ray_dir, scale=strength, rc2=rc2,
+            src_group=src_group, col_index=col_index, n_cols=ncols,
+            target_group=target_group, target_rc2=target_rc2,
+            use_cross_group=True, include_segments=inc_seg, include_rays=inc_ray,
+        )
+        assert np.allclose(vel, tens.sum(axis=1), rtol=1e-13, atol=1e-14)
+        vn_ref = np.zeros((nt, ncols), dtype=np.float64)
+        vn_src = np.sum(tens * normals[:, None, :], axis=2)
+        for j in range(ns):
+            vn_ref[:, col_index[j]] += vn_src[:, j]
+        assert np.allclose(mat, vn_ref, rtol=1e-13, atol=1e-14)
+
+    assert isinstance(tenuon.cpu_has_avx2(), bool)
+
+
+def test_open_polyline_and_2d_proj_parity_with_ventorum():
+    vortex = pytest.importorskip("ventorum.aero.vortex")
+
+    rng = np.random.default_rng(2027)
+    nt, ns, n_unk = 33, 24, 12
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    normals = rng.normal(size=(nt, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    a = rng.uniform(-1.5, 1.5, size=(ns, 3))
+    b = a + np.array([0.0, 0.3, 0.0]) + rng.uniform(-0.05, 0.05, size=(ns, 3))
+    a_kink = a + np.array([0.4, 0.0, 0.0])
+    b_kink = b + np.array([0.4, 0.0, 0.0])
+    a_te = a_kink + np.array([0.3, 0.0, 0.0])
+    b_te = b_kink + np.array([0.3, 0.0, 0.0])
+    d = np.broadcast_to(np.array([1.0, 0.0, 0.0]), (ns, 3)).copy()
+    rc2 = rng.uniform(0.002, 0.03, size=ns)
+    src_group = np.arange(ns, dtype=np.int32) % 2
+    tg_group = np.arange(nt, dtype=np.int32) % 2
+    tg_rc2 = rng.uniform(0.002, 0.03, size=nt)
+    sign = rng.choice([-1.0, 1.0], size=ns)
+    column = np.arange(ns, dtype=np.int64) % n_unk
+    gamma = rng.uniform(-2.0, 2.0, size=ns)
+
+    # 4-vertex and 6-vertex polylines matching Ventorum bent-horseshoe ordering.
+    verts4 = np.stack([a_te, a, b, b_te], axis=1).copy()
+    verts6 = np.stack([a_te, a_kink, a, b, b_kink, b_te], axis=1).copy()
+    rc = np.sqrt(rc2)
+    tg_rc = np.sqrt(tg_rc2)
+    gamma_unk = rng.uniform(-2.0, 2.0, size=n_unk)
+    gamma_src = sign * gamma_unk[column]
+
+    hs4 = vortex.HorseshoeSet(
+        a=a, b=b, a_te=a_te, b_te=b_te, wake_dir=d, rc=rc,
+        sign=sign, column=column, group=src_group,
+    )
+    hs6 = vortex.HorseshoeSet(
+        a=a, b=b, a_te=a_te, b_te=b_te, wake_dir=d, rc=rc,
+        sign=sign, column=column, group=src_group, a_kink=a_kink, b_kink=b_kink,
+    )
+    tg = vortex.Targets(group=tg_group, rc=tg_rc)
+
+    ref_vel = vortex.induced_velocity(targets, hs4, gamma_unk, targets=tg)
+    got_vel = ops.biot_savart_open_polyline_eval(
+        targets, verts4, ray_dir=d, strength=gamma_src, rc2=rc2,
+        src_group=src_group, target_group=tg_group, target_rc2=tg_rc2,
+        use_cross_group=True, include_segments=True, include_rays=True,
+    )
+    assert np.allclose(got_vel, ref_vel, rtol=1e-13, atol=1e-14)
+
+    ref_inf = vortex.influence_matrix(targets, normals, hs4, n_unk, targets=tg)
+    got_inf = ops.biot_savart_open_polyline_matrix(
+        targets, normals, verts4, ray_dir=d, scale=sign, rc2=rc2,
+        src_group=src_group, col_index=column, n_cols=n_unk,
+        target_group=tg_group, target_rc2=tg_rc2, use_cross_group=True,
+        include_segments=True, include_rays=True,
+    )
+    assert np.allclose(got_inf, ref_inf, rtol=1e-13, atol=1e-14)
+
+    ref_ten = vortex.horseshoe_velocity_tensor(targets, hs4, targets=tg)
+    got_ten = ops.biot_savart_open_polyline_tensor(
+        targets, verts4, ray_dir=d, scale=sign, rc2=rc2,
+        src_group=src_group, target_group=tg_group, target_rc2=tg_rc2,
+        use_cross_group=True, include_segments=True, include_rays=True,
+    )
+    assert np.allclose(got_ten, ref_ten, rtol=1e-13, atol=1e-14)
+
+    # Kinked 6-vertex parity.
+    ref_kink = vortex.induced_velocity(targets, hs6, gamma_unk, targets=tg)
+    got_kink = ops.biot_savart_open_polyline_eval(
+        targets, verts6, ray_dir=d, strength=gamma_src, rc2=rc2,
+        src_group=src_group, target_group=tg_group, target_rc2=tg_rc2,
+        use_cross_group=True, include_segments=True, include_rays=True,
+    )
+    assert np.allclose(got_kink, ref_kink, rtol=1e-13, atol=1e-14)
+
+    # Split parts (segments only and rays only) consistency.
+    vel_seg = ops.biot_savart_open_polyline_eval(
+        targets, verts4, ray_dir=d, strength=gamma_src, rc2=rc2,
+        src_group=src_group, target_group=tg_group, target_rc2=tg_rc2,
+        use_cross_group=True, include_segments=True, include_rays=False,
+    )
+    vel_ray = ops.biot_savart_open_polyline_eval(
+        targets, verts4, ray_dir=d, strength=gamma_src, rc2=rc2,
+        src_group=src_group, target_group=tg_group, target_rc2=tg_rc2,
+        use_cross_group=True, include_segments=False, include_rays=True,
+    )
+    assert np.allclose(vel_seg + vel_ray, ref_vel, rtol=1e-13, atol=1e-14)
+
+    # Trefftz 2D parity.
+    ref_tr = vortex.trefftz_normalwash(
+        targets, normals, a_te, gamma, d[0], rc, group=src_group, targets=tg
+    )
+    got_tr = ops.biot_savart_2d_proj(
+        targets, normals, a_te, gamma, d[0], rc2,
+        src_group=src_group, target_group=tg_group, target_rc2=tg_rc2, use_cross_group=True,
+    )
+    assert np.allclose(got_tr, ref_tr, rtol=1e-13, atol=1e-14)

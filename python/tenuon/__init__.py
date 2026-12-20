@@ -8,6 +8,7 @@ from tenuon._tenuon import (
     DeviceBuffer,
     Stream,
     available_backends,
+    cpu_has_avx2,
     cuda_compiled,
     cusolver_compiled,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "DeviceBuffer",
     "Stream",
     "available_backends",
+    "cpu_has_avx2",
     "cuda_compiled",
     "cusolver_compiled",
     "ops",

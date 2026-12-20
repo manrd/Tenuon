@@ -24,6 +24,8 @@
 //   - Float64: explicit FP64 accumulator for both float and double storage.
 
 #include <cstdint>
+#include <stdexcept>
+#include <type_traits>
 
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/math_types.hpp"
@@ -104,6 +106,45 @@ struct OrientedTarget {
     tenuon::core::Vec3<Real> pos;
     tenuon::core::Vec3<Real> normal;
 };
+
+/// Optional cross-group target regularization core metadata.
+/// When use_cross_group is true and target_group[i] != src_group[j],
+/// the effective core radius squared is rc2_src[j] + target_rc2[i].
+template <typename Real>
+struct TargetCoreView {
+    const std::int32_t* TENUON_RESTRICT target_group = nullptr;  // (N_t,) or nullptr
+    const Real* TENUON_RESTRICT target_rc2 = nullptr;            // (N_t,) or nullptr
+    bool use_cross_group = false;
+};
+
+/// View over 2D line-integral source points (projected along a shared unit axis).
+template <typename Real>
+struct Line2DSourceView {
+    const Real* TENUON_RESTRICT sources = nullptr;       // (N_s, 3)
+    const Real* TENUON_RESTRICT strength = nullptr;      // (N_s,)
+    const Real* TENUON_RESTRICT rc2_src = nullptr;       // (N_s,) or nullptr
+    Real scalar_rc2 = Real(0);
+    const std::int32_t* TENUON_RESTRICT src_group = nullptr;  // (N_s,) or nullptr
+    tenuon::core::Index size = 0;
+};
+
+/// View over open piecewise-linear paths with optional semi-infinite end rays.
+/// Vertices have contiguous layout (N_s, n_verts, 3).
+template <typename Real>
+struct OpenPolylineView {
+    const Real* TENUON_RESTRICT vertices = nullptr;           // (N_s, n_verts, 3)
+    tenuon::core::Index n_verts = 0;
+    const Real* TENUON_RESTRICT ray_dir = nullptr;            // (N_s, 3) or nullptr
+    const Real* TENUON_RESTRICT weight = nullptr;             // (N_s,) or nullptr
+    const Real* TENUON_RESTRICT rc2_src = nullptr;            // (N_s,) or nullptr
+    Real scalar_rc2 = Real(0);
+    const std::int32_t* TENUON_RESTRICT src_group = nullptr;  // (N_s,) or nullptr
+    const std::int32_t* TENUON_RESTRICT col_index = nullptr;  // (N_s,) or nullptr
+    tenuon::core::Index size = 0;
+};
+
+/// Minimum target-source pair count before num_threads=0 spawns an OpenMP team.
+inline constexpr std::int64_t kOmpMinPairs = 4096;
 
 /// View adapting separate contiguous arrays into SegmentSource<Real> on the fly.
 template <typename Real>
@@ -582,5 +623,954 @@ void biot_savart_ray_matrix(
             return;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Shared-vertex open polyline and 2D projected Biot-Savart operators
+// ---------------------------------------------------------------------------
+
+/// Evaluate unscaled finite-segment Biot-Savart factor (omits 1/(4*pi)) from
+/// precomputed vertex displacements r1 = xp - xa, r2 = xp - xb and squared norms
+/// d1_raw = |r1|^2, d2_raw = |r2|^2.
+template <typename Real, Regularization Reg = Regularization::FiniteScully>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_biot_savart_segment_from_r(
+    const tenuon::core::Vec3<Real>& r1,
+    Real d1_raw,
+    Real n1,
+    const tenuon::core::Vec3<Real>& r2,
+    Real d2_raw,
+    Real n2,
+    const tenuon::core::Vec3<Real>& r0,
+    Real r0_sq,
+    Real rc2) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+
+    const V3 c = tenuon::core::cross(r1, r2);
+    const Real cr2 = tenuon::core::dot(c, c);
+
+    if constexpr (Reg == Regularization::FiniteScully) {
+        const Real eps = M::eps_floor();
+        const Real d1 = d1_raw + eps;
+        const Real d2 = d2_raw + eps;
+        const Real nn = n1 * n2;
+        const Real dt = tenuon::core::dot(r1, r2);
+        const Real d01 = tenuon::core::dot(r0, r1);
+        const Real d02 = tenuon::core::dot(r0, r2);
+
+        Real k = Real(0);
+        if (d01 < Real(0) || d02 > Real(0)) {
+            const Real e = nn + dt;
+            if (e > eps) {
+                const Real big_d2 = (d01 < Real(0)) ? d1 : d2;
+                const Real scully = big_d2 / (big_d2 + rc2);
+                k = ((n1 + n2) / (nn * e)) * scully;
+            }
+        } else {
+            const Real denom = cr2 + rc2 * r0_sq;
+            if (denom > eps && nn > eps) {
+                const Real proj = (dt >= Real(0))
+                    ? ((n1 + n2) * cr2 / (nn * M::max(nn + dt, eps)))
+                    : ((n1 + n2) * (nn - dt) / nn);
+                k = proj / denom;
+            }
+        }
+        return c * k;
+    } else if constexpr (Reg == Regularization::Algebraic) {
+        const Real rr = n1 * n2;
+        const Real dt = tenuon::core::dot(r1, r2);
+        const Real sum_rr_dot = (dt >= Real(0))
+            ? (rr + dt)
+            : (cr2 / M::max(rr - dt, M::eps_floor()));
+        const Real denom = rr * sum_rr_dot + Real(0.5) * rc2 * r0_sq + M::algebraic_eps();
+        return c * ((n1 + n2) / denom);
+    } else {
+        const Real eps = M::eps_floor();
+        const Real dt = tenuon::core::dot(r1, r2);
+        const Real nn = n1 * n2;
+        const Real tol = M::sqrt(rc2);
+        if (n1 <= tol || n2 <= tol || (dt < Real(0) && cr2 <= rc2 * r0_sq)) {
+            return V3::zero();
+        }
+        const Real den = (dt >= Real(0)) ? (nn + dt) : (cr2 / M::max(nn - dt, eps));
+        const Real denom = nn * den;
+        if (denom <= eps) {
+            return V3::zero();
+        }
+        const Real k = (n1 + n2) / denom;
+        if (!M::isfinite(k)) {
+            return V3::zero();
+        }
+        return c * k;
+    }
+}
+
+/// Evaluate unscaled semi-infinite ray Biot-Savart factor (omits 1/(4*pi)) from
+/// precomputed displacement r = xp - xa and squared norm d2_raw = |r|^2.
+template <typename Real, Regularization Reg = Regularization::FiniteScully>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_biot_savart_ray_from_r(
+    const tenuon::core::Vec3<Real>& r,
+    Real d2_raw,
+    Real rn,
+    const tenuon::core::Vec3<Real>& d,
+    Real rc2) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+
+    const V3 c = tenuon::core::cross(d, r);
+    const Real cr2 = tenuon::core::dot(c, c);
+    const Real a = tenuon::core::dot(d, r);
+
+    if constexpr (Reg == Regularization::Algebraic) {
+        const Real eps = M::algebraic_eps();
+        const Real r_sig = M::sqrt(d2_raw + rc2);
+        const Real k = (a >= Real(0))
+            ? ((r_sig + a) / (r_sig * (cr2 + rc2 + eps)))
+            : (Real(1) / (r_sig * (r_sig - a + eps)));
+        return c * k;
+    } else if constexpr (Reg == Regularization::Cutoff) {
+        const Real eps = M::eps_floor();
+        const Real tol = M::sqrt(rc2);
+        if (rn <= tol || (a >= Real(0) && cr2 <= rc2)) {
+            return V3::zero();
+        }
+        Real k = Real(0);
+        if (a >= Real(0)) {
+            if (cr2 > eps && rn > eps) {
+                k = (Real(1) + a / rn) / cr2;
+            }
+        } else {
+            const Real e = rn * (rn - a);
+            if (e > eps) {
+                k = Real(1) / e;
+            }
+        }
+        if (!M::isfinite(k)) {
+            return V3::zero();
+        }
+        return c * k;
+    } else {
+        const Real eps = M::eps_floor();
+        const Real d2 = d2_raw + eps;
+        Real k = Real(0);
+        if (a < Real(0)) {
+            const Real e = rn * (rn - a);
+            if (e > eps) {
+                k = (Real(1) / e) * (d2 / (d2 + rc2));
+            }
+        } else {
+            const Real denom = cr2 + rc2;
+            if (denom > eps) {
+                k = (Real(1) + a / rn) / denom;
+            }
+        }
+        return c * k;
+    }
+}
+
+/// Evaluate unit-weight Biot-Savart velocity of one open polyline with optional
+/// semi-infinite end rays (-ray at v[0], +ray at v[n_verts - 1]).
+/// Reuses vertex displacements and norms across adjacent legs via a sliding window.
+template <typename Real, Regularization Reg = Regularization::FiniteScully>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_biot_savart_open_polyline(
+    const tenuon::core::Vec3<Real>& xp,
+    const Real* TENUON_RESTRICT verts_j,
+    tenuon::core::Index n_verts,
+    const tenuon::core::Vec3<Real>& ray_dir_j,
+    Real rc2_eff,
+    bool include_segments,
+    bool include_rays) noexcept {
+    using M = tenuon::core::Math<Real>;
+    using V3 = tenuon::core::Vec3<Real>;
+
+    if ((!include_segments && !include_rays) || n_verts < 2) {
+        return V3::zero();
+    }
+
+    auto load_v = [&](tenuon::core::Index m) -> V3 {
+        const std::size_t off = static_cast<std::size_t>(m) * 3U;
+        return {verts_j[off], verts_j[off + 1U], verts_j[off + 2U]};
+    };
+    auto vertex_norm = [](Real d2_raw) -> Real {
+        if constexpr (Reg == Regularization::FiniteScully) {
+            return M::sqrt(d2_raw + M::eps_floor());
+        } else {
+            return M::sqrt(d2_raw);
+        }
+    };
+
+    V3 acc = V3::zero();
+    if (!include_segments && include_rays) {
+        const V3 v0 = load_v(0);
+        const V3 r0 = xp - v0;
+        const Real d0 = tenuon::core::dot(r0, r0);
+        acc -= eval_biot_savart_ray_from_r<Real, Reg>(r0, d0, vertex_norm(d0), ray_dir_j, rc2_eff);
+
+        const V3 vl = load_v(n_verts - 1);
+        const V3 rl = xp - vl;
+        const Real dl = tenuon::core::dot(rl, rl);
+        acc += eval_biot_savart_ray_from_r<Real, Reg>(rl, dl, vertex_norm(dl), ray_dir_j, rc2_eff);
+        return acc * M::inv_4pi();
+    }
+
+    V3 v_prev = load_v(0);
+    V3 r_prev = xp - v_prev;
+    Real d_prev = tenuon::core::dot(r_prev, r_prev);
+    Real n_prev = vertex_norm(d_prev);
+    if (include_rays) {
+        acc -= eval_biot_savart_ray_from_r<Real, Reg>(r_prev, d_prev, n_prev, ray_dir_j, rc2_eff);
+    }
+
+    #if defined(__CUDA_ARCH__)
+    #pragma unroll 1
+    #endif
+    for (tenuon::core::Index m = 1; m < n_verts; ++m) {
+        const V3 v_cur = load_v(m);
+        const V3 r_cur = xp - v_cur;
+        const Real d_cur = tenuon::core::dot(r_cur, r_cur);
+        const Real n_cur = vertex_norm(d_cur);
+        const V3 seg_r0 = v_cur - v_prev;
+        const Real r0_sq = tenuon::core::dot(seg_r0, seg_r0);
+        if (r0_sq > Real(0)) {
+            acc += eval_biot_savart_segment_from_r<Real, Reg>(
+                r_prev, d_prev, n_prev, r_cur, d_cur, n_cur, seg_r0, r0_sq, rc2_eff);
+        }
+        v_prev = v_cur;
+        r_prev = r_cur;
+        d_prev = d_cur;
+        n_prev = n_cur;
+    }
+
+    if (include_rays) {
+        acc += eval_biot_savart_ray_from_r<Real, Reg>(r_prev, d_prev, n_prev, ray_dir_j, rc2_eff);
+    }
+    return acc * M::inv_4pi();
+}
+
+namespace detail {
+
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real effective_rc2(
+    Real rc2_j,
+    tenuon::core::Index i,
+    tenuon::core::Index j,
+    const std::int32_t* src_group,
+    const TargetCoreView<Real>& target_core) noexcept {
+    if (target_core.use_cross_group &&
+        target_core.target_group != nullptr &&
+        target_core.target_rc2 != nullptr &&
+        src_group != nullptr &&
+        target_core.target_group[i] != src_group[j]) {
+        return rc2_j + target_core.target_rc2[i];
+    }
+    return rc2_j;
+}
+
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real load_source_rc2(
+    const Real* rc2_src, Real scalar_rc2, tenuon::core::Index j) noexcept {
+    return (rc2_src != nullptr) ? rc2_src[j] : scalar_rc2;
+}
+
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real load_source_weight(
+    const Real* weight, tenuon::core::Index j) noexcept {
+    return (weight != nullptr) ? weight[j] : Real(1);
+}
+
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> load_ray_dir(
+    const Real* ray_dir, tenuon::core::Index j, bool include_rays) noexcept {
+    if (!include_rays || ray_dir == nullptr) {
+        return tenuon::core::Vec3<Real>::zero();
+    }
+    const std::size_t off = static_cast<std::size_t>(j) * 3U;
+    return {ray_dir[off], ray_dir[off + 1U], ray_dir[off + 2U]};
+}
+
+template <typename Func>
+void run_parallel_rows(
+    tenuon::core::Index n_rows,
+    tenuon::core::Index n_sources,
+    int num_threads,
+    Func&& fn) {
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_rows) * static_cast<std::int64_t>(n_sources);
+    if (num_threads == 1 || (num_threads == 0 && total_pairs < kOmpMinPairs)) {
+        for (tenuon::core::Index i = 0; i < n_rows; ++i) {
+            fn(i);
+        }
+    } else if (num_threads > 1) {
+        #pragma omp parallel for num_threads(num_threads) schedule(static)
+        for (tenuon::core::Index i = 0; i < n_rows; ++i) {
+            fn(i);
+        }
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (tenuon::core::Index i = 0; i < n_rows; ++i) {
+            fn(i);
+        }
+    }
+}
+
+template <typename Real>
+void validate_open_polyline_args(
+    const OpenPolylineView<Real>& sources,
+    bool include_rays) {
+    if (sources.size > 0 && sources.n_verts < 2) {
+        throw std::invalid_argument("open polyline sources require n_verts >= 2");
+    }
+    if (sources.size > 0 && include_rays && sources.ray_dir == nullptr) {
+        throw std::invalid_argument("ray_dir must be provided when include_rays is true");
+    }
+}
+
+}  // namespace detail
+
+/// CPU scalar 2D projected Biot-Savart reduction:
+///   out[i] = sum_j dot(cross(axis, q[i] - p[j]), n[i]) * (gamma[j] / (2*pi)) / (|r|^2 + rc2_eff)
+template <typename Real>
+void biot_savart_2d_proj_cpu(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    if (nt <= 0) {
+        return;
+    }
+    const Real inv_2pi = Real(2) * tenuon::core::Math<Real>::inv_4pi();
+
+    detail::run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
+        const auto tgt = targets.load(i);
+        double acc = 0.0;
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            const std::size_t off = static_cast<std::size_t>(j) * 3U;
+            const tenuon::core::Vec3<Real> p{
+                sources.sources[off], sources.sources[off + 1U], sources.sources[off + 2U]};
+            const tenuon::core::Vec3<Real> r = tgt.pos - p;
+            const tenuon::core::Vec3<Real> v = tenuon::core::cross(axis, r);
+            const Real rc2_eff = detail::effective_rc2(
+                detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                i, j, sources.src_group, target_core);
+            const Real denom = tenuon::core::dot(r, r) + rc2_eff;
+            if (denom > Real(0)) {
+                const Real k = inv_2pi * sources.strength[j] / denom;
+                acc += static_cast<double>(tenuon::core::dot(v, tgt.normal) * k);
+            }
+        }
+        out[i] = static_cast<Real>(acc);
+    });
+}
+
+/// CPU scalar open-polyline Biot-Savart velocity sum.
+template <typename Real>
+void biot_savart_open_polyline_eval_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    AccumulateMode acc_mode = AccumulateMode::Auto,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    detail::validate_open_polyline_args(sources, include_rays);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    if (nt <= 0) {
+        return;
+    }
+    const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+
+    auto dispatch = [&](auto reg_tag) {
+        [[maybe_unused]] constexpr Regularization R = decltype(reg_tag)::value;
+        detail::run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
+            const auto xp = targets.load(i);
+            if (use_fp64) {
+                tenuon::core::Vec3<double> acc = tenuon::core::Vec3<double>::zero();
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    const Real rc2_eff = detail::effective_rc2(
+                        detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                        i, j, sources.src_group, target_core);
+                    const auto ray_d = detail::load_ray_dir(sources.ray_dir, j, include_rays);
+                    const auto v = eval_biot_savart_open_polyline<Real, R>(
+                        xp,
+                        sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                        sources.n_verts,
+                        ray_d,
+                        rc2_eff,
+                        include_segments,
+                        include_rays) *
+                        detail::load_source_weight(sources.weight, j);
+                    acc.x += static_cast<double>(v.x);
+                    acc.y += static_cast<double>(v.y);
+                    acc.z += static_cast<double>(v.z);
+                }
+                out.store(i, {static_cast<Real>(acc.x), static_cast<Real>(acc.y), static_cast<Real>(acc.z)});
+            } else {
+                NeumaierVec3<Real> acc = NeumaierVec3<Real>::zero();
+                for (tenuon::core::Index j = 0; j < ns; ++j) {
+                    const Real rc2_eff = detail::effective_rc2(
+                        detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                        i, j, sources.src_group, target_core);
+                    const auto ray_d = detail::load_ray_dir(sources.ray_dir, j, include_rays);
+                    const auto v = eval_biot_savart_open_polyline<Real, R>(
+                        xp,
+                        sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                        sources.n_verts,
+                        ray_d,
+                        rc2_eff,
+                        include_segments,
+                        include_rays) *
+                        detail::load_source_weight(sources.weight, j);
+                    acc.add(v);
+                }
+                out.store(i, acc.result());
+            }
+        });
+    };
+
+    switch (reg) {
+        case Regularization::FiniteScully:
+            dispatch(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+            return;
+        case Regularization::Algebraic:
+            dispatch(std::integral_constant<Regularization, Regularization::Algebraic>{});
+            return;
+        case Regularization::Cutoff:
+            dispatch(std::integral_constant<Regularization, Regularization::Cutoff>{});
+            return;
+    }
+}
+
+/// CPU scalar open-polyline normal-projected influence matrix with optional column scatter.
+template <typename Real>
+void biot_savart_open_polyline_matrix_cpu(
+    OrientedTargetView<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::MatrixView<Real> out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    detail::validate_open_polyline_args(sources, include_rays);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    if (out.rows != nt) {
+        throw std::invalid_argument("out.rows must match targets.size");
+    }
+    const bool scatter = (sources.col_index != nullptr);
+    if (!scatter && out.cols != ns) {
+        throw std::invalid_argument("out.cols must match sources.size when col_index is null");
+    }
+    if (scatter) {
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            if (sources.col_index[j] < 0 || sources.col_index[j] >= out.cols) {
+                throw std::invalid_argument("col_index entry is out of range for out.cols");
+            }
+        }
+    }
+    if (nt <= 0) {
+        return;
+    }
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+
+    auto dispatch = [&](auto reg_tag) {
+        [[maybe_unused]] constexpr Regularization R = decltype(reg_tag)::value;
+        detail::run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
+            const auto tgt = targets.load(i);
+            if (scatter) {
+                for (tenuon::core::Index c = 0; c < out.cols; ++c) {
+                    out.at(i, c) = Real(0);
+                }
+            }
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const Real rc2_eff = detail::effective_rc2(
+                    detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                    i, j, sources.src_group, target_core);
+                const auto ray_d = detail::load_ray_dir(sources.ray_dir, j, include_rays);
+                const auto v = eval_biot_savart_open_polyline<Real, R>(
+                    tgt.pos,
+                    sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                    sources.n_verts,
+                    ray_d,
+                    rc2_eff,
+                    include_segments,
+                    include_rays);
+                const Real val = detail::load_source_weight(sources.weight, j) *
+                    tenuon::core::dot(v, tgt.normal);
+                if (scatter) {
+                    out.at(i, static_cast<tenuon::core::Index>(sources.col_index[j])) += val;
+                } else {
+                    out.at(i, j) = val;
+                }
+            }
+        });
+    };
+
+    switch (reg) {
+        case Regularization::FiniteScully:
+            dispatch(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+            return;
+        case Regularization::Algebraic:
+            dispatch(std::integral_constant<Regularization, Regularization::Algebraic>{});
+            return;
+        case Regularization::Cutoff:
+            dispatch(std::integral_constant<Regularization, Regularization::Cutoff>{});
+            return;
+    }
+}
+
+/// CPU scalar open-polyline full velocity tensor of shape (N_t, N_s, 3).
+template <typename Real>
+void biot_savart_open_polyline_tensor_cpu(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    detail::validate_open_polyline_args(sources, include_rays);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    if (nt <= 0 || ns <= 0) {
+        return;
+    }
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+
+    auto dispatch = [&](auto reg_tag) {
+        [[maybe_unused]] constexpr Regularization R = decltype(reg_tag)::value;
+        detail::run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
+            const auto xp = targets.load(i);
+            Real* row_out = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(ns) * 3U;
+            for (tenuon::core::Index j = 0; j < ns; ++j) {
+                const Real rc2_eff = detail::effective_rc2(
+                    detail::load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                    i, j, sources.src_group, target_core);
+                const auto ray_d = detail::load_ray_dir(sources.ray_dir, j, include_rays);
+                const auto v = eval_biot_savart_open_polyline<Real, R>(
+                    xp,
+                    sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                    sources.n_verts,
+                    ray_d,
+                    rc2_eff,
+                    include_segments,
+                    include_rays) *
+                    detail::load_source_weight(sources.weight, j);
+                const std::size_t off = static_cast<std::size_t>(j) * 3U;
+                row_out[off] = v.x;
+                row_out[off + 1U] = v.y;
+                row_out[off + 2U] = v.z;
+            }
+        });
+    };
+
+    switch (reg) {
+        case Regularization::FiniteScully:
+            dispatch(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+            return;
+        case Regularization::Algebraic:
+            dispatch(std::integral_constant<Regularization, Regularization::Algebraic>{});
+            return;
+        case Regularization::Cutoff:
+            dispatch(std::integral_constant<Regularization, Regularization::Cutoff>{});
+            return;
+    }
+}
+
+#if TENUON_CUDA_DEVICE_COMPILATION
+namespace detail {
+
+template <typename Real>
+struct Line2DPacked {
+    Real px;
+    Real py;
+    Real pz;
+    Real gamma;
+    Real rc2;
+    std::int32_t group;
+};
+
+template <typename Real, int BLOCK_SIZE, int TILE_SIZE>
+__global__ void biot_savart_2d_proj_tiled_kernel(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out) {
+    __shared__ Line2DPacked<Real> sh_src[TILE_SIZE];
+
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x * BLOCK_SIZE + threadIdx.x);
+    const bool valid_i = (i < nt);
+    const Real inv_2pi = Real(2) * tenuon::core::Math<Real>::inv_4pi();
+
+    tenuon::core::Vec3<Real> q = tenuon::core::Vec3<Real>::zero();
+    tenuon::core::Vec3<Real> n = tenuon::core::Vec3<Real>::zero();
+    std::int32_t t_grp = 0;
+    Real t_rc2 = Real(0);
+    if (valid_i) {
+        const auto tgt = targets.load(i);
+        q = tgt.pos;
+        n = tgt.normal;
+        if (target_core.use_cross_group &&
+            target_core.target_group != nullptr &&
+            target_core.target_rc2 != nullptr) {
+            t_grp = target_core.target_group[i];
+            t_rc2 = target_core.target_rc2[i];
+        }
+    }
+
+    double acc = 0.0;
+    for (tenuon::core::Index tile = 0; tile < ns; tile += TILE_SIZE) {
+        for (int idx = static_cast<int>(threadIdx.x); idx < TILE_SIZE; idx += BLOCK_SIZE) {
+            const tenuon::core::Index j = tile + static_cast<tenuon::core::Index>(idx);
+            if (j < ns) {
+                const std::size_t off = static_cast<std::size_t>(j) * 3U;
+                sh_src[idx] = {
+                    sources.sources[off],
+                    sources.sources[off + 1U],
+                    sources.sources[off + 2U],
+                    sources.strength[j],
+                    load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                    sources.src_group != nullptr ? sources.src_group[j] : 0,
+                };
+            }
+        }
+        __syncthreads();
+
+        const tenuon::core::Index tile_len =
+            (tile + TILE_SIZE <= ns) ? TILE_SIZE : (ns - tile);
+        if (valid_i) {
+            for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                const Line2DPacked<Real>& s = sh_src[k];
+                const tenuon::core::Vec3<Real> r{q.x - s.px, q.y - s.py, q.z - s.pz};
+                const tenuon::core::Vec3<Real> v = tenuon::core::cross(axis, r);
+                Real rc2_eff = s.rc2;
+                if (target_core.use_cross_group &&
+                    target_core.target_group != nullptr &&
+                    target_core.target_rc2 != nullptr &&
+                    sources.src_group != nullptr &&
+                    t_grp != s.group) {
+                    rc2_eff += t_rc2;
+                }
+                const Real denom = tenuon::core::dot(r, r) + rc2_eff;
+                if (denom > Real(0)) {
+                    const Real fac = inv_2pi * s.gamma / denom;
+                    acc += static_cast<double>(tenuon::core::dot(v, n) * fac);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_i) {
+        out[i] = static_cast<Real>(acc);
+    }
+}
+
+template <typename Real, Regularization Reg, bool UseCompensated, bool UseFp64>
+__global__ void biot_savart_open_polyline_eval_kernel(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    bool include_segments,
+    bool include_rays) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= targets.size) {
+        return;
+    }
+    const auto xp = targets.load(i);
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+
+    if constexpr (UseCompensated) {
+        NeumaierVec3<Real> acc = NeumaierVec3<Real>::zero();
+        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
+            const Real rc2_eff = effective_rc2(
+                load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                i, j, sources.src_group, target_core);
+            const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+            const auto v = eval_biot_savart_open_polyline<Real, Reg>(
+                xp,
+                sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                sources.n_verts,
+                ray_d,
+                rc2_eff,
+                include_segments,
+                include_rays) *
+                load_source_weight(sources.weight, j);
+            acc.add(v);
+        }
+        out.store(i, acc.result());
+    } else {
+        using AccT = std::conditional_t<UseFp64, double, Real>;
+        tenuon::core::Vec3<AccT> acc = tenuon::core::Vec3<AccT>::zero();
+        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
+            const Real rc2_eff = effective_rc2(
+                load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                i, j, sources.src_group, target_core);
+            const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+            const auto v = eval_biot_savart_open_polyline<Real, Reg>(
+                xp,
+                sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+                sources.n_verts,
+                ray_d,
+                rc2_eff,
+                include_segments,
+                include_rays) *
+                load_source_weight(sources.weight, j);
+            acc.x += static_cast<AccT>(v.x);
+            acc.y += static_cast<AccT>(v.y);
+            acc.z += static_cast<AccT>(v.z);
+        }
+        out.store(i, {static_cast<Real>(acc.x), static_cast<Real>(acc.y), static_cast<Real>(acc.z)});
+    }
+}
+
+template <typename Real, Regularization Reg>
+__global__ void biot_savart_open_polyline_matrix_kernel(
+    OrientedTargetView<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::MatrixView<Real> out,
+    bool include_segments,
+    bool include_rays) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= targets.size) {
+        return;
+    }
+    const auto tgt = targets.load(i);
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+    const bool scatter = (sources.col_index != nullptr);
+    if (scatter) {
+        for (tenuon::core::Index c = 0; c < out.cols; ++c) {
+            out.at(i, c) = Real(0);
+        }
+    }
+    for (tenuon::core::Index j = 0; j < sources.size; ++j) {
+        const Real rc2_eff = effective_rc2(
+            load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+            i, j, sources.src_group, target_core);
+        const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+        const auto v = eval_biot_savart_open_polyline<Real, Reg>(
+            tgt.pos,
+            sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+            sources.n_verts,
+            ray_d,
+            rc2_eff,
+            include_segments,
+            include_rays);
+        const Real val = load_source_weight(sources.weight, j) * tenuon::core::dot(v, tgt.normal);
+        if (scatter) {
+            const tenuon::core::Index c = static_cast<tenuon::core::Index>(sources.col_index[j]);
+            if (c >= 0 && c < out.cols) {
+                out.at(i, c) += val;
+            }
+        } else {
+            out.at(i, j) = val;
+        }
+    }
+}
+
+template <typename Real, Regularization Reg>
+__global__ void biot_savart_open_polyline_tensor_kernel(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    bool include_segments,
+    bool include_rays) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= targets.size) {
+        return;
+    }
+    const auto xp = targets.load(i);
+    const std::size_t poly_stride = static_cast<std::size_t>(sources.n_verts) * 3U;
+    Real* row_out = out + static_cast<std::size_t>(i) * static_cast<std::size_t>(sources.size) * 3U;
+    for (tenuon::core::Index j = 0; j < sources.size; ++j) {
+        const Real rc2_eff = effective_rc2(
+            load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+            i, j, sources.src_group, target_core);
+        const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+        const auto v = eval_biot_savart_open_polyline<Real, Reg>(
+            xp,
+            sources.vertices + static_cast<std::size_t>(j) * poly_stride,
+            sources.n_verts,
+            ray_d,
+            rc2_eff,
+            include_segments,
+            include_rays) *
+            load_source_weight(sources.weight, j);
+        const std::size_t off = static_cast<std::size_t>(j) * 3U;
+        row_out[off] = v.x;
+        row_out[off + 1U] = v.y;
+        row_out[off + 2U] = v.z;
+    }
+}
+
+}  // namespace detail
+
+template <typename Real>
+void biot_savart_2d_proj_cuda(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_2d_proj_cuda");
+    if (targets.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::biot_savart_2d_proj_tiled_kernel<Real, kBlock, kBlock>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(
+            targets, sources, axis, target_core, out);
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename Real>
+void biot_savart_open_polyline_eval_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode = AccumulateMode::Auto) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_open_polyline_eval_cuda");
+    detail::validate_open_polyline_args(sources, include_rays);
+    if (targets.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
+    auto run = [&](auto reg_tag) {
+        constexpr Regularization R = decltype(reg_tag)::value;
+        if (use_fp64) {
+            detail::biot_savart_open_polyline_eval_kernel<Real, R, false, true>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+        } else {
+            detail::biot_savart_open_polyline_eval_kernel<Real, R, true, false>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+        }
+    };
+    switch (reg) {
+        case Regularization::FiniteScully:
+            run(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+            break;
+        case Regularization::Algebraic:
+            run(std::integral_constant<Regularization, Regularization::Algebraic>{});
+            break;
+        case Regularization::Cutoff:
+            run(std::integral_constant<Regularization, Regularization::Cutoff>{});
+            break;
+    }
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename Real>
+void biot_savart_open_polyline_matrix_cuda(
+    OrientedTargetView<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::MatrixView<Real> out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_open_polyline_matrix_cuda");
+    detail::validate_open_polyline_args(sources, include_rays);
+    if (out.rows != targets.size) {
+        throw std::invalid_argument("out.rows must match targets.size");
+    }
+    if (sources.col_index == nullptr && out.cols != sources.size) {
+        throw std::invalid_argument("out.cols must match sources.size when col_index is null");
+    }
+    if (targets.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    switch (reg) {
+        case Regularization::FiniteScully:
+            detail::biot_savart_open_polyline_matrix_kernel<Real, Regularization::FiniteScully>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+            break;
+        case Regularization::Algebraic:
+            detail::biot_savart_open_polyline_matrix_kernel<Real, Regularization::Algebraic>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+            break;
+        case Regularization::Cutoff:
+            detail::biot_savart_open_polyline_matrix_kernel<Real, Regularization::Cutoff>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+            break;
+    }
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename Real>
+void biot_savart_open_polyline_tensor_cuda(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_cuda_stream(stream, "biot_savart_open_polyline_tensor_cuda");
+    detail::validate_open_polyline_args(sources, include_rays);
+    if (targets.size <= 0 || sources.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    switch (reg) {
+        case Regularization::FiniteScully:
+            detail::biot_savart_open_polyline_tensor_kernel<Real, Regularization::FiniteScully>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+            break;
+        case Regularization::Algebraic:
+            detail::biot_savart_open_polyline_tensor_kernel<Real, Regularization::Algebraic>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+            break;
+        case Regularization::Cutoff:
+            detail::biot_savart_open_polyline_tensor_kernel<Real, Regularization::Cutoff>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+            break;
+    }
+    TENUON_CUDA_CHECK(cudaGetLastError());
+}
+#endif
 
 }  // namespace tenuon::ops

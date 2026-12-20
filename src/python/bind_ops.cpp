@@ -259,6 +259,280 @@ void dispatch_ray_matrix_impl(
     }
 }
 
+template <typename... Args>
+void require_polyline_vertices(const nb::ndarray<Args...>& arr, const char* name) {
+    require_c_contiguous(arr, name);
+    if (arr.ndim() != 3U || arr.shape(2) != 3U) {
+        throw nb::value_error((std::string(name) + " must have shape (N_s, n_verts, 3)").c_str());
+    }
+}
+
+template <typename Real>
+void dispatch_2d_proj_impl(
+    const nb::ndarray<nb::ro>& targets,
+    const nb::ndarray<nb::ro>& normals,
+    const nb::ndarray<nb::ro>& sources,
+    const nb::ndarray<nb::ro>& strength,
+    const nb::ndarray<nb::ro>* rc2_arr,
+    double rc2_scalar,
+    std::tuple<double, double, double> axis_t,
+    const nb::ndarray<nb::ro>* src_group,
+    const nb::ndarray<nb::ro>* target_group,
+    const nb::ndarray<nb::ro>* target_rc2,
+    bool use_cross_group,
+    const nb::ndarray<>& out,
+    tenuon::core::Backend backend,
+    const tenuon::core::Stream* stream_ptr,
+    int num_threads) {
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+    const auto ns = tenuon::core::checked_index(sources.shape(0), "sources");
+    tenuon::ops::OrientedTargetView<Real> t_view{
+        static_cast<const Real*>(targets.data()),
+        static_cast<const Real*>(normals.data()),
+        nt,
+    };
+    tenuon::ops::Line2DSourceView<Real> s_view{
+        static_cast<const Real*>(sources.data()),
+        static_cast<const Real*>(strength.data()),
+        rc2_arr != nullptr ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
+        static_cast<Real>(rc2_scalar),
+        src_group != nullptr ? static_cast<const std::int32_t*>(src_group->data()) : nullptr,
+        ns,
+    };
+    tenuon::core::Vec3<Real> axis{
+        static_cast<Real>(std::get<0>(axis_t)),
+        static_cast<Real>(std::get<1>(axis_t)),
+        static_cast<Real>(std::get<2>(axis_t)),
+    };
+    tenuon::ops::TargetCoreView<Real> tc_view{
+        target_group != nullptr ? static_cast<const std::int32_t*>(target_group->data()) : nullptr,
+        target_rc2 != nullptr ? static_cast<const Real*>(target_rc2->data()) : nullptr,
+        use_cross_group,
+    };
+
+    if (backend == tenuon::core::Backend::Cpu) {
+        tenuon::ops::launch_biot_savart_2d_proj_cpu<Real>(
+            t_view, s_view, axis, tc_view, static_cast<Real*>(out.data()), num_threads);
+    } else {
+#if TENUON_CUDA_ENABLED
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_2d_proj");
+        tenuon::ops::launch_biot_savart_2d_proj_cuda<Real>(
+            t_view, s_view, axis, tc_view, static_cast<Real*>(out.data()), st);
+#else
+        (void)stream_ptr;
+        throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+    }
+}
+
+template <typename Real>
+tenuon::ops::OpenPolylineView<Real> make_polyline_view(
+    const nb::ndarray<nb::ro>& vertices,
+    const nb::ndarray<nb::ro>* ray_dir,
+    const nb::ndarray<nb::ro>* weight,
+    const nb::ndarray<nb::ro>* rc2_arr,
+    double rc2_scalar,
+    const nb::ndarray<nb::ro>* src_group,
+    const nb::ndarray<nb::ro>* col_index) {
+    return {
+        static_cast<const Real*>(vertices.data()),
+        tenuon::core::checked_index(vertices.shape(1), "vertices.n_verts"),
+        ray_dir != nullptr ? static_cast<const Real*>(ray_dir->data()) : nullptr,
+        weight != nullptr ? static_cast<const Real*>(weight->data()) : nullptr,
+        rc2_arr != nullptr ? static_cast<const Real*>(rc2_arr->data()) : nullptr,
+        static_cast<Real>(rc2_scalar),
+        src_group != nullptr ? static_cast<const std::int32_t*>(src_group->data()) : nullptr,
+        col_index != nullptr ? static_cast<const std::int32_t*>(col_index->data()) : nullptr,
+        tenuon::core::checked_index(vertices.shape(0), "vertices"),
+    };
+}
+
+void validate_optional_group_arrays(
+    tenuon::core::Backend backend,
+    const nb::dlpack::dtype& dt,
+    std::size_t nt,
+    std::size_t ns,
+    const std::optional<nb::ndarray<nb::ro>>& src_group,
+    const std::optional<nb::ndarray<nb::ro>>& target_group,
+    const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+    bool use_cross_group,
+    const nb::ndarray<nb::ro>*& sg_ptr,
+    const nb::ndarray<nb::ro>*& tg_ptr,
+    const nb::ndarray<nb::ro>*& tr_ptr) {
+    sg_ptr = nullptr;
+    tg_ptr = nullptr;
+    tr_ptr = nullptr;
+    if (src_group.has_value()) {
+        require_1d_len(*src_group, ns, "src_group");
+        require_matching_backend(backend, *src_group, "src_group");
+        if (!is_int32(src_group->dtype())) {
+            throw nb::value_error("src_group must have dtype int32");
+        }
+        sg_ptr = &(*src_group);
+    }
+    if (target_group.has_value()) {
+        require_1d_len(*target_group, nt, "target_group");
+        require_matching_backend(backend, *target_group, "target_group");
+        if (!is_int32(target_group->dtype())) {
+            throw nb::value_error("target_group must have dtype int32");
+        }
+        tg_ptr = &(*target_group);
+    }
+    if (target_rc2.has_value()) {
+        require_1d_len(*target_rc2, nt, "target_rc2");
+        require_matching_backend(backend, *target_rc2, "target_rc2");
+        require_matching_dtype(dt, *target_rc2, "target_rc2");
+        tr_ptr = &(*target_rc2);
+    }
+    if (use_cross_group && (sg_ptr == nullptr || tg_ptr == nullptr || tr_ptr == nullptr)) {
+        throw nb::value_error(
+            "use_cross_group=True requires src_group, target_group, and target_rc2");
+    }
+}
+
+template <typename Real>
+void dispatch_polyline_eval_impl(
+    const nb::ndarray<nb::ro>& targets,
+    const nb::ndarray<nb::ro>& vertices,
+    const nb::ndarray<nb::ro>* ray_dir,
+    const nb::ndarray<nb::ro>* strength,
+    const nb::ndarray<nb::ro>* rc2_arr,
+    double rc2_scalar,
+    const nb::ndarray<nb::ro>* src_group,
+    const nb::ndarray<nb::ro>* target_group,
+    const nb::ndarray<nb::ro>* target_rc2,
+    bool use_cross_group,
+    const nb::ndarray<>& out,
+    bool include_segments,
+    bool include_rays,
+    tenuon::ops::Regularization reg,
+    tenuon::ops::AccumulateMode acc_mode,
+    tenuon::core::Backend backend,
+    const tenuon::core::Stream* stream_ptr,
+    int num_threads) {
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+    tenuon::core::ConstVec3AoS<Real> t_view{static_cast<const Real*>(targets.data()), nt};
+    auto s_view = make_polyline_view<Real>(
+        vertices, ray_dir, strength, rc2_arr, rc2_scalar, src_group, nullptr);
+    tenuon::ops::TargetCoreView<Real> tc_view{
+        target_group != nullptr ? static_cast<const std::int32_t*>(target_group->data()) : nullptr,
+        target_rc2 != nullptr ? static_cast<const Real*>(target_rc2->data()) : nullptr,
+        use_cross_group,
+    };
+    tenuon::core::Vec3AoS<Real> o_view{static_cast<Real*>(out.data()), nt};
+    if (backend == tenuon::core::Backend::Cpu) {
+        tenuon::ops::launch_biot_savart_open_polyline_eval_cpu<Real>(
+            t_view, s_view, tc_view, o_view, include_segments, include_rays, reg, acc_mode, num_threads);
+    } else {
+#if TENUON_CUDA_ENABLED
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_open_polyline_eval");
+        tenuon::ops::launch_biot_savart_open_polyline_eval_cuda<Real>(
+            t_view, s_view, tc_view, o_view, include_segments, include_rays, reg, st, acc_mode);
+#else
+        (void)stream_ptr;
+        throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+    }
+}
+
+template <typename Real>
+void dispatch_polyline_matrix_impl(
+    const nb::ndarray<nb::ro>& targets,
+    const nb::ndarray<nb::ro>& normals,
+    const nb::ndarray<nb::ro>& vertices,
+    const nb::ndarray<nb::ro>* ray_dir,
+    const nb::ndarray<nb::ro>* scale,
+    const nb::ndarray<nb::ro>* rc2_arr,
+    double rc2_scalar,
+    const nb::ndarray<nb::ro>* src_group,
+    const nb::ndarray<nb::ro>* col_index,
+    const nb::ndarray<nb::ro>* target_group,
+    const nb::ndarray<nb::ro>* target_rc2,
+    bool use_cross_group,
+    const nb::ndarray<>& out,
+    tenuon::core::Layout out_layout,
+    bool include_segments,
+    bool include_rays,
+    tenuon::ops::Regularization reg,
+    tenuon::core::Backend backend,
+    const tenuon::core::Stream* stream_ptr,
+    int num_threads) {
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+    const auto ncols = tenuon::core::checked_index(out.shape(1), "out.cols");
+    tenuon::ops::OrientedTargetView<Real> t_view{
+        static_cast<const Real*>(targets.data()),
+        static_cast<const Real*>(normals.data()),
+        nt,
+    };
+    auto s_view = make_polyline_view<Real>(
+        vertices, ray_dir, scale, rc2_arr, rc2_scalar, src_group, col_index);
+    tenuon::ops::TargetCoreView<Real> tc_view{
+        target_group != nullptr ? static_cast<const std::int32_t*>(target_group->data()) : nullptr,
+        target_rc2 != nullptr ? static_cast<const Real*>(target_rc2->data()) : nullptr,
+        use_cross_group,
+    };
+    auto m_view = tenuon::core::MatrixView<Real>::make(
+        static_cast<Real*>(out.data()), nt, ncols, out_layout);
+    if (backend == tenuon::core::Backend::Cpu) {
+        tenuon::ops::launch_biot_savart_open_polyline_matrix_cpu<Real>(
+            t_view, s_view, tc_view, m_view, include_segments, include_rays, reg, num_threads);
+    } else {
+#if TENUON_CUDA_ENABLED
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_open_polyline_matrix");
+        tenuon::ops::launch_biot_savart_open_polyline_matrix_cuda<Real>(
+            t_view, s_view, tc_view, m_view, include_segments, include_rays, reg, st);
+#else
+        (void)stream_ptr;
+        throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+    }
+}
+
+template <typename Real>
+void dispatch_polyline_tensor_impl(
+    const nb::ndarray<nb::ro>& targets,
+    const nb::ndarray<nb::ro>& vertices,
+    const nb::ndarray<nb::ro>* ray_dir,
+    const nb::ndarray<nb::ro>* scale,
+    const nb::ndarray<nb::ro>* rc2_arr,
+    double rc2_scalar,
+    const nb::ndarray<nb::ro>* src_group,
+    const nb::ndarray<nb::ro>* target_group,
+    const nb::ndarray<nb::ro>* target_rc2,
+    bool use_cross_group,
+    const nb::ndarray<>& out,
+    bool include_segments,
+    bool include_rays,
+    tenuon::ops::Regularization reg,
+    tenuon::core::Backend backend,
+    const tenuon::core::Stream* stream_ptr,
+    int num_threads) {
+    const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+    tenuon::core::ConstVec3AoS<Real> t_view{static_cast<const Real*>(targets.data()), nt};
+    auto s_view = make_polyline_view<Real>(
+        vertices, ray_dir, scale, rc2_arr, rc2_scalar, src_group, nullptr);
+    tenuon::ops::TargetCoreView<Real> tc_view{
+        target_group != nullptr ? static_cast<const std::int32_t*>(target_group->data()) : nullptr,
+        target_rc2 != nullptr ? static_cast<const Real*>(target_rc2->data()) : nullptr,
+        use_cross_group,
+    };
+    if (backend == tenuon::core::Backend::Cpu) {
+        tenuon::ops::launch_biot_savart_open_polyline_tensor_cpu<Real>(
+            t_view, s_view, tc_view, static_cast<Real*>(out.data()),
+            include_segments, include_rays, reg, num_threads);
+    } else {
+#if TENUON_CUDA_ENABLED
+        const auto& st = resolve_cuda_stream_for_py(stream_ptr, "biot_savart_open_polyline_tensor");
+        tenuon::ops::launch_biot_savart_open_polyline_tensor_cuda<Real>(
+            t_view, s_view, tc_view, static_cast<Real*>(out.data()),
+            include_segments, include_rays, reg, st);
+#else
+        (void)stream_ptr;
+        throw std::runtime_error("CUDA backend is not enabled in this build");
+#endif
+    }
+}
+
 }  // namespace
 
 void bind_ops(nb::module_& m) {
@@ -771,6 +1045,406 @@ void bind_ops(nb::module_& m) {
         nb::arg("c2"),
         nb::arg("v2"),
         nb::arg("c0") = std::make_tuple(0.0, 0.0, 0.0),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def("cpu_has_avx2", []() { return tenuon::ops::cpu_avx2_enabled(); });
+
+    m.def(
+        "biot_savart_2d_proj_into",
+        [](const nb::ndarray<nb::ro>& targets,
+           const nb::ndarray<nb::ro>& normals,
+           const nb::ndarray<nb::ro>& sources,
+           const nb::ndarray<nb::ro>& strength,
+           std::tuple<double, double, double> axis,
+           const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+           double rc2_scalar,
+           const std::optional<nb::ndarray<nb::ro>>& src_group,
+           const std::optional<nb::ndarray<nb::ro>>& target_group,
+           const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+           bool use_cross_group,
+           const nb::ndarray<>& out,
+           const tenuon::core::Stream* stream,
+           int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(normals, "normals");
+            require_vec3_array(sources, "sources");
+            tenuon::core::validate_num_threads(num_threads);
+            if (normals.shape(0) != targets.shape(0)) {
+                throw nb::value_error("normals must have the same number of rows as targets");
+            }
+            const std::size_t nt = targets.shape(0);
+            const std::size_t ns = sources.shape(0);
+            require_1d_len(strength, ns, "strength");
+            require_1d_len(out, nt, "out");
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, normals, "normals");
+            require_matching_backend(backend, sources, "sources");
+            require_matching_backend(backend, strength, "strength");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, normals, "normals");
+            require_matching_dtype(dt, sources, "sources");
+            require_matching_dtype(dt, strength, "strength");
+            require_matching_dtype(dt, out, "out");
+
+            const nb::ndarray<nb::ro>* rc_ptr = nullptr;
+            if (rc2_arr.has_value()) {
+                require_1d_len(*rc2_arr, ns, "rc2_arr");
+                require_matching_backend(backend, *rc2_arr, "rc2_arr");
+                require_matching_dtype(dt, *rc2_arr, "rc2_arr");
+                rc_ptr = &(*rc2_arr);
+            }
+            const nb::ndarray<nb::ro>* sg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tr_ptr = nullptr;
+            validate_optional_group_arrays(
+                backend, dt, nt, ns, src_group, target_group, target_rc2, use_cross_group,
+                sg_ptr, tg_ptr, tr_ptr);
+
+            nb::gil_scoped_release release;
+            if (is_float64(dt)) {
+                dispatch_2d_proj_impl<double>(
+                    targets, normals, sources, strength, rc_ptr, rc2_scalar, axis,
+                    sg_ptr, tg_ptr, tr_ptr, use_cross_group, out, backend, stream, num_threads);
+            } else if (is_float32(dt)) {
+                dispatch_2d_proj_impl<float>(
+                    targets, normals, sources, strength, rc_ptr, rc2_scalar, axis,
+                    sg_ptr, tg_ptr, tr_ptr, use_cross_group, out, backend, stream, num_threads);
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("normals"),
+        nb::arg("sources"),
+        nb::arg("strength"),
+        nb::arg("axis"),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("src_group") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("use_cross_group") = false,
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "biot_savart_open_polyline_eval_into",
+        [](const nb::ndarray<nb::ro>& targets,
+           const nb::ndarray<nb::ro>& vertices,
+           const std::optional<nb::ndarray<nb::ro>>& ray_dir,
+           const std::optional<nb::ndarray<nb::ro>>& strength,
+           const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+           double rc2_scalar,
+           const std::optional<nb::ndarray<nb::ro>>& src_group,
+           const std::optional<nb::ndarray<nb::ro>>& target_group,
+           const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+           bool use_cross_group,
+           bool include_segments,
+           bool include_rays,
+           const nb::ndarray<>& out,
+           const std::string& regularization,
+           const std::string& accumulate,
+           const tenuon::core::Stream* stream,
+           int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_polyline_vertices(vertices, "vertices");
+            require_vec3_array(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            const std::size_t nt = targets.shape(0);
+            const std::size_t ns = vertices.shape(0);
+            if (out.shape(0) != nt) {
+                throw nb::value_error("out must have shape (N_t, 3)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, vertices, "vertices");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, vertices, "vertices");
+            require_matching_dtype(dt, out, "out");
+
+            const nb::ndarray<nb::ro>* rd_ptr = nullptr;
+            if (ray_dir.has_value()) {
+                require_vec3_array(*ray_dir, "ray_dir");
+                if (ray_dir->shape(0) != ns) {
+                    throw nb::value_error("ray_dir must have shape (N_s, 3)");
+                }
+                require_matching_backend(backend, *ray_dir, "ray_dir");
+                require_matching_dtype(dt, *ray_dir, "ray_dir");
+                rd_ptr = &(*ray_dir);
+            }
+            const nb::ndarray<nb::ro>* str_ptr = nullptr;
+            if (strength.has_value()) {
+                require_1d_len(*strength, ns, "strength");
+                require_matching_backend(backend, *strength, "strength");
+                require_matching_dtype(dt, *strength, "strength");
+                str_ptr = &(*strength);
+            }
+            const nb::ndarray<nb::ro>* rc_ptr = nullptr;
+            if (rc2_arr.has_value()) {
+                require_1d_len(*rc2_arr, ns, "rc2_arr");
+                require_matching_backend(backend, *rc2_arr, "rc2_arr");
+                require_matching_dtype(dt, *rc2_arr, "rc2_arr");
+                rc_ptr = &(*rc2_arr);
+            }
+            const nb::ndarray<nb::ro>* sg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tr_ptr = nullptr;
+            validate_optional_group_arrays(
+                backend, dt, nt, ns, src_group, target_group, target_rc2, use_cross_group,
+                sg_ptr, tg_ptr, tr_ptr);
+
+            const auto reg = parse_regularization(regularization);
+            const auto acc_mode = parse_accumulate_mode(accumulate);
+            nb::gil_scoped_release release;
+            if (is_float64(dt)) {
+                dispatch_polyline_eval_impl<double>(
+                    targets, vertices, rd_ptr, str_ptr, rc_ptr, rc2_scalar,
+                    sg_ptr, tg_ptr, tr_ptr, use_cross_group, out,
+                    include_segments, include_rays, reg, acc_mode, backend, stream, num_threads);
+            } else if (is_float32(dt)) {
+                dispatch_polyline_eval_impl<float>(
+                    targets, vertices, rd_ptr, str_ptr, rc_ptr, rc2_scalar,
+                    sg_ptr, tg_ptr, tr_ptr, use_cross_group, out,
+                    include_segments, include_rays, reg, acc_mode, backend, stream, num_threads);
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("vertices"),
+        nb::arg("ray_dir") = nb::none(),
+        nb::arg("strength") = nb::none(),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("src_group") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("use_cross_group") = false,
+        nb::arg("include_segments") = true,
+        nb::arg("include_rays") = true,
+        nb::arg("out"),
+        nb::arg("regularization") = "finite_scully",
+        nb::arg("accumulate") = "auto",
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "biot_savart_open_polyline_matrix_into",
+        [](const nb::ndarray<nb::ro>& targets,
+           const nb::ndarray<nb::ro>& normals,
+           const nb::ndarray<nb::ro>& vertices,
+           const std::optional<nb::ndarray<nb::ro>>& ray_dir,
+           const std::optional<nb::ndarray<nb::ro>>& scale,
+           const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+           double rc2_scalar,
+           const std::optional<nb::ndarray<nb::ro>>& src_group,
+           const std::optional<nb::ndarray<nb::ro>>& col_index,
+           const std::optional<nb::ndarray<nb::ro>>& target_group,
+           const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+           bool use_cross_group,
+           bool include_segments,
+           bool include_rays,
+           const nb::ndarray<>& out,
+           const std::string& regularization,
+           const tenuon::core::Stream* stream,
+           int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_vec3_array(normals, "normals");
+            require_polyline_vertices(vertices, "vertices");
+            tenuon::core::validate_num_threads(num_threads);
+            const std::size_t nt = targets.shape(0);
+            const std::size_t ns = vertices.shape(0);
+            if (normals.shape(0) != nt) {
+                throw nb::value_error("normals must have the same number of rows as targets");
+            }
+            const auto out_layout = require_2d_contiguous_layout(out, "out");
+            if (out.shape(0) != nt) {
+                throw nb::value_error("out rows must match targets");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, normals, "normals");
+            require_matching_backend(backend, vertices, "vertices");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, normals, "normals");
+            require_matching_dtype(dt, vertices, "vertices");
+            require_matching_dtype(dt, out, "out");
+
+            const nb::ndarray<nb::ro>* rd_ptr = nullptr;
+            if (ray_dir.has_value()) {
+                require_vec3_array(*ray_dir, "ray_dir");
+                if (ray_dir->shape(0) != ns) {
+                    throw nb::value_error("ray_dir must have shape (N_s, 3)");
+                }
+                require_matching_backend(backend, *ray_dir, "ray_dir");
+                require_matching_dtype(dt, *ray_dir, "ray_dir");
+                rd_ptr = &(*ray_dir);
+            }
+            const nb::ndarray<nb::ro>* sc_ptr = nullptr;
+            if (scale.has_value()) {
+                require_1d_len(*scale, ns, "scale");
+                require_matching_backend(backend, *scale, "scale");
+                require_matching_dtype(dt, *scale, "scale");
+                sc_ptr = &(*scale);
+            }
+            const nb::ndarray<nb::ro>* rc_ptr = nullptr;
+            if (rc2_arr.has_value()) {
+                require_1d_len(*rc2_arr, ns, "rc2_arr");
+                require_matching_backend(backend, *rc2_arr, "rc2_arr");
+                require_matching_dtype(dt, *rc2_arr, "rc2_arr");
+                rc_ptr = &(*rc2_arr);
+            }
+            const nb::ndarray<nb::ro>* col_ptr = nullptr;
+            if (col_index.has_value()) {
+                require_1d_len(*col_index, ns, "col_index");
+                require_matching_backend(backend, *col_index, "col_index");
+                if (!is_int32(col_index->dtype())) {
+                    throw nb::value_error("col_index must have dtype int32");
+                }
+                col_ptr = &(*col_index);
+            } else if (out.shape(1) != ns) {
+                throw nb::value_error("out cols must match vertices count when col_index is None");
+            }
+            const nb::ndarray<nb::ro>* sg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tr_ptr = nullptr;
+            validate_optional_group_arrays(
+                backend, dt, nt, ns, src_group, target_group, target_rc2, use_cross_group,
+                sg_ptr, tg_ptr, tr_ptr);
+
+            const auto reg = parse_regularization(regularization);
+            nb::gil_scoped_release release;
+            if (is_float64(dt)) {
+                dispatch_polyline_matrix_impl<double>(
+                    targets, normals, vertices, rd_ptr, sc_ptr, rc_ptr, rc2_scalar,
+                    sg_ptr, col_ptr, tg_ptr, tr_ptr, use_cross_group, out, out_layout,
+                    include_segments, include_rays, reg, backend, stream, num_threads);
+            } else if (is_float32(dt)) {
+                dispatch_polyline_matrix_impl<float>(
+                    targets, normals, vertices, rd_ptr, sc_ptr, rc_ptr, rc2_scalar,
+                    sg_ptr, col_ptr, tg_ptr, tr_ptr, use_cross_group, out, out_layout,
+                    include_segments, include_rays, reg, backend, stream, num_threads);
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("normals"),
+        nb::arg("vertices"),
+        nb::arg("ray_dir") = nb::none(),
+        nb::arg("scale") = nb::none(),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("src_group") = nb::none(),
+        nb::arg("col_index") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("use_cross_group") = false,
+        nb::arg("include_segments") = true,
+        nb::arg("include_rays") = true,
+        nb::arg("out"),
+        nb::arg("regularization") = "finite_scully",
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "biot_savart_open_polyline_tensor_into",
+        [](const nb::ndarray<nb::ro>& targets,
+           const nb::ndarray<nb::ro>& vertices,
+           const std::optional<nb::ndarray<nb::ro>>& ray_dir,
+           const std::optional<nb::ndarray<nb::ro>>& scale,
+           const std::optional<nb::ndarray<nb::ro>>& rc2_arr,
+           double rc2_scalar,
+           const std::optional<nb::ndarray<nb::ro>>& src_group,
+           const std::optional<nb::ndarray<nb::ro>>& target_group,
+           const std::optional<nb::ndarray<nb::ro>>& target_rc2,
+           bool use_cross_group,
+           bool include_segments,
+           bool include_rays,
+           const nb::ndarray<>& out,
+           const std::string& regularization,
+           const tenuon::core::Stream* stream,
+           int num_threads) {
+            require_vec3_array(targets, "targets");
+            require_polyline_vertices(vertices, "vertices");
+            require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            const std::size_t nt = targets.shape(0);
+            const std::size_t ns = vertices.shape(0);
+            if (out.ndim() != 3U || out.shape(0) != nt || out.shape(1) != ns || out.shape(2) != 3U) {
+                throw nb::value_error("out must have shape (N_t, N_s, 3)");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            const auto dt = targets.dtype();
+            require_matching_backend(backend, vertices, "vertices");
+            require_matching_backend(backend, out, "out");
+            require_matching_dtype(dt, vertices, "vertices");
+            require_matching_dtype(dt, out, "out");
+
+            const nb::ndarray<nb::ro>* rd_ptr = nullptr;
+            if (ray_dir.has_value()) {
+                require_vec3_array(*ray_dir, "ray_dir");
+                if (ray_dir->shape(0) != ns) {
+                    throw nb::value_error("ray_dir must have shape (N_s, 3)");
+                }
+                require_matching_backend(backend, *ray_dir, "ray_dir");
+                require_matching_dtype(dt, *ray_dir, "ray_dir");
+                rd_ptr = &(*ray_dir);
+            }
+            const nb::ndarray<nb::ro>* sc_ptr = nullptr;
+            if (scale.has_value()) {
+                require_1d_len(*scale, ns, "scale");
+                require_matching_backend(backend, *scale, "scale");
+                require_matching_dtype(dt, *scale, "scale");
+                sc_ptr = &(*scale);
+            }
+            const nb::ndarray<nb::ro>* rc_ptr = nullptr;
+            if (rc2_arr.has_value()) {
+                require_1d_len(*rc2_arr, ns, "rc2_arr");
+                require_matching_backend(backend, *rc2_arr, "rc2_arr");
+                require_matching_dtype(dt, *rc2_arr, "rc2_arr");
+                rc_ptr = &(*rc2_arr);
+            }
+            const nb::ndarray<nb::ro>* sg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tg_ptr = nullptr;
+            const nb::ndarray<nb::ro>* tr_ptr = nullptr;
+            validate_optional_group_arrays(
+                backend, dt, nt, ns, src_group, target_group, target_rc2, use_cross_group,
+                sg_ptr, tg_ptr, tr_ptr);
+
+            const auto reg = parse_regularization(regularization);
+            nb::gil_scoped_release release;
+            if (is_float64(dt)) {
+                dispatch_polyline_tensor_impl<double>(
+                    targets, vertices, rd_ptr, sc_ptr, rc_ptr, rc2_scalar,
+                    sg_ptr, tg_ptr, tr_ptr, use_cross_group, out,
+                    include_segments, include_rays, reg, backend, stream, num_threads);
+            } else if (is_float32(dt)) {
+                dispatch_polyline_tensor_impl<float>(
+                    targets, vertices, rd_ptr, sc_ptr, rc_ptr, rc2_scalar,
+                    sg_ptr, tg_ptr, tr_ptr, use_cross_group, out,
+                    include_segments, include_rays, reg, backend, stream, num_threads);
+            } else {
+                throw std::invalid_argument("Unsupported dtype; expected float32 or float64");
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("vertices"),
+        nb::arg("ray_dir") = nb::none(),
+        nb::arg("scale") = nb::none(),
+        nb::arg("rc2_arr") = nb::none(),
+        nb::arg("rc2_scalar") = 0.0,
+        nb::arg("src_group") = nb::none(),
+        nb::arg("target_group") = nb::none(),
+        nb::arg("target_rc2") = nb::none(),
+        nb::arg("use_cross_group") = false,
+        nb::arg("include_segments") = true,
+        nb::arg("include_rays") = true,
+        nb::arg("out"),
+        nb::arg("regularization") = "finite_scully",
         nb::arg("stream") = nullptr,
         nb::arg("num_threads") = 0);
 }

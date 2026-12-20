@@ -10,6 +10,8 @@
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon/ops/biot_savart.cuh"
+#include "tenuon/ops/biot_savart_avx2.hpp"
+#include "tenuon/ops/dispatch.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
     do {                                                                        \
@@ -265,6 +267,281 @@ void test_reduce_and_matrix_parity() {
     }
 }
 
+template <typename Real>
+void test_2d_proj_and_open_polyline() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+
+    constexpr Index kNt = 37;  // Non-multiple of 32 and 4.
+    constexpr Index kNs = 29;
+    std::mt19937 rng(909);
+    std::uniform_real_distribution<double> dist(-2.5, 2.5);
+    std::uniform_real_distribution<double> rc_dist(0.001, 0.05);
+
+    std::vector<Real> targets(kNt * 3), normals(kNt * 3);
+    std::vector<Real> sources2d(kNs * 3), strength(kNs), rc2_src(kNs), target_rc2(kNt);
+    std::vector<std::int32_t> src_group(kNs), target_group(kNt), col_index(kNs);
+    const Index n_cols = 11;
+
+    for (Index i = 0; i < kNt; ++i) {
+        targets[3 * i + 0] = static_cast<Real>(dist(rng));
+        targets[3 * i + 1] = static_cast<Real>(dist(rng));
+        targets[3 * i + 2] = static_cast<Real>(dist(rng));
+        const double nx = dist(rng), ny = dist(rng), nz = dist(rng);
+        const double inv = 1.0 / std::sqrt(nx * nx + ny * ny + nz * nz + 1e-12);
+        normals[3 * i + 0] = static_cast<Real>(nx * inv);
+        normals[3 * i + 1] = static_cast<Real>(ny * inv);
+        normals[3 * i + 2] = static_cast<Real>(nz * inv);
+        target_group[i] = static_cast<std::int32_t>(i % 3);
+        target_rc2[i] = static_cast<Real>(rc_dist(rng));
+    }
+    for (Index j = 0; j < kNs; ++j) {
+        sources2d[3 * j + 0] = static_cast<Real>(dist(rng));
+        sources2d[3 * j + 1] = static_cast<Real>(dist(rng));
+        sources2d[3 * j + 2] = static_cast<Real>(dist(rng));
+        strength[j] = static_cast<Real>(dist(rng));
+        rc2_src[j] = static_cast<Real>(rc_dist(rng));
+        src_group[j] = static_cast<std::int32_t>(j % 3);
+        col_index[j] = static_cast<std::int32_t>(j % n_cols);
+    }
+
+    const Vec3<Real> axis{Real(1), Real(0), Real(0)};
+    const TargetCoreView<Real> tc_cross{target_group.data(), target_rc2.data(), true};
+    const Line2DSourceView<Real> l2d{sources2d.data(), strength.data(), rc2_src.data(), Real(0), src_group.data(), kNs};
+
+    std::vector<Real> out_2d(kNt, Real(0));
+    biot_savart_2d_proj_cpu<Real>({targets.data(), normals.data(), kNt}, l2d, axis, tc_cross, out_2d.data(), 1);
+    const double inv_2pi = 2.0 * Math<double>::inv_4pi();
+    const double tol = std::is_same_v<Real, float> ? 1e-5 : 1e-13;
+    for (Index i = 0; i < kNt; ++i) {
+        double ref = 0.0;
+        for (Index j = 0; j < kNs; ++j) {
+            const double rx = static_cast<double>(targets[3 * i + 0]) - static_cast<double>(sources2d[3 * j + 0]);
+            const double ry = static_cast<double>(targets[3 * i + 1]) - static_cast<double>(sources2d[3 * j + 1]);
+            const double rz = static_cast<double>(targets[3 * i + 2]) - static_cast<double>(sources2d[3 * j + 2]);
+            const double vy = -rz;
+            const double vz = ry;
+            const double c2 = static_cast<double>(rc2_src[j]) +
+                ((target_group[i] != src_group[j]) ? static_cast<double>(target_rc2[i]) : 0.0);
+            const double denom = rx * rx + ry * ry + rz * rz + c2;
+            ref += (vy * static_cast<double>(normals[3 * i + 1]) + vz * static_cast<double>(normals[3 * i + 2])) *
+                (inv_2pi * static_cast<double>(strength[j]) / denom);
+        }
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(out_2d[i]) - ref) < tol * (1.0 + std::abs(ref)));
+    }
+
+    // Build 6-vertex polylines with zero-length end legs on alternating sources.
+    constexpr Index kNv = 6;
+    std::vector<Real> verts(static_cast<std::size_t>(kNs) * kNv * 3U);
+    std::vector<Real> ray_dir(kNs * 3);
+    for (Index j = 0; j < kNs; ++j) {
+        const std::size_t base = static_cast<std::size_t>(j) * kNv * 3U;
+        Vec3<Real> cur{static_cast<Real>(dist(rng)), static_cast<Real>(dist(rng)), static_cast<Real>(dist(rng))};
+        for (Index m = 0; m < kNv; ++m) {
+            if (m == 1 && (j % 2 == 0)) {
+                // Zero-length duplicate edge to verify graceful skip.
+            } else if (m > 0) {
+                cur.x += static_cast<Real>(0.25 + 0.1 * dist(rng));
+                cur.y += static_cast<Real>(0.15 * dist(rng));
+                cur.z += static_cast<Real>(0.1 * dist(rng));
+            }
+            verts[base + 3 * m + 0] = cur.x;
+            verts[base + 3 * m + 1] = cur.y;
+            verts[base + 3 * m + 2] = cur.z;
+        }
+        const double dx = 1.0, dy = 0.05 * dist(rng), dz = 0.05 * dist(rng);
+        const double inv = 1.0 / std::sqrt(dx * dx + dy * dy + dz * dz);
+        ray_dir[3 * j + 0] = static_cast<Real>(dx * inv);
+        ray_dir[3 * j + 1] = static_cast<Real>(dy * inv);
+        ray_dir[3 * j + 2] = static_cast<Real>(dz * inv);
+    }
+
+    const OpenPolylineView<Real> poly_eval{
+        verts.data(), kNv, ray_dir.data(), strength.data(), rc2_src.data(), Real(0),
+        src_group.data(), nullptr, kNs};
+    std::vector<Real> vel_poly(kNt * 3, Real(0));
+    biot_savart_open_polyline_eval_cpu<Real>(
+        {targets.data(), kNt}, poly_eval, tc_cross, {vel_poly.data(), kNt},
+        true, true, Regularization::FiniteScully, AccumulateMode::Auto, 1);
+
+    // Compare against explicit segment + ray summation.
+    for (Index i = 0; i < kNt; ++i) {
+        const Vec3<Real> xp{targets[3 * i + 0], targets[3 * i + 1], targets[3 * i + 2]};
+        Vec3<double> ref = Vec3<double>::zero();
+        for (Index j = 0; j < kNs; ++j) {
+            const Real rc2_eff = rc2_src[j] + ((target_group[i] != src_group[j]) ? target_rc2[i] : Real(0));
+            const std::size_t base = static_cast<std::size_t>(j) * kNv * 3U;
+            const Real w = strength[j] * Math<Real>::inv_4pi();
+            const RaySource<Real> r_start{
+                {verts[base], verts[base + 1], verts[base + 2], w},
+                {ray_dir[3 * j], ray_dir[3 * j + 1], ray_dir[3 * j + 2], rc2_eff}};
+            const std::size_t last = base + static_cast<std::size_t>(kNv - 1) * 3U;
+            const RaySource<Real> r_end{
+                {verts[last], verts[last + 1], verts[last + 2], w},
+                {ray_dir[3 * j], ray_dir[3 * j + 1], ray_dir[3 * j + 2], rc2_eff}};
+            auto add_v = [&](const Vec3<Real>& v) {
+                ref.x += static_cast<double>(v.x);
+                ref.y += static_cast<double>(v.y);
+                ref.z += static_cast<double>(v.z);
+            };
+            const auto vs = eval_biot_savart_ray<Real, Regularization::FiniteScully>(xp, r_start);
+            add_v({-vs.x, -vs.y, -vs.z});
+            for (Index m = 0; m < kNv - 1; ++m) {
+                const std::size_t o0 = base + static_cast<std::size_t>(m) * 3U;
+                const std::size_t o1 = o0 + 3U;
+                const SegmentSource<Real> seg{
+                    {verts[o0], verts[o0 + 1], verts[o0 + 2], w},
+                    {verts[o1], verts[o1 + 1], verts[o1 + 2], rc2_eff}};
+                add_v(eval_biot_savart_segment<Real, Regularization::FiniteScully>(xp, seg));
+            }
+            add_v(eval_biot_savart_ray<Real, Regularization::FiniteScully>(xp, r_end));
+        }
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(vel_poly[3 * i + 0]) - ref.x) < tol * (1.0 + std::abs(ref.x)));
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(vel_poly[3 * i + 1]) - ref.y) < tol * (1.0 + std::abs(ref.y)));
+        TENUON_TEST_CHECK(std::abs(static_cast<double>(vel_poly[3 * i + 2]) - ref.z) < tol * (1.0 + std::abs(ref.z)));
+    }
+
+    // Matrix with column scatter + scale + ColMajor vs tensor contraction.
+    std::vector<Real> tens(static_cast<std::size_t>(kNt) * kNs * 3U, Real(0));
+    const OpenPolylineView<Real> poly_tens{
+        verts.data(), kNv, ray_dir.data(), strength.data(), rc2_src.data(), Real(0),
+        src_group.data(), nullptr, kNs};
+    biot_savart_open_polyline_tensor_cpu<Real>(
+        {targets.data(), kNt}, poly_tens, tc_cross, tens.data(),
+        true, true, Regularization::FiniteScully, 1);
+
+    std::vector<Real> mat_col(static_cast<std::size_t>(kNt) * n_cols, Real(0));
+    const OpenPolylineView<Real> poly_mat{
+        verts.data(), kNv, ray_dir.data(), strength.data(), rc2_src.data(), Real(0),
+        src_group.data(), col_index.data(), kNs};
+    biot_savart_open_polyline_matrix_cpu<Real>(
+        {targets.data(), normals.data(), kNt}, poly_mat, tc_cross,
+        MatrixView<Real>::make(mat_col.data(), kNt, n_cols, Layout::ColMajor),
+        true, true, Regularization::FiniteScully, 1);
+
+    const auto mv = MatrixView<Real>::make(mat_col.data(), kNt, n_cols, Layout::ColMajor);
+    for (Index i = 0; i < kNt; ++i) {
+        std::vector<double> ref_row(static_cast<std::size_t>(n_cols), 0.0);
+        for (Index j = 0; j < kNs; ++j) {
+            const std::size_t toff = (static_cast<std::size_t>(i) * kNs + j) * 3U;
+            const double vn =
+                static_cast<double>(tens[toff + 0]) * static_cast<double>(normals[3 * i + 0]) +
+                static_cast<double>(tens[toff + 1]) * static_cast<double>(normals[3 * i + 1]) +
+                static_cast<double>(tens[toff + 2]) * static_cast<double>(normals[3 * i + 2]);
+            ref_row[static_cast<std::size_t>(col_index[j])] += vn;
+        }
+        for (Index c = 0; c < n_cols; ++c) {
+            TENUON_TEST_CHECK(
+                std::abs(static_cast<double>(mv.at(i, c)) - ref_row[static_cast<std::size_t>(c)]) <
+                tol * (1.0 + std::abs(ref_row[static_cast<std::size_t>(c)])));
+        }
+    }
+
+    // Explicit AVX2 vs scalar parity for double precision.
+    if constexpr (std::is_same_v<Real, double>) {
+        if (cpu_avx2_enabled()) {
+            std::vector<double> avx_2d(kNt, 0.0);
+            std::vector<double> avx_eval(kNt * 3, 0.0);
+            std::vector<double> avx_mat(static_cast<std::size_t>(kNt) * n_cols, 0.0);
+            std::vector<double> avx_tens(static_cast<std::size_t>(kNt) * kNs * 3U, 0.0);
+
+            tenuon::ops::detail::biot_savart_2d_proj_cpu_avx2(
+                {targets.data(), normals.data(), kNt}, l2d, axis, tc_cross, avx_2d.data(), 1);
+            tenuon::ops::detail::biot_savart_open_polyline_eval_cpu_avx2(
+                {targets.data(), kNt}, poly_eval, tc_cross, {avx_eval.data(), kNt}, true, true, 1);
+            tenuon::ops::detail::biot_savart_open_polyline_matrix_cpu_avx2(
+                {targets.data(), normals.data(), kNt}, poly_mat, tc_cross,
+                MatrixView<double>::make(avx_mat.data(), kNt, n_cols, Layout::ColMajor), true, true, 1);
+            tenuon::ops::detail::biot_savart_open_polyline_tensor_cpu_avx2(
+                {targets.data(), kNt}, poly_tens, tc_cross, avx_tens.data(), true, true, 1);
+
+            for (Index i = 0; i < kNt; ++i) {
+                TENUON_TEST_CHECK(std::abs(avx_2d[i] - out_2d[i]) < 1e-13 * (1.0 + std::abs(out_2d[i])));
+            }
+            for (std::size_t k = 0; k < avx_eval.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(avx_eval[k] - vel_poly[k]) < 1e-13 * (1.0 + std::abs(vel_poly[k])));
+            }
+            for (std::size_t k = 0; k < avx_mat.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(avx_mat[k] - mat_col[k]) < 1e-13 * (1.0 + std::abs(mat_col[k])));
+            }
+            for (std::size_t k = 0; k < avx_tens.size(); ++k) {
+                TENUON_TEST_CHECK(std::abs(avx_tens[k] - tens[k]) < 1e-13 * (1.0 + std::abs(tens[k])));
+            }
+        }
+    }
+
+    if (has_cuda_backend()) {
+        Stream gpu_st(Backend::Cuda);
+        DeviceBuffer<Real> d_t(targets.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_n(normals.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_s2d(sources2d.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_g(strength.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_rc2(rc2_src.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_trc2(target_rc2.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<std::int32_t> d_sg(src_group.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<std::int32_t> d_tg(target_group.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<std::int32_t> d_col(col_index.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_verts(verts.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_rdir(ray_dir.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_out2d(kNt, gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_oute(kNt * 3, gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_outm(mat_col.size(), gpu_st, Backend::Cuda);
+        DeviceBuffer<Real> d_outt(tens.size(), gpu_st, Backend::Cuda);
+
+        d_t.copy_from_host(targets.data(), targets.size(), gpu_st);
+        d_n.copy_from_host(normals.data(), normals.size(), gpu_st);
+        d_s2d.copy_from_host(sources2d.data(), sources2d.size(), gpu_st);
+        d_g.copy_from_host(strength.data(), strength.size(), gpu_st);
+        d_rc2.copy_from_host(rc2_src.data(), rc2_src.size(), gpu_st);
+        d_trc2.copy_from_host(target_rc2.data(), target_rc2.size(), gpu_st);
+        d_sg.copy_from_host(src_group.data(), src_group.size(), gpu_st);
+        d_tg.copy_from_host(target_group.data(), target_group.size(), gpu_st);
+        d_col.copy_from_host(col_index.data(), col_index.size(), gpu_st);
+        d_verts.copy_from_host(verts.data(), verts.size(), gpu_st);
+        d_rdir.copy_from_host(ray_dir.data(), ray_dir.size(), gpu_st);
+
+#if TENUON_CUDA_ENABLED
+        const TargetCoreView<Real> d_tc{d_tg.data(), d_trc2.data(), true};
+        biot_savart_2d_proj_cuda<Real>(
+            {d_t.data(), d_n.data(), kNt},
+            {d_s2d.data(), d_g.data(), d_rc2.data(), Real(0), d_sg.data(), kNs},
+            axis, d_tc, d_out2d.data(), gpu_st);
+        biot_savart_open_polyline_eval_cuda<Real>(
+            {d_t.data(), kNt},
+            {d_verts.data(), kNv, d_rdir.data(), d_g.data(), d_rc2.data(), Real(0), d_sg.data(), nullptr, kNs},
+            d_tc, {d_oute.data(), kNt}, true, true, Regularization::FiniteScully, gpu_st);
+        biot_savart_open_polyline_matrix_cuda<Real>(
+            {d_t.data(), d_n.data(), kNt},
+            {d_verts.data(), kNv, d_rdir.data(), d_g.data(), d_rc2.data(), Real(0), d_sg.data(), d_col.data(), kNs},
+            d_tc, MatrixView<Real>::make(d_outm.data(), kNt, n_cols, Layout::ColMajor),
+            true, true, Regularization::FiniteScully, gpu_st);
+        biot_savart_open_polyline_tensor_cuda<Real>(
+            {d_t.data(), kNt},
+            {d_verts.data(), kNv, d_rdir.data(), d_g.data(), d_rc2.data(), Real(0), d_sg.data(), nullptr, kNs},
+            d_tc, d_outt.data(), true, true, Regularization::FiniteScully, gpu_st);
+#endif
+        std::vector<Real> g2d(kNt), ge(kNt * 3), gm(mat_col.size()), gt(tens.size());
+        d_out2d.copy_to_host(g2d.data(), g2d.size(), gpu_st);
+        d_oute.copy_to_host(ge.data(), ge.size(), gpu_st);
+        d_outm.copy_to_host(gm.data(), gm.size(), gpu_st);
+        d_outt.copy_to_host(gt.data(), gt.size(), gpu_st);
+        gpu_st.synchronize();
+
+        for (Index i = 0; i < kNt; ++i) {
+            TENUON_TEST_CHECK(std::abs(static_cast<double>(g2d[i] - out_2d[i])) < tol * (1.0 + std::abs(static_cast<double>(out_2d[i]))));
+        }
+        for (std::size_t k = 0; k < ge.size(); ++k) {
+            TENUON_TEST_CHECK(std::abs(static_cast<double>(ge[k] - vel_poly[k])) < tol * (1.0 + std::abs(static_cast<double>(vel_poly[k]))));
+        }
+        for (std::size_t k = 0; k < gm.size(); ++k) {
+            TENUON_TEST_CHECK(std::abs(static_cast<double>(gm[k] - mat_col[k])) < tol * (1.0 + std::abs(static_cast<double>(mat_col[k]))));
+        }
+        for (std::size_t k = 0; k < gt.size(); ++k) {
+            TENUON_TEST_CHECK(std::abs(static_cast<double>(gt[k] - tens[k])) < tol * (1.0 + std::abs(static_cast<double>(tens[k]))));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -272,6 +549,8 @@ int main() {
     test_midpoint_and_ray_limits<double>();
     test_reduce_and_matrix_parity<float>();
     test_reduce_and_matrix_parity<double>();
+    test_2d_proj_and_open_polyline<float>();
+    test_2d_proj_and_open_polyline<double>();
     std::cout << "test_biot_savart: passed\n";
     return 0;
 }

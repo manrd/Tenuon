@@ -87,14 +87,32 @@ set(TENUON_DENSE_LU_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dense_lu.cu")
 
 set(TENUON_OPS_CPU_SOURCES
     src/ops/dispatch_cpu.cpp
+    src/ops/biot_savart_avx2.cpp
 )
 if(NOT TENUON_CUDA_ACTIVE)
     tenuon_configure_cu_source("${TENUON_DENSE_LU_SRC}")
     list(APPEND TENUON_OPS_CPU_SOURCES src/ops/dense_lu.cu)
 endif()
 
+set(TENUON_ENABLE_AVX2_DISPATCH OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
+    set(TENUON_ENABLE_AVX2_DISPATCH ON)
+    if(MSVC)
+        set_source_files_properties(src/ops/biot_savart_avx2.cpp PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2"
+        )
+    else()
+        set_source_files_properties(src/ops/biot_savart_avx2.cpp PROPERTIES
+            COMPILE_OPTIONS "-mavx2;-ffp-contract=off"
+        )
+    endif()
+endif()
+
 add_library(tenuon_ops_cpu STATIC ${TENUON_OPS_CPU_SOURCES})
 target_link_libraries(tenuon_ops_cpu PUBLIC tenuon_core)
+target_compile_definitions(tenuon_ops_cpu PRIVATE
+    TENUON_HAVE_AVX2_DISPATCH=$<BOOL:${TENUON_ENABLE_AVX2_DISPATCH}>
+)
 tenuon_apply_cxx_flags(tenuon_ops_cpu)
 set_target_properties(tenuon_ops_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
