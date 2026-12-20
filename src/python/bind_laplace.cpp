@@ -183,7 +183,8 @@ void dispatch_laplace_matrices_impl(
             t_view, p_view, plane_limit, far_field_ratio, far_mode, m_d, m_s, num_threads);
     } else {
 #if TENUON_GPU_ENABLED
-        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "laplace_polygon_matrices");
+        const auto& st = resolve_gpu_stream_for_py(
+            stream_ptr, geom.backend, "laplace_polygon_matrices");
         tenuon::ops::launch_laplace_polygon_matrices_cuda<OutReal>(
             t_view, p_view, plane_limit, far_field_ratio, far_mode, m_d, m_s, st);
 #else
@@ -232,7 +233,8 @@ void dispatch_laplace_pair_system_impl(
             plane_limit, far_field_ratio, far_mode, m_d, rhs_ptr, num_threads);
     } else {
 #if TENUON_GPU_ENABLED
-        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "laplace_polygon_pair_system");
+        const auto& st = resolve_gpu_stream_for_py(
+            stream_ptr, geom_a.backend, "laplace_polygon_pair_system");
         tenuon::ops::launch_laplace_polygon_pair_system_cuda<OutReal>(
             t_view, pa_view, pb_view, pair_scale, sig_ptr, n_cols,
             plane_limit, far_field_ratio, far_mode, m_d, rhs_ptr, st);
