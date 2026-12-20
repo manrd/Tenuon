@@ -29,6 +29,7 @@
 
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/math_types.hpp"
+#include "tenuon/core/scratch_arena.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon/core/views.hpp"
 #include "tenuon/interact/tiled_assemble.cuh"
@@ -1577,6 +1578,303 @@ __global__ void biot_savart_open_polyline_tensor_kernel(
     }
 }
 
+/// Grid size of a flat pair kernel: enough blocks for every pair, capped at a
+/// few waves of resident blocks (the kernels use a grid-stride loop).
+inline int open_polyline_flat_grid(std::int64_t total, int block_size) {
+    const std::int64_t want = (total + block_size - 1) / block_size;
+    const std::int64_t cap =
+        static_cast<std::int64_t>(tenuon::core::current_device_sm_count()) * 32;
+    return static_cast<int>(want < cap ? want : cap);
+}
+
+/// Flat tensor kernel: one thread per (target, polyline) pair. The polyline
+/// index runs fastest, so a warp writes 96 contiguous output values.
+template <typename Real, Regularization Reg, int BLOCK_SIZE>
+__global__ void biot_savart_open_polyline_tensor_flat_kernel(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out,
+    bool include_segments,
+    bool include_rays) {
+    const std::int64_t ns = sources.size;
+    const std::int64_t total = static_cast<std::int64_t>(targets.size) * ns;
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        const auto i = static_cast<tenuon::core::Index>(idx / ns);
+        const auto j = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(i) * ns);
+        const Real rc2_eff = effective_rc2_any(
+            load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+            i, j, sources.src_group, sources.src_group_i64, target_core);
+        const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+        const auto v = eval_biot_savart_open_polyline_view<Real, Reg>(
+            targets.load(i), sources, j, ray_d, rc2_eff, include_segments, include_rays) *
+            load_source_weight(sources.weight, j);
+        const std::size_t off = static_cast<std::size_t>(idx) * 3U;
+        out[off] = v.x;
+        out[off + 1U] = v.y;
+        out[off + 2U] = v.z;
+    }
+}
+
+/// Flat matrix kernel without column scatter: one thread per entry, with the
+/// index order chosen so that neighbouring threads write neighbouring memory.
+template <typename Real, Regularization Reg, int BLOCK_SIZE>
+__global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_matrix_flat_kernel(
+    OrientedTargetView<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::MatrixView<Real> out,
+    bool include_segments,
+    bool include_rays) {
+    const std::int64_t nt = targets.size;
+    const std::int64_t ns = sources.size;
+    const std::int64_t total = nt * ns;
+    const bool col_major = (out.layout == tenuon::core::Layout::ColMajor);
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        tenuon::core::Index i = 0;
+        tenuon::core::Index j = 0;
+        if (col_major) {
+            j = static_cast<tenuon::core::Index>(idx / nt);
+            i = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(j) * nt);
+        } else {
+            i = static_cast<tenuon::core::Index>(idx / ns);
+            j = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(i) * ns);
+        }
+        const auto tgt = targets.load(i);
+        const Real rc2_eff = effective_rc2_any(
+            load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+            i, j, sources.src_group, sources.src_group_i64, target_core);
+        const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+        const auto v = eval_biot_savart_open_polyline_view<Real, Reg>(
+            tgt.pos, sources, j, ray_d, rc2_eff, include_segments, include_rays);
+        out.at(i, j) = load_source_weight(sources.weight, j) * tenuon::core::dot(v, tgt.normal);
+    }
+}
+
+/// Count the sources of every output column (integer counts, so the result
+/// does not depend on the order of the atomic operations).
+template <typename Real>
+__global__ void open_polyline_column_count_kernel(
+    OpenPolylineView<Real> sources,
+    tenuon::core::Index n_cols,
+    std::int32_t* TENUON_RESTRICT counts) {
+    for (tenuon::core::Index j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+         j < sources.size;
+         j += static_cast<tenuon::core::Index>(gridDim.x * blockDim.x)) {
+        const tenuon::core::Index c = sources.load_col_index(j);
+        if (c >= 0 && c < n_cols) {
+            atomicAdd(&counts[c], 1);
+        }
+    }
+}
+
+/// Build the column-to-source lists (compressed sparse columns) in one block.
+/// First an exclusive scan of the counts gives the list offsets. Then one
+/// warp places the sources in ascending source order inside every list, so
+/// the later sums run in the same order as the CPU reference.
+/// Reference: G. E. Blelloch, "Prefix sums and their applications", CMU-CS-90-190, 1990.
+template <typename Real, int BLOCK_SIZE>
+__global__ void __launch_bounds__(BLOCK_SIZE) open_polyline_column_lists_kernel(
+    OpenPolylineView<Real> sources,
+    tenuon::core::Index n_cols,
+    std::int32_t* TENUON_RESTRICT counts_then_cursor,
+    std::int32_t* TENUON_RESTRICT col_ptr,
+    std::int32_t* TENUON_RESTRICT col_src) {
+    __shared__ std::int32_t sh_scan[BLOCK_SIZE];
+    __shared__ std::int32_t sh_carry;
+    const int t = static_cast<int>(threadIdx.x);
+    if (t == 0) {
+        sh_carry = 0;
+    }
+    __syncthreads();
+    for (tenuon::core::Index base = 0; base < n_cols; base += BLOCK_SIZE) {
+        const tenuon::core::Index c = base + t;
+        const std::int32_t v = (c < n_cols) ? counts_then_cursor[c] : 0;
+        sh_scan[t] = v;
+        __syncthreads();
+        for (int off = 1; off < BLOCK_SIZE; off <<= 1) {
+            const std::int32_t add = (t >= off) ? sh_scan[t - off] : 0;
+            __syncthreads();
+            sh_scan[t] += add;
+            __syncthreads();
+        }
+        const std::int32_t excl = sh_carry + sh_scan[t] - v;
+        if (c < n_cols) {
+            col_ptr[c] = excl;
+            counts_then_cursor[c] = excl;
+        }
+        __syncthreads();
+        if (t == BLOCK_SIZE - 1) {
+            sh_carry += sh_scan[t];
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        col_ptr[n_cols] = sh_carry;
+    }
+    __syncthreads();
+#if defined(__HIP_DEVICE_COMPILE__)
+    if (t == 0) {
+        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
+            const tenuon::core::Index c = sources.load_col_index(j);
+            if (c >= 0 && c < n_cols) {
+                col_src[counts_then_cursor[c]++] = static_cast<std::int32_t>(j);
+            }
+        }
+    }
+#else
+    if (t < 32) {
+        const unsigned lane = static_cast<unsigned>(t);
+        const unsigned lt_mask = (1U << lane) - 1U;
+        for (tenuon::core::Index base = 0; base < sources.size; base += 32) {
+            const tenuon::core::Index j = base + static_cast<tenuon::core::Index>(lane);
+            tenuon::core::Index c = -1;
+            if (j < sources.size) {
+                c = sources.load_col_index(j);
+                if (c < 0 || c >= n_cols) {
+                    c = -1;
+                }
+            }
+            const unsigned peers = __match_any_sync(0xffffffffU, static_cast<long long>(c));
+            const int leader = __ffs(static_cast<int>(peers)) - 1;
+            std::int32_t start = 0;
+            if (c >= 0 && static_cast<int>(lane) == leader) {
+                start = counts_then_cursor[c];
+                counts_then_cursor[c] = start + __popc(peers);
+            }
+            start = __shfl_sync(0xffffffffU, start, leader);
+            if (c >= 0) {
+                col_src[start + __popc(peers & lt_mask)] = static_cast<std::int32_t>(j);
+            }
+            __syncwarp();
+        }
+    }
+#endif
+}
+
+/// Scattered matrix kernel: one thread per output entry (i, c). The thread
+/// sums the sources of column c in ascending source order, so the result is
+/// deterministic and follows the summation order of the CPU reference.
+template <typename Real, Regularization Reg, int BLOCK_SIZE>
+__global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_matrix_scatter_kernel(
+    OrientedTargetView<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::MatrixView<Real> out,
+    const std::int32_t* TENUON_RESTRICT col_ptr,
+    const std::int32_t* TENUON_RESTRICT col_src,
+    bool include_segments,
+    bool include_rays) {
+    const std::int64_t nt = targets.size;
+    const std::int64_t nc = out.cols;
+    const std::int64_t total = nt * nc;
+    const bool col_major = (out.layout == tenuon::core::Layout::ColMajor);
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        tenuon::core::Index i = 0;
+        tenuon::core::Index c = 0;
+        if (col_major) {
+            c = static_cast<tenuon::core::Index>(idx / nt);
+            i = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(c) * nt);
+        } else {
+            i = static_cast<tenuon::core::Index>(idx / nc);
+            c = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(i) * nc);
+        }
+        const auto tgt = targets.load(i);
+        Real acc = Real(0);
+        const std::int32_t k_end = col_ptr[c + 1];
+        for (std::int32_t k = col_ptr[c]; k < k_end; ++k) {
+            const auto j = static_cast<tenuon::core::Index>(col_src[k]);
+            const Real rc2_eff = effective_rc2_any(
+                load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                i, j, sources.src_group, sources.src_group_i64, target_core);
+            const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+            const auto v = eval_biot_savart_open_polyline_view<Real, Reg>(
+                tgt.pos, sources, j, ray_d, rc2_eff, include_segments, include_rays);
+            acc += load_source_weight(sources.weight, j) * tenuon::core::dot(v, tgt.normal);
+        }
+        out.at(i, c) = acc;
+    }
+}
+
+/// Source-split eval kernel: one warp per target, the 32 lanes share the
+/// source range. The lane partial sums are combined in lane order, so the
+/// result is deterministic and repeatable.
+template <typename Real, Regularization Reg, bool UseCompensated, bool UseFp64, int BLOCK_SIZE>
+__global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_eval_split_kernel(
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    TargetCoreView<Real> target_core,
+    tenuon::core::Vec3AoS<Real> out,
+    bool include_segments,
+    bool include_rays) {
+    using AccT = std::conditional_t<UseFp64, double, Real>;
+    constexpr int kWarps = BLOCK_SIZE / 32;
+    __shared__ AccT sh_sum[kWarps][32][3];
+    __shared__ AccT sh_comp[kWarps][32][3];
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const tenuon::core::Index i = static_cast<tenuon::core::Index>(blockIdx.x) * kWarps + warp;
+    const bool valid = (i < targets.size);
+
+    tenuon::core::Vec3<AccT> sum = tenuon::core::Vec3<AccT>::zero();
+    tenuon::core::Vec3<AccT> comp = tenuon::core::Vec3<AccT>::zero();
+    if (valid) {
+        const auto xp = targets.load(i);
+        for (tenuon::core::Index j = lane; j < sources.size; j += 32) {
+            const Real rc2_eff = effective_rc2_any(
+                load_source_rc2(sources.rc2_src, sources.scalar_rc2, j),
+                i, j, sources.src_group, sources.src_group_i64, target_core);
+            const auto ray_d = load_ray_dir(sources.ray_dir, j, include_rays);
+            const auto v = eval_biot_savart_open_polyline_view<Real, Reg>(
+                xp, sources, j, ray_d, rc2_eff, include_segments, include_rays) *
+                load_source_weight(sources.weight, j);
+            if constexpr (UseCompensated) {
+                NeumaierVec3<AccT>::add_scalar(sum.x, comp.x, static_cast<AccT>(v.x));
+                NeumaierVec3<AccT>::add_scalar(sum.y, comp.y, static_cast<AccT>(v.y));
+                NeumaierVec3<AccT>::add_scalar(sum.z, comp.z, static_cast<AccT>(v.z));
+            } else {
+                sum.x += static_cast<AccT>(v.x);
+                sum.y += static_cast<AccT>(v.y);
+                sum.z += static_cast<AccT>(v.z);
+            }
+        }
+    }
+    sh_sum[warp][lane][0] = sum.x;
+    sh_sum[warp][lane][1] = sum.y;
+    sh_sum[warp][lane][2] = sum.z;
+    sh_comp[warp][lane][0] = comp.x;
+    sh_comp[warp][lane][1] = comp.y;
+    sh_comp[warp][lane][2] = comp.z;
+    __syncwarp();
+    if (valid && lane < 3) {
+        AccT s = sh_sum[warp][0][lane];
+        AccT c = sh_comp[warp][0][lane];
+        for (int q = 1; q < 32; ++q) {
+            if constexpr (UseCompensated) {
+                NeumaierVec3<AccT>::add_scalar(s, c, sh_sum[warp][q][lane]);
+                c += sh_comp[warp][q][lane];
+            } else {
+                s += sh_sum[warp][q][lane];
+            }
+        }
+        const AccT r = UseCompensated ? (s + c) : s;
+        Real* dst = out.ptr + static_cast<std::size_t>(i) * 3U + static_cast<std::size_t>(lane);
+        *dst = static_cast<Real>(r);
+    }
+}
+
+/// Target count below which the source-split eval kernel is used, per multiprocessor.
+inline constexpr std::int64_t kOpenPolylineSplitTargetsPerSm = 512;
+
 }  // namespace detail
 
 template <typename Real>
@@ -1618,8 +1916,24 @@ void biot_savart_open_polyline_eval_cuda(
     constexpr int kBlock = 128;
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
+    const bool use_split = static_cast<std::int64_t>(targets.size) <
+        detail::kOpenPolylineSplitTargetsPerSm * tenuon::core::current_device_sm_count();
+    constexpr int kSplitWarps = kBlock / 32;
+    const int split_grid = static_cast<int>((targets.size + kSplitWarps - 1) / kSplitWarps);
     auto run = [&](auto reg_tag) {
         constexpr Regularization R = decltype(reg_tag)::value;
+        if (use_split) {
+            if (use_fp64) {
+                detail::biot_savart_open_polyline_eval_split_kernel<Real, R, false, true, kBlock>
+                    <<<split_grid, kBlock, 0, stream.native_handle()>>>(
+                        targets, sources, target_core, out, include_segments, include_rays);
+            } else {
+                detail::biot_savart_open_polyline_eval_split_kernel<Real, R, true, false, kBlock>
+                    <<<split_grid, kBlock, 0, stream.native_handle()>>>(
+                        targets, sources, target_core, out, include_segments, include_rays);
+            }
+            return;
+        }
         if (use_fp64) {
             detail::biot_savart_open_polyline_eval_kernel<Real, R, false, true>
                 <<<grid, kBlock, 0, stream.native_handle()>>>(
@@ -1662,26 +1976,80 @@ void biot_savart_open_polyline_matrix_cuda(
     if (!sources.has_col_index() && out.cols != sources.size) {
         throw std::invalid_argument("out.cols must match sources.size when col_index is null");
     }
-    if (targets.size <= 0) {
+    if (targets.size <= 0 || out.cols <= 0) {
         return;
     }
     constexpr int kBlock = 128;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    if (!sources.has_col_index()) {
+        if (sources.size <= 0) {
+            return;
+        }
+        const int grid = detail::open_polyline_flat_grid(
+            static_cast<std::int64_t>(targets.size) * sources.size, kBlock);
+        auto run_flat = [&](auto reg_tag) {
+            constexpr Regularization R = decltype(reg_tag)::value;
+            detail::biot_savart_open_polyline_matrix_flat_kernel<Real, R, kBlock>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, sources, target_core, out, include_segments, include_rays);
+        };
+        switch (reg) {
+            case Regularization::FiniteScully:
+                run_flat(std::integral_constant<Regularization, Regularization::FiniteScully>{});
+                break;
+            case Regularization::Algebraic:
+                run_flat(std::integral_constant<Regularization, Regularization::Algebraic>{});
+                break;
+            case Regularization::Cutoff:
+                run_flat(std::integral_constant<Regularization, Regularization::Cutoff>{});
+                break;
+        }
+        TENUON_GPU_CHECK(cudaGetLastError());
+        return;
+    }
+    // Column scatter: build the column-to-source lists, then give one thread
+    // to each output entry. Every column sums its sources in ascending order.
+    if (sources.size > static_cast<tenuon::core::Index>(INT32_MAX - 1) ||
+        out.cols > static_cast<tenuon::core::Index>(INT32_MAX - 1)) {
+        throw std::invalid_argument("open polyline matrix: too many sources or columns for column lists");
+    }
+    const tenuon::core::ScratchArena arena(stream.backend());
+    auto cursor = arena.allocate<std::int32_t>(static_cast<std::size_t>(out.cols), stream);
+    auto col_ptr = arena.allocate<std::int32_t>(static_cast<std::size_t>(out.cols) + 1U, stream);
+    auto col_src = arena.allocate<std::int32_t>(
+        static_cast<std::size_t>(sources.size > 0 ? sources.size : 1), stream);
+    TENUON_GPU_CHECK(cudaMemsetAsync(
+        cursor.data(), 0, static_cast<std::size_t>(out.cols) * sizeof(std::int32_t),
+        stream.native_handle()));
+    if (sources.size > 0) {
+        const int count_grid = static_cast<int>(
+            (sources.size + kBlock - 1) / kBlock < 1024 ? (sources.size + kBlock - 1) / kBlock : 1024);
+        detail::open_polyline_column_count_kernel<Real>
+            <<<count_grid, kBlock, 0, stream.native_handle()>>>(sources, out.cols, cursor.data());
+        TENUON_GPU_CHECK(cudaGetLastError());
+    }
+    constexpr int kListBlock = 1024;
+    detail::open_polyline_column_lists_kernel<Real, kListBlock>
+        <<<1, kListBlock, 0, stream.native_handle()>>>(
+            sources, out.cols, cursor.data(), col_ptr.data(), col_src.data());
+    TENUON_GPU_CHECK(cudaGetLastError());
+    const int grid = detail::open_polyline_flat_grid(
+        static_cast<std::int64_t>(targets.size) * out.cols, kBlock);
+    auto run_scatter = [&](auto reg_tag) {
+        constexpr Regularization R = decltype(reg_tag)::value;
+        detail::biot_savart_open_polyline_matrix_scatter_kernel<Real, R, kBlock>
+            <<<grid, kBlock, 0, stream.native_handle()>>>(
+                targets, sources, target_core, out, col_ptr.data(), col_src.data(),
+                include_segments, include_rays);
+    };
     switch (reg) {
         case Regularization::FiniteScully:
-            detail::biot_savart_open_polyline_matrix_kernel<Real, Regularization::FiniteScully>
-                <<<grid, kBlock, 0, stream.native_handle()>>>(
-                    targets, sources, target_core, out, include_segments, include_rays);
+            run_scatter(std::integral_constant<Regularization, Regularization::FiniteScully>{});
             break;
         case Regularization::Algebraic:
-            detail::biot_savart_open_polyline_matrix_kernel<Real, Regularization::Algebraic>
-                <<<grid, kBlock, 0, stream.native_handle()>>>(
-                    targets, sources, target_core, out, include_segments, include_rays);
+            run_scatter(std::integral_constant<Regularization, Regularization::Algebraic>{});
             break;
         case Regularization::Cutoff:
-            detail::biot_savart_open_polyline_matrix_kernel<Real, Regularization::Cutoff>
-                <<<grid, kBlock, 0, stream.native_handle()>>>(
-                    targets, sources, target_core, out, include_segments, include_rays);
+            run_scatter(std::integral_constant<Regularization, Regularization::Cutoff>{});
             break;
     }
     TENUON_GPU_CHECK(cudaGetLastError());
@@ -1703,22 +2071,23 @@ void biot_savart_open_polyline_tensor_cuda(
         return;
     }
     constexpr int kBlock = 128;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    const int grid = detail::open_polyline_flat_grid(
+        static_cast<std::int64_t>(targets.size) * sources.size, kBlock);
+    auto run_flat = [&](auto reg_tag) {
+        constexpr Regularization R = decltype(reg_tag)::value;
+        detail::biot_savart_open_polyline_tensor_flat_kernel<Real, R, kBlock>
+            <<<grid, kBlock, 0, stream.native_handle()>>>(
+                targets, sources, target_core, out, include_segments, include_rays);
+    };
     switch (reg) {
         case Regularization::FiniteScully:
-            detail::biot_savart_open_polyline_tensor_kernel<Real, Regularization::FiniteScully>
-                <<<grid, kBlock, 0, stream.native_handle()>>>(
-                    targets, sources, target_core, out, include_segments, include_rays);
+            run_flat(std::integral_constant<Regularization, Regularization::FiniteScully>{});
             break;
         case Regularization::Algebraic:
-            detail::biot_savart_open_polyline_tensor_kernel<Real, Regularization::Algebraic>
-                <<<grid, kBlock, 0, stream.native_handle()>>>(
-                    targets, sources, target_core, out, include_segments, include_rays);
+            run_flat(std::integral_constant<Regularization, Regularization::Algebraic>{});
             break;
         case Regularization::Cutoff:
-            detail::biot_savart_open_polyline_tensor_kernel<Real, Regularization::Cutoff>
-                <<<grid, kBlock, 0, stream.native_handle()>>>(
-                    targets, sources, target_core, out, include_segments, include_rays);
+            run_flat(std::integral_constant<Regularization, Regularization::Cutoff>{});
             break;
     }
     TENUON_GPU_CHECK(cudaGetLastError());
