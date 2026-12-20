@@ -744,12 +744,22 @@ TENUON_HD void eval_masked_vjp_row(
                 v = v + eval_seg_scully_vjp(p, a, b, rc2, floor, u, gP, ga, gb, grc2);
             }
             if (edge != sources.load_edge_a(j)) {
-                v = v + eval_seg_scully_vjp(
-                    p, ak, a, rc2, floor, u, gP, is_node ? gak : gat, ga, grc2);
+                auto g_la_a = Vec3<Real>::zero();
+                v = v + eval_seg_scully_vjp(p, ak, a, rc2, floor, u, gP, g_la_a, ga, grc2);
+                if (is_node) {
+                    gak = gak + g_la_a;
+                } else {
+                    gat = gat + g_la_a;
+                }
             }
             if (edge != sources.load_edge_b(j)) {
-                v = v + eval_seg_scully_vjp(
-                    p, b, bk, rc2, floor, u, gP, gb, is_node ? gbk : gbt, grc2);
+                auto g_lb_b = Vec3<Real>::zero();
+                v = v + eval_seg_scully_vjp(p, b, bk, rc2, floor, u, gP, gb, g_lb_b, grc2);
+                if (is_node) {
+                    gbk = gbk + g_lb_b;
+                } else {
+                    gbt = gbt + g_lb_b;
+                }
             }
             if (is_node) {
                 if (edge != sources.load_edge_ka(j)) {
@@ -868,12 +878,28 @@ TENUON_HD void eval_masked_vjp_row(
             eval_seg_scully_vjp(
                 p, a, b, rc2, floor, (own != sources.load_id(j)) ? u : zero3,
                 gP, ga, gb, grc2);
-            eval_seg_scully_vjp(
-                p, ak, a, rc2, floor, (edge != sources.load_edge_a(j)) ? u_side : zero3,
-                gP, is_node ? gak : gat, ga, grc2);
-            eval_seg_scully_vjp(
-                p, b, bk, rc2, floor, (edge != sources.load_edge_b(j)) ? u_side : zero3,
-                gP, gb, is_node ? gbk : gbt, grc2);
+            {
+                auto g_la_a = Vec3<Real>::zero();
+                eval_seg_scully_vjp(
+                    p, ak, a, rc2, floor, (edge != sources.load_edge_a(j)) ? u_side : zero3,
+                    gP, g_la_a, ga, grc2);
+                if (is_node) {
+                    gak = gak + g_la_a;
+                } else {
+                    gat = gat + g_la_a;
+                }
+            }
+            {
+                auto g_lb_b = Vec3<Real>::zero();
+                eval_seg_scully_vjp(
+                    p, b, bk, rc2, floor, (edge != sources.load_edge_b(j)) ? u_side : zero3,
+                    gP, gb, g_lb_b, grc2);
+                if (is_node) {
+                    gbk = gbk + g_lb_b;
+                } else {
+                    gbt = gbt + g_lb_b;
+                }
+            }
             if (is_node) {
                 const auto ae = sources.load_vec3(sources.chain_end_a, j);
                 const auto be = sources.load_vec3(sources.chain_end_b, j);
@@ -928,33 +954,50 @@ TENUON_HD void reduce_polyline_vjp_source(
     const std::size_t b_stride = static_cast<std::size_t>(ns) * s_stride;
     const std::size_t j_off = static_cast<std::size_t>(j) * s_stride;
 
-    Real acc[29] = {};
+    Real a0 = Real(0), a1 = Real(0), a2 = Real(0);
+    Real a3 = Real(0), a4 = Real(0), a5 = Real(0);
+    Real a6 = Real(0), a7 = Real(0), a8 = Real(0);
+    Real a9 = Real(0), a10 = Real(0), a11 = Real(0);
+    Real a12 = Real(0), a13 = Real(0), a14 = Real(0);
+    Real a15 = Real(0), a16 = Real(0);
+    Real a17 = Real(0), a18 = Real(0), a19 = Real(0);
+    Real a20 = Real(0), a21 = Real(0), a22 = Real(0);
+    Real a23 = Real(0), a24 = Real(0), a25 = Real(0);
+    Real a26 = Real(0), a27 = Real(0), a28 = Real(0);
+
     for (tenuon::core::Index b = 0; b < nb; ++b) {
         const Real* slot = block_buf + static_cast<std::size_t>(b) * b_stride + j_off;
-        for (std::size_t k = 0; k < s_stride; ++k) {
-            acc[k] += slot[k];
+        a0 += slot[0];   a1 += slot[1];   a2 += slot[2];
+        a3 += slot[3];   a4 += slot[4];   a5 += slot[5];
+        a6 += slot[6];   a7 += slot[7];   a8 += slot[8];
+        a9 += slot[9];   a10 += slot[10]; a11 += slot[11];
+        a12 += slot[12]; a13 += slot[13]; a14 += slot[14];
+        a15 += slot[15]; a16 += slot[16];
+        if (has_nodes) {
+            a17 += slot[17]; a18 += slot[18]; a19 += slot[19];
+            a20 += slot[20]; a21 += slot[21]; a22 += slot[22];
+        }
+        if (has_chain) {
+            a23 += slot[23]; a24 += slot[24]; a25 += slot[25];
+            a26 += slot[26]; a27 += slot[27]; a28 += slot[28];
         }
     }
 
     const std::size_t j3 = static_cast<std::size_t>(j) * 3U;
-    out.g_seg_a[j3 + 0U] = acc[0];  out.g_seg_a[j3 + 1U] = acc[1];  out.g_seg_a[j3 + 2U] = acc[2];
-    out.g_seg_b[j3 + 0U] = acc[3];  out.g_seg_b[j3 + 1U] = acc[4];  out.g_seg_b[j3 + 2U] = acc[5];
-    out.g_end_a[j3 + 0U] = acc[6];  out.g_end_a[j3 + 1U] = acc[7];  out.g_end_a[j3 + 2U] = acc[8];
-    out.g_end_b[j3 + 0U] = acc[9];  out.g_end_b[j3 + 1U] = acc[10]; out.g_end_b[j3 + 2U] = acc[11];
-    out.g_ray_dir[j3 + 0U] = acc[12]; out.g_ray_dir[j3 + 1U] = acc[13]; out.g_ray_dir[j3 + 2U] = acc[14];
-    out.g_src_rc2[j] = acc[15];
-    out.g_weight[j] = acc[16];
+    out.g_seg_a[j3 + 0U] = a0;    out.g_seg_a[j3 + 1U] = a1;    out.g_seg_a[j3 + 2U] = a2;
+    out.g_seg_b[j3 + 0U] = a3;    out.g_seg_b[j3 + 1U] = a4;    out.g_seg_b[j3 + 2U] = a5;
+    out.g_end_a[j3 + 0U] = a6;    out.g_end_a[j3 + 1U] = a7;    out.g_end_a[j3 + 2U] = a8;
+    out.g_end_b[j3 + 0U] = a9;    out.g_end_b[j3 + 1U] = a10;   out.g_end_b[j3 + 2U] = a11;
+    out.g_ray_dir[j3 + 0U] = a12; out.g_ray_dir[j3 + 1U] = a13; out.g_ray_dir[j3 + 2U] = a14;
+    out.g_src_rc2[j] = a15;
+    out.g_weight[j] = a16;
     if (has_nodes && out.g_node_a != nullptr && out.g_node_b != nullptr) {
-        out.g_node_a[j3 + 0U] = acc[17]; out.g_node_a[j3 + 1U] = acc[18]; out.g_node_a[j3 + 2U] = acc[19];
-        out.g_node_b[j3 + 0U] = acc[20]; out.g_node_b[j3 + 1U] = acc[21]; out.g_node_b[j3 + 2U] = acc[22];
+        out.g_node_a[j3 + 0U] = a17; out.g_node_a[j3 + 1U] = a18; out.g_node_a[j3 + 2U] = a19;
+        out.g_node_b[j3 + 0U] = a20; out.g_node_b[j3 + 1U] = a21; out.g_node_b[j3 + 2U] = a22;
     }
     if (has_chain && out.g_chain_end_a != nullptr && out.g_chain_end_b != nullptr) {
-        out.g_chain_end_a[j3 + 0U] = acc[23];
-        out.g_chain_end_a[j3 + 1U] = acc[24];
-        out.g_chain_end_a[j3 + 2U] = acc[25];
-        out.g_chain_end_b[j3 + 0U] = acc[26];
-        out.g_chain_end_b[j3 + 1U] = acc[27];
-        out.g_chain_end_b[j3 + 2U] = acc[28];
+        out.g_chain_end_a[j3 + 0U] = a23; out.g_chain_end_a[j3 + 1U] = a24; out.g_chain_end_a[j3 + 2U] = a25;
+        out.g_chain_end_b[j3 + 0U] = a26; out.g_chain_end_b[j3 + 1U] = a27; out.g_chain_end_b[j3 + 2U] = a28;
     }
 }
 

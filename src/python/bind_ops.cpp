@@ -2371,7 +2371,7 @@ void bind_ops(nb::module_& m) {
                         tv, sv, n_cols, matrix_mode,
                         matrix_mode ? out_ptr : nullptr,
                         matrix_mode ? nullptr : out_ptr,
-                        resolve_cuda_stream(stream));
+                        resolve_cuda_stream_for_py(stream, "biot_savart_open_polyline_masked_forward"));
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -2691,7 +2691,8 @@ void bind_ops(nb::module_& m) {
                 } else {
 #if TENUON_CUDA_ENABLED
                     tenuon::ops::launch_biot_savart_open_polyline_vjp_cuda<Real>(
-                        tv, sv, adj_ptr, n_cols, has_adj, vo, resolve_cuda_stream(stream));
+                        tv, sv, adj_ptr, n_cols, has_adj, vo,
+                        resolve_cuda_stream_for_py(stream, "biot_savart_open_polyline_vjp"));
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");
@@ -2869,7 +2870,7 @@ void bind_ops(nb::module_& m) {
 #if TENUON_CUDA_ENABLED
                     tenuon::ops::launch_biot_savart_2d_proj_vjp_cuda<Real>(
                         tv, sv, ax, tcv, static_cast<const Real*>(adj_out.data()), vo,
-                        resolve_cuda_stream(stream));
+                        resolve_cuda_stream_for_py(stream, "biot_savart_2d_proj_vjp"));
 #else
                     (void)stream;
                     throw std::runtime_error("CUDA backend is not enabled in this build");
