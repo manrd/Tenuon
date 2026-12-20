@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- `biot_savart_closed_loop_eval`, `biot_savart_closed_loop_matrix`, and `biot_savart_closed_loop_tensor` operators for closed 4-corner piecewise-linear loops with optional intermediate side-edge polyline nodes, shared corner norms, and scalar, 1-D, 2-D, or periodic squared core radii (`C` dividing `N_s`).
+- `biot_savart_polyline_diff_eval` and `biot_savart_polyline_diff_tensor` operators for curved polylines minus reference outgoing semi-infinite rays, with optional cross-group regularization radii.
+- Runtime-dispatched 4-wide AVX2+FMA3 kernels for straight and bent closed-loop paths (including direct-write 4-target row-quads for large tensor outputs and dynamic target tiles for smaller cases) and polyline-difference paths.
+- Zero-spill CUDA kernels for all five new operators, verified across `sm_80` and `sm_89` with `0 bytes` stack/local memory spills.
+- C++ and Python parity tests covering straight and bent loops, periodic core arrays, polyline differences, AVX2 vs scalar agreement, and cross-group regularization.
+
+### Changed
+
+- Added a compact zero-spill 2-vertex ray-segment-ray AVX2 fast path in `biot_savart_open_polyline_matrix` and `biot_savart_open_polyline_tensor` when cross-group cores are disabled.
+- Updated `biot_savart_closed_loop_*` docstrings to document periodic `(C,)` and `(N_t, C)` squared core radius arrays.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
