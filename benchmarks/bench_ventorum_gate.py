@@ -67,6 +67,7 @@ TENSOR_SIZES = (64, 160, 960, 2000, 4000)
 POLY_SIZES = (64, 160, 960, 2000, 4000)
 CPU_SIZES = (64, 128, 256, 512, 960)
 LU_SIZES = (64, 160, 960, 2000, 4000)
+VJP_SIZES = (64, 160, 512, 960, 4000)
 
 # A CPU comparator is not run above this size. The GPU comparator still covers
 # the row, so every row keeps at least one consumer comparator.
@@ -143,11 +144,16 @@ class Ctx:
 
 @dataclass
 class Comp:
-    """One competitor: a callable plus the provenance recorded in the matrix."""
+    """One competitor: a callable plus the provenance recorded in the matrix.
+
+    ``post`` maps the raw output to the reference convention before the error
+    check. It runs outside the timed call.
+    """
 
     name: str
     source: str
     fn: Callable[[], Any]
+    post: Callable[[Any], Any] | None = None
 
 
 @dataclass
@@ -1070,6 +1076,227 @@ def _case_dense_lu(size: int, dtype_name: str, ctx: Ctx) -> Prep:
     return Prep(ref=None, tenuon=t_call, comps=comps, err=lambda out: backward_err(_to_cpu_numpy(out)))
 
 
+def _vjp_inputs(nt: int, ns: int, chained: bool) -> dict[str, Any]:
+    """Open-polyline reverse-mode inputs: horseshoe paths with optional leg nodes and chains."""
+    rng = np.random.default_rng(SEED + 600 + nt + (7 if chained else 0))
+    n_cols = max(4, ns // 4)
+
+    def u(*shape: int) -> np.ndarray:
+        return rng.uniform(-2.0, 2.0, size=shape)
+
+    c: dict[str, Any] = {
+        "targets": u(nt, 3), "target_vec": rng.normal(size=(nt, 3)),
+        "seg_a": u(ns, 3), "seg_b": u(ns, 3), "node_a": u(ns, 3), "node_b": u(ns, 3),
+        "end_a": u(ns, 3), "end_b": u(ns, 3), "chain_end_a": u(ns, 3), "chain_end_b": u(ns, 3),
+    }
+    rd = rng.normal(size=(ns, 3))
+    c["ray_dir"] = rd / np.linalg.norm(rd, axis=1, keepdims=True)
+    c["src_rc2"] = rng.uniform(5.0e-3, 5.0e-2, size=ns)
+    c["target_rc2"] = rng.uniform(5.0e-3, 5.0e-2, size=nt)
+    c["weight"] = rng.normal(size=ns)
+    js, it = np.arange(ns), np.arange(nt)
+    c["src_group"] = (js % 2).astype(np.int64)
+    c["target_group"] = (it % 2).astype(np.int64)
+    c["target_id"] = (it % 5).astype(np.int64)
+    c["src_id"] = (js % 5).astype(np.int64)
+    c["target_edge"] = (it % 11).astype(np.int64)
+    c["edge_a"] = ((js * 2) % 11).astype(np.int64)
+    c["edge_b"] = ((js * 2 + 1) % 11).astype(np.int64)
+    c["edge_ka"] = ((js * 3) % 11).astype(np.int64)
+    c["edge_kb"] = ((js * 3 + 2) % 11).astype(np.int64)
+    c["col_index"] = (js % n_cols).astype(np.int64)
+    c["node_flags"] = (js % 3 != 0).astype(np.int8)
+    nxt = np.zeros(ns, dtype=np.int8)
+    if ns > 2:
+        nxt[1:-1:4] = 1
+    c["chain_next"] = nxt
+    c["adj_matrix"] = rng.normal(size=(nt, n_cols))
+    c["n_cols"] = n_cols
+    # On straight sources the leg node equals the path end (the consumer
+    # kernels use the node for the leg segment in both cases).
+    straight = c["node_flags"] == 0
+    c["node_a"][straight] = c["end_a"][straight]
+    c["node_b"][straight] = c["end_b"][straight]
+    c["p2d_src"] = u(ns, 3)
+    c["p2d_str"] = rng.normal(size=ns)
+    c["axis"] = np.array([0.0, 1.0, 0.0])
+    c["adj_2d"] = rng.normal(size=nt)
+    return {k: (np.ascontiguousarray(v) if isinstance(v, np.ndarray) else v) for k, v in c.items()}
+
+
+_VJP_FLOAT_KEYS = (
+    "targets", "target_vec", "seg_a", "seg_b", "node_a", "node_b", "end_a", "end_b",
+    "chain_end_a", "chain_end_b", "ray_dir", "src_rc2", "target_rc2", "weight", "adj_matrix",
+    "p2d_src", "p2d_str", "axis", "adj_2d",
+)
+
+
+def _vjp_device_arrays(ctx: Ctx, c: dict[str, Any], dtype_name: str) -> dict[str, Any]:
+    torch = ctx.torch
+    assert torch is not None
+    tdt = torch.float64 if dtype_name == "float64" else torch.float32
+    out: dict[str, Any] = {}
+    for key, value in c.items():
+        if not isinstance(value, np.ndarray):
+            continue
+        if key in _VJP_FLOAT_KEYS:
+            out[key] = torch.from_numpy(value).to("cuda", dtype=tdt).contiguous()
+        else:
+            out[key] = torch.from_numpy(value.astype(np.int64)).to("cuda").contiguous()
+    return out
+
+
+def _tenuon_vjp(c: dict[str, Any], chained: bool, stream: Any = None) -> Any:
+    extra: dict[str, Any] = {}
+    if chained:
+        extra = {k: c[k] for k in ("node_a", "node_b", "node_flags", "edge_ka", "edge_kb",
+                                   "chain_end_a", "chain_end_b", "chain_next")}
+    if stream is not None:
+        extra["stream"] = stream
+    return ops.biot_savart_open_polyline_vjp(
+        c["targets"], c["target_vec"], c["seg_a"], c["seg_b"], c["end_a"], c["end_b"],
+        c["ray_dir"], c["src_rc2"],
+        target_rc2=c["target_rc2"], src_group=c["src_group"], target_group=c["target_group"],
+        target_id=c["target_id"], src_id=c["src_id"], target_edge=c["target_edge"],
+        edge_a=c["edge_a"], edge_b=c["edge_b"], weight=c["weight"],
+        col_index=c["col_index"], adj_matrix=c["adj_matrix"], use_cross_group=True, **extra)
+
+
+def _fold_straight_nodes(out: Any, node_flags: np.ndarray) -> Any:
+    """Move the leg-node gradient of straight sources into the path-end gradient.
+
+    The consumer GPU kernels keep the leg nodes as separate inputs, so on
+    straight sources (node equal to path end) part of the end gradient appears
+    in the node gradient. The total is the same. Verification only.
+    """
+    if len(out) <= 10:
+        return out
+    torch = sys.modules["torch"]
+    out = list(out)
+    st = torch.as_tensor(node_flags == 0, device=out[0].device)[:, None]
+    z = torch.zeros_like(out[10])
+    out[5] = out[5] + torch.where(st, out[10], z)
+    out[6] = out[6] + torch.where(st, out[11], z)
+    out[10] = torch.where(st, z, out[10])
+    out[11] = torch.where(st, z, out[11])
+    return tuple(out)
+
+
+def _case_vjp(size: int, dtype_name: str, ctx: Ctx, chained: bool) -> Prep:
+    c = _vjp_inputs(size, size, chained)
+    g = _vjp_device_arrays(ctx, c, dtype_name)
+    for key in ("n_cols",):
+        g[key] = c[key]
+
+    def t_call() -> Any:
+        return _tenuon_vjp(g, chained, stream=ctx.stream)
+
+    ref = _tenuon_vjp(c, chained)
+    comps: list[Comp] = []
+    topo_mod = ctx.vmod("ventorum.sensitivity.kernels")
+    vt_torch = ctx.vmod("ventorum.gpu.vjp_kernels_torch")
+    vt_warp = ctx.vmod("ventorum.gpu.vjp_kernels") if ctx.warp is not None else None
+    if topo_mod is not None and (vt_torch is not None or vt_warp is not None):
+        m = size
+        topo = topo_mod.Topology(
+            g["src_group"], g["target_group"], g["target_id"], g["target_edge"], g["src_id"],
+            g["edge_a"], g["edge_b"], g["col_index"], int(c["n_cols"]), True, m, "cuda",
+            g["node_flags"] if chained else None, g["edge_ka"] if chained else None,
+            g["edge_kb"] if chained else None, g["chain_next"] if chained else None,
+        )
+        nodes = (g["node_a"], g["node_b"], g["chain_end_a"], g["chain_end_b"]) if chained else (None,) * 4
+        args = (g["targets"], g["target_vec"], g["seg_a"], g["seg_b"], g["end_a"], g["end_b"],
+                g["ray_dir"], g["src_rc2"], g["target_rc2"], g["weight"], g["adj_matrix"], topo, *nodes)
+        post = (lambda out, flags=c["node_flags"]: _fold_straight_nodes(out, flags)) if chained else None
+        if vt_warp is not None:
+            def warp_call(vt: Any = vt_warp) -> Any:
+                out = vt.horseshoe_vjp(*args)
+                _warp_sync(ctx)
+                return out
+
+            comps.append(Comp("ventorum_warp", "ventorum/gpu/vjp_kernels.py:horseshoe_vjp", warp_call, post))
+        if vt_torch is not None:
+            def torch_call(vt: Any = vt_torch) -> Any:
+                return vt.horseshoe_vjp(*args)
+
+            comps.append(Comp("ventorum_torch", "ventorum/gpu/vjp_kernels_torch.py:horseshoe_vjp", torch_call, post))
+    vnb = ctx.vmod("ventorum.aero.vortex_vjp_numba")
+    if vnb is not None and size <= CPU_LIMIT:
+        np_args = (c["targets"], c["target_vec"], c["seg_a"], c["seg_b"], c["end_a"], c["end_b"],
+                   c["ray_dir"], c["src_rc2"], c["target_rc2"], c["src_group"], c["target_group"],
+                   c["target_id"], c["src_id"], c["target_edge"], c["edge_a"], c["edge_b"],
+                   c["weight"], c["col_index"])
+        nblocks = vnb.blocks(size)
+        if chained:
+            kink = (c["node_a"], c["node_b"], c["node_flags"].astype(np.int8), c["edge_ka"], c["edge_kb"],
+                    c["chain_end_a"], c["chain_end_b"], c["chain_next"].astype(np.int8))
+
+            def nb_call(vnb: Any = vnb) -> Any:
+                return vnb.horseshoe_vjp_kink_kernel(*np_args, c["adj_matrix"], True, True, nblocks, *kink)
+
+            src = "ventorum/aero/vortex_vjp_numba.py:horseshoe_vjp_kink_kernel"
+        else:
+            def nb_call(vnb: Any = vnb) -> Any:
+                return vnb.horseshoe_vjp_kernel(*np_args, c["adj_matrix"], True, True, nblocks)
+
+            src = "ventorum/aero/vortex_vjp_numba.py:horseshoe_vjp_kernel"
+        comps.append(Comp("ventorum_numba_cpu", src, nb_call))
+    return Prep(ref=ref, tenuon=t_call, comps=comps, err=lambda out, ref=ref: _rel_err(out, ref))
+
+
+def _case_vjp_segments(size: int, dtype_name: str, ctx: Ctx) -> Prep:
+    return _case_vjp(size, dtype_name, ctx, chained=False)
+
+
+def _case_vjp_chained(size: int, dtype_name: str, ctx: Ctx) -> Prep:
+    return _case_vjp(size, dtype_name, ctx, chained=True)
+
+
+def _case_2d_proj_vjp(size: int, dtype_name: str, ctx: Ctx) -> Prep:
+    c = _vjp_inputs(size, size, False)
+    g = _vjp_device_arrays(ctx, c, dtype_name)
+
+    def call(a: dict[str, Any], stream: Any = None) -> Any:
+        kw = {"stream": stream} if stream is not None else {}
+        return ops.biot_savart_2d_proj_vjp(
+            a["targets"], a["target_vec"], a["p2d_src"], a["p2d_str"], a["axis"], a["adj_2d"],
+            rc2=a["src_rc2"], src_group=a["src_group"], target_group=a["target_group"],
+            target_rc2=a["target_rc2"], use_cross_group=True, **kw)
+
+    def t_call() -> Any:
+        return call(g, ctx.stream)
+
+    ref = call(c)
+    comps: list[Comp] = []
+    groups = (g["src_group"], g["target_group"], True)
+    tz_args = (g["targets"], g["target_vec"], g["p2d_src"], g["p2d_str"], g["axis"], g["src_rc2"],
+               g["target_rc2"], groups, g["adj_2d"])
+    vt_warp = ctx.vmod("ventorum.gpu.vjp_kernels") if ctx.warp is not None else None
+    if vt_warp is not None:
+        def warp_call(vt: Any = vt_warp) -> Any:
+            out = vt.trefftz_vjp(*tz_args)
+            _warp_sync(ctx)
+            return out
+
+        comps.append(Comp("ventorum_warp", "ventorum/gpu/vjp_kernels.py:trefftz_vjp", warp_call))
+    vt_torch = ctx.vmod("ventorum.gpu.vjp_kernels_torch")
+    if vt_torch is not None:
+        def torch_call(vt: Any = vt_torch) -> Any:
+            return vt.trefftz_vjp(*tz_args)
+
+        comps.append(Comp("ventorum_torch", "ventorum/gpu/vjp_kernels_torch.py:trefftz_vjp", torch_call))
+    vnb = ctx.vmod("ventorum.aero.vortex_vjp_numba")
+    if vnb is not None and size <= CPU_LIMIT:
+        nb_args = (c["targets"], c["target_vec"], c["p2d_src"], c["p2d_str"], c["axis"], c["src_rc2"],
+                   c["target_rc2"], c["src_group"], c["target_group"], True, c["adj_2d"], vnb.blocks(size))
+
+        def nb_call(vnb: Any = vnb) -> Any:
+            return vnb.trefftz_vjp_kernel(*nb_args)
+
+        comps.append(Comp("ventorum_numba_cpu", "ventorum/aero/vortex_vjp_numba.py:trefftz_vjp_kernel", nb_call))
+    return Prep(ref=ref, tenuon=t_call, comps=comps, err=lambda out, ref=ref: _rel_err(out, ref))
+
+
 # --------------------------------------------------------------------------
 # Registry
 # --------------------------------------------------------------------------
@@ -1091,6 +1318,9 @@ CASES: dict[str, dict[str, Any]] = {
     "laplace_polygon_velocity_single": {"sizes": CPU_SIZES, "build": _case_laplace_velocity_single},
     "laplace_polygon_velocity_double": {"sizes": CPU_SIZES, "build": _case_laplace_velocity_double},
     "DenseLU": {"sizes": LU_SIZES, "build": _case_dense_lu},
+    "biot_savart_open_polyline_vjp": {"sizes": VJP_SIZES, "build": _case_vjp_segments},
+    "biot_savart_open_polyline_vjp_chained": {"sizes": VJP_SIZES, "build": _case_vjp_chained},
+    "biot_savart_2d_proj_vjp": {"sizes": VJP_SIZES, "build": _case_2d_proj_vjp},
 }
 
 DTYPES = ("float64", "float32")
@@ -1119,6 +1349,7 @@ def _row_worker(op: str, size: int, dtype_name: str, args: argparse.Namespace) -
     prep = CASES[op]["build"](size, dtype_name, ctx)
     entries: list[tuple[str, Callable[[], Any]]] = [("tenuon_cuda", prep.tenuon)]
     entries += [(comp.name, comp.fn) for comp in prep.comps]
+    posts = {comp.name: comp.post for comp in prep.comps if comp.post is not None}
     times: dict[str, dict[str, float]] = {name: {} for name, _fn in entries}
     errors: dict[str, float] = {}
     # Cold: the first call of each entry. The comparators run first, so the
@@ -1127,7 +1358,7 @@ def _row_worker(op: str, size: int, dtype_name: str, args: argparse.Namespace) -
     for name, fn in list(reversed(entries)):
         ms, out = _wall(ctx, fn)
         times[name]["cold"] = ms
-        errors[name] = prep.err(out)
+        errors[name] = prep.err(posts[name](out) if name in posts else out)
     # Warm: the second call with the same shapes.
     for name, fn in entries:
         ms, _out = _wall(ctx, fn)
