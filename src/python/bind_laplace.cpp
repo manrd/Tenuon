@@ -54,7 +54,7 @@ struct PyDenseLU {
         const auto layout = require_2d_contiguous_layout(mat, "matrix");
         const auto rows = tenuon::core::checked_index(mat.shape(0), "matrix.rows");
         const auto cols = tenuon::core::checked_index(mat.shape(1), "matrix.cols");
-        if (layout != tenuon::core::Layout::ColMajor && !(rows <= 1U && cols <= 1U)) {
+        if (layout != tenuon::core::Layout::ColMajor && !(rows <= 1 && cols <= 1)) {
             throw nb::value_error("DenseLU.factorize requires a ColMajor (F-contiguous) square matrix");
         }
         const auto eff_layout = tenuon::core::Layout::ColMajor;
@@ -87,7 +87,7 @@ struct PyDenseLU {
         const auto layout = require_2d_contiguous_layout(rhs, "rhs");
         const auto rows = tenuon::core::checked_index(rhs.shape(0), "rhs.rows");
         const auto cols = tenuon::core::checked_index(rhs.shape(1), "rhs.cols");
-        if (layout != tenuon::core::Layout::ColMajor && !(cols <= 1U && (rows <= 1U || rhs.stride(0) == 1))) {
+        if (layout != tenuon::core::Layout::ColMajor && !(cols <= 1 && (rows <= 1 || rhs.stride(0) == 1))) {
             throw nb::value_error("DenseLU.solve requires a ColMajor (F-contiguous) rhs matrix");
         }
         const auto eff_layout = tenuon::core::Layout::ColMajor;
