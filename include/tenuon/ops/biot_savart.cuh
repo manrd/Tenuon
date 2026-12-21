@@ -1831,7 +1831,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) open_polyline_column_lists_kernel(
 /// sums the sources of column c in ascending source order, so the result is
 /// deterministic and follows the summation order of the CPU reference.
 template <typename Real, Regularization Reg, int BLOCK_SIZE>
-__global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_matrix_scatter_kernel(
+__global__ void biot_savart_open_polyline_matrix_scatter_kernel(
     OrientedTargetView<Real> targets,
     OpenPolylineView<Real> sources,
     TargetCoreView<Real> target_core,

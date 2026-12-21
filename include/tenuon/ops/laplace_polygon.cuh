@@ -2269,7 +2269,7 @@ __global__ void laplace_polygon_velocity_double_tiled_kernel(
 /// mapping fills every multiprocessor also when the target count is small.
 /// The polygon element is read from global memory through the L1 cache.
 template <typename OutReal, int BLOCK_SIZE, bool DOUBLE_LAYER>
-__global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_velocity_flat_kernel(
+__global__ void laplace_polygon_velocity_flat_kernel(
     tenuon::core::ConstVec3AoS<double> targets,
     Polygon3DView<double> polys,
     PlaneLimit plane_limit,
