@@ -62,6 +62,9 @@ SEED = 20261220
 # each class stays inside 70 percent of the free device memory and inside a
 # time budget that keeps one gate session practical.
 EVAL_SIZES = (64, 160, 960, 4000, 16000)
+# The consumer segment kernel returns an (N, N, 3) tensor, which does not fit a
+# 6 GB device at N = 16000; 8000 keeps five sizes on such a device.
+SEGMENT_EVAL_SIZES = (64, 160, 960, 4000, 8000, 16000)
 MATRIX_SIZES = (64, 160, 960, 4000, 6000)
 TENSOR_SIZES = (64, 160, 960, 2000, 4000)
 POLY_SIZES = (64, 160, 960, 2000, 4000)
@@ -1458,7 +1461,7 @@ def _case_line_singularity(size: int, dtype_name: str, ctx: Ctx) -> Prep:
 # Registry
 # --------------------------------------------------------------------------
 CASES: dict[str, dict[str, Any]] = {
-    "biot_savart_segment_eval": {"sizes": EVAL_SIZES, "build": _case_segment_eval},
+    "biot_savart_segment_eval": {"sizes": SEGMENT_EVAL_SIZES, "build": _case_segment_eval},
     "biot_savart_segment_matrix": {"sizes": MATRIX_SIZES, "build": _case_segment_matrix},
     "biot_savart_ray_eval": {"sizes": CPU_SIZES, "build": _case_ray_eval},
     "biot_savart_ray_matrix": {"sizes": CPU_SIZES, "build": _case_ray_matrix},
@@ -1515,14 +1518,46 @@ def _row_worker(op: str, size: int, dtype_name: str, args: argparse.Namespace) -
     # Cold: the first call of each entry. The comparators run first, so the
     # Tenuon call never pays a shared runtime cost that a comparator did not
     # already pay. This is the conservative order for Tenuon.
+    dropped: list[str] = []
     for name, fn in list(reversed(entries)):
-        ms, out = _wall(ctx, fn)
+        try:
+            ms, out = _wall(ctx, fn)
+        except Exception as exc:  # noqa: BLE001 - a comparator may not fit this device
+            if name == "tenuon_cuda":
+                raise
+            # A comparator that cannot run this size (for example, its output
+            # does not fit in device memory) leaves the row; the row keeps
+            # its other comparators.
+            print(f"warning: comparator {name} dropped for {op} n={size} {dtype_name}: "
+                  f"{type(exc).__name__}", file=sys.stderr)
+            dropped.append(name)
+            if ctx.torch is not None:
+                ctx.torch.cuda.empty_cache()
+            continue
         times[name]["cold"] = ms
         errors[name] = prep.err(posts[name](out) if name in posts else out)
+        # Release the output before the next call: large outputs must not
+        # coexist in device memory.
+        out = None
     # Warm: the second call with the same shapes.
     for name, fn in entries:
-        ms, _out = _wall(ctx, fn)
+        if name in dropped:
+            continue
+        try:
+            ms, _out = _wall(ctx, fn)
+        except Exception as exc:  # noqa: BLE001 - a comparator may not fit this device
+            if name == "tenuon_cuda":
+                raise
+            print(f"warning: comparator {name} dropped for {op} n={size} {dtype_name}: "
+                  f"{type(exc).__name__}", file=sys.stderr)
+            dropped.append(name)
+            continue
+        _out = None
         times[name]["warm"] = ms
+    entries = [(name, fn) for name, fn in entries if name not in dropped]
+    for name in dropped:
+        times.pop(name, None)
+        errors.pop(name, None)
     warmup = 1 if args.quick else max(0, int(args.warmup))
     rounds = 1 if args.quick else max(1, int(args.rounds))
     for _ in range(warmup):
@@ -1540,7 +1575,7 @@ def _row_worker(op: str, size: int, dtype_name: str, args: argparse.Namespace) -
         "operator": op,
         "size": size,
         "dtype": dtype_name,
-        "sources": {comp.name: comp.source for comp in prep.comps},
+        "sources": {comp.name: comp.source for comp in prep.comps if comp.name not in dropped},
         "times": times,
         "errors": errors,
     }
@@ -1586,6 +1621,10 @@ def _spawn_row(args: argparse.Namespace, op: str, size: int, dtype_name: str) ->
     times = payload["times"]
     errors = payload["errors"]
     sources = payload["sources"]
+    if not sources:
+        print(f"note: {op} n={size} {dtype_name} skipped: no consumer comparator fits this device",
+              file=sys.stderr)
+        return []
     rows = []
     for regime in REGIMES:
         comps = {
@@ -1816,6 +1855,8 @@ def main(argv: list[str] | None = None) -> int:
                 got = _spawn_row(args, op, size, dtype_name)
                 if got is None:
                     failures += 1
+                    continue
+                if not got:
                     continue
                 rows.extend(got)
                 steady = next(r for r in got if r["regime"] == "steady")
