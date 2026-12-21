@@ -511,3 +511,42 @@ def test_2d_proj_vjp_cuda_parity(dtype, nt, ns):
     tol = 1.0e-11 if dtype == "float64" else 1.0e-5
     for g, r in zip(got, ref, strict=True):
         assert _rel(g, r) <= tol
+
+
+@pytest.mark.parametrize("backend", ["cpu", "cuda"])
+def test_panel2d_velocity_linear_float32_far_field_accuracy(backend):
+    """Float32 linear-vortex velocity of short panels seen from far targets.
+
+    The closed form loses about log10(r / len) digits in float32; the far-field
+    quadrature keeps the float32 result within 1e-6 of the float64 result.
+    """
+    rng = np.random.default_rng(11)
+    n = 1500
+    th = np.linspace(0.0, 2.0 * np.pi, n + 1)
+    nodes = np.stack([1.5 * np.cos(th), 0.4 * np.sin(th) + 0.6], axis=1)
+    s, e = np.ascontiguousarray(nodes[:-1]), np.ascontiguousarray(nodes[1:])
+    targets = rng.uniform(-2.0, 2.0, size=(300, 2))
+    s32, e32, t32 = (x.astype(np.float32) for x in (s, e, targets))
+    ref = ops.laplace_2d_segment_velocity_linear(t32.astype(np.float64), s32.astype(np.float64), e32.astype(np.float64))
+    if backend == "cuda":
+        got = ops.laplace_2d_segment_velocity_linear(_gpu(t32), _gpu(s32), _gpu(e32))
+    else:
+        got = ops.laplace_2d_segment_velocity_linear(t32, s32, e32)
+    for g, r in zip(got, ref, strict=True):
+        assert _rel(g, r) <= 1.0e-6
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("nt,ns", [(1, 1), (5, 600), (200, 50), (3000, 40)])
+def test_line_singularity_split_parity(dtype, nt, ns):
+    rng = np.random.default_rng(nt + ns)
+    t = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    src = rng.uniform(-0.5, 0.5, size=(ns, 3))
+    mono = rng.normal(size=ns)
+    dip = rng.normal(size=(ns, 3))
+    ref = ops.laplace_line_singularity_eval(t, src, mono, dip)
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    got = ops.laplace_line_singularity_eval(_gpu(t, tdt), _gpu(src, tdt), _gpu(mono, tdt), _gpu(dip, tdt))
+    again = ops.laplace_line_singularity_eval(_gpu(t, tdt), _gpu(src, tdt), _gpu(mono, tdt), _gpu(dip, tdt))
+    assert _rel(got, ref) <= TOL[dtype]
+    assert torch.equal(got, again)

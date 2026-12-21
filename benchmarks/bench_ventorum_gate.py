@@ -68,6 +68,7 @@ POLY_SIZES = (64, 160, 960, 2000, 4000)
 CPU_SIZES = (64, 128, 256, 512, 960)
 LU_SIZES = (64, 160, 960, 2000, 4000)
 VJP_SIZES = (64, 160, 512, 960, 4000)
+PANEL2D_SIZES = (64, 160, 512, 960, 2000)
 
 # A CPU comparator is not run above this size. The GPU comparator still covers
 # the row, so every row keeps at least one consumer comparator.
@@ -1297,6 +1298,162 @@ def _case_2d_proj_vjp(size: int, dtype_name: str, ctx: Ctx) -> Prep:
     return Prep(ref=ref, tenuon=t_call, comps=comps, err=lambda out, ref=ref: _rel_err(out, ref))
 
 
+def _panel2d_inputs(n: int) -> dict[str, np.ndarray]:
+    """Build a closed 2D polyline of n segments around a perturbed ellipse, with targets off the panels."""
+    rng = np.random.default_rng(SEED + 700 + n)
+    th = np.linspace(0.0, 2.0 * math.pi, n + 1)
+    rad = 1.0 + 0.05 * np.sin(3.0 * th)
+    nodes = np.stack([1.5 * rad * np.cos(th), 0.4 * rad * np.sin(th) + 0.6], axis=1)
+    seg_start = np.ascontiguousarray(nodes[:-1])
+    seg_end = np.ascontiguousarray(nodes[1:])
+    mid = 0.5 * (seg_start + seg_end)
+    tang = seg_end - seg_start
+    normal = np.stack([tang[:, 1], -tang[:, 0]], axis=1)
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    # Targets 0.1 off the panel midpoints: a well-conditioned near field, so the
+    # float32 rows measure the kernels and not the rounding of the inputs.
+    targets = np.ascontiguousarray(mid + 0.1 * normal + 0.002 * rng.standard_normal(mid.shape))
+    return {"targets": targets, "seg_start": seg_start, "seg_end": seg_end}
+
+
+def _panel2d_local(inf: Any, field: Any, ps: Any, pe: Any) -> Any:
+    if inf._is_tensor(field):
+        return inf.compute_panel_local_coordinates_torch(field, ps, pe)
+    return inf.compute_panel_local_coordinates_numpy(field, ps, pe)
+
+
+def _case_panel2d_velocity_linear(size: int, dtype_name: str, ctx: Ctx) -> Prep:
+    host64 = _panel2d_inputs(size)
+    host = _cast_inputs(host64, dtype_name)
+    g = ctx.gpu_dict(host)
+
+    def t_call() -> Any:
+        return ops.laplace_2d_segment_velocity_linear(g["targets"], g["seg_start"], g["seg_end"], stream=ctx.stream)
+
+    ref = ops.laplace_2d_segment_velocity_linear(host64["targets"], host64["seg_start"], host64["seg_end"])
+    comps: list[Comp] = []
+    inf = ctx.vmod("ventorum.panel2d.influence")
+
+    def vent_velocity(t: Any, ps: Any, pe: Any) -> Any:
+        xp = sys.modules["torch"] if inf._is_tensor(t) else np
+        xi, eta, length, _ = _panel2d_local(inf, t, ps, pe)
+        u1, v1, u2, v2 = inf.linear_vortex_velocity_influence(xi, eta, length)
+        d = pe - ps
+        ln = xp.hypot(d[:, 0], d[:, 1])
+        tx, ty = (d[:, 0] / ln)[None, :], (d[:, 1] / ln)[None, :]
+        return (xp.stack([u1 * tx - v1 * ty, u1 * ty + v1 * tx], 1),
+                xp.stack([u2 * tx - v2 * ty, u2 * ty + v2 * tx], 1))
+
+    if inf is not None and ctx.torch is not None:
+        comps.append(Comp(
+            "ventorum_torch",
+            "ventorum/panel2d/influence.py:linear_vortex_velocity_influence (torch, global rotation as coupling._velocity_matrices)",
+            lambda: vent_velocity(g["targets"], g["seg_start"], g["seg_end"])))
+    vn = ctx.vmod("ventorum.panel2d.viscous_numba")
+    if vn is not None and size <= CPU_LIMIT:
+        try:
+            from numba import njit, prange
+
+            vg = vn._vortex_global
+
+            @njit(parallel=True, cache=True)
+            def vel_linear(t: Any, s: Any, e: Any, o1: Any, o2: Any) -> None:  # pragma: no cover - numba
+                for i in prange(t.shape[0]):
+                    for j in range(s.shape[0]):
+                        g1x, g1y, g2x, g2y = vg(t[i, 0], t[i, 1], s[j, 0], s[j, 1], e[j, 0], e[j, 1])
+                        o1[i, 0, j] = g1x
+                        o1[i, 1, j] = g1y
+                        o2[i, 0, j] = g2x
+                        o2[i, 1, j] = g2y
+
+            t64 = np.ascontiguousarray(host["targets"], dtype=np.float64)
+            s64 = np.ascontiguousarray(host["seg_start"], dtype=np.float64)
+            e64 = np.ascontiguousarray(host["seg_end"], dtype=np.float64)
+
+            def nb_call() -> Any:
+                o1 = np.empty((t64.shape[0], 2, s64.shape[0]))
+                o2 = np.empty_like(o1)
+                vel_linear(t64, s64, e64, o1, o2)
+                return o1, o2
+
+            nb_call()  # compile or load the cached compilation outside the timed calls
+            comps.append(Comp(
+                "ventorum_numba_cpu",
+                "ventorum/panel2d/viscous_numba.py:_vortex_global (njit loop over targets and segments)",
+                nb_call))
+        except Exception:  # noqa: BLE001 - numba is an optional comparator
+            pass
+    return Prep(ref=ref, tenuon=t_call, comps=comps, err=lambda out, ref=ref: _rel_err(out, ref))
+
+
+def _case_panel2d_stream_linear(size: int, dtype_name: str, ctx: Ctx) -> Prep:
+    host64 = _panel2d_inputs(size)
+    host = _cast_inputs(host64, dtype_name)
+    g = ctx.gpu_dict(host)
+
+    def t_call() -> Any:
+        return ops.laplace_2d_segment_stream_linear(g["targets"], g["seg_start"], g["seg_end"], stream=ctx.stream)
+
+    ref = ops.laplace_2d_segment_stream_linear(host64["targets"], host64["seg_start"], host64["seg_end"])
+    comps: list[Comp] = []
+    inf = ctx.vmod("ventorum.panel2d.influence")
+
+    def vent_stream(t: Any, ps: Any, pe: Any) -> Any:
+        xp = sys.modules["torch"] if inf._is_tensor(t) else np
+        xi, eta, length, _ = _panel2d_local(inf, t, ps, pe)
+        eta = inf._clean_eta(xp, eta, length)
+        return inf.linear_vortex_stream_influence(xi, eta, length)
+
+    if inf is not None and ctx.torch is not None:
+        comps.append(Comp(
+            "ventorum_torch",
+            "ventorum/panel2d/influence.py:linear_vortex_stream_influence (torch)",
+            lambda: vent_stream(g["targets"], g["seg_start"], g["seg_end"])))
+    if inf is not None and size <= CPU_LIMIT:
+        h64 = {k: np.ascontiguousarray(v, dtype=np.float64) for k, v in host.items()}
+        comps.append(Comp(
+            "ventorum_numpy_cpu",
+            "ventorum/panel2d/influence.py:linear_vortex_stream_influence (numpy)",
+            lambda: vent_stream(h64["targets"], h64["seg_start"], h64["seg_end"])))
+    return Prep(ref=ref, tenuon=t_call, comps=comps, err=lambda out, ref=ref: _rel_err(out, ref))
+
+
+def _line_singularity_inputs(n: int) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(SEED + 800 + n)
+    return {
+        "targets": rng.uniform(-2.0, 2.0, size=(n, 3)),
+        "sources": rng.uniform(-0.5, 0.5, size=(n, 3)) * np.array([3.0, 0.2, 0.2]),
+        "monopole": rng.normal(size=(n,)),
+        "dipole": rng.normal(size=(n, 3)),
+    }
+
+
+def _case_line_singularity(size: int, dtype_name: str, ctx: Ctx) -> Prep:
+    host64 = _line_singularity_inputs(size)
+    host = _cast_inputs(host64, dtype_name)
+    g = ctx.gpu_dict(host)
+
+    def t_call() -> Any:
+        return ops.laplace_line_singularity_eval(
+            g["targets"], g["sources"], g["monopole"], g["dipole"], stream=ctx.stream)
+
+    ref = ops.laplace_line_singularity_eval(
+        host64["targets"], host64["sources"], host64["monopole"], host64["dipole"])
+    comps: list[Comp] = []
+    gb = ctx.vmod("ventorum.gpu.bodies")
+    if gb is not None and ctx.torch is not None:
+        comps.append(Comp(
+            "ventorum_torch", "ventorum/gpu/bodies.py:_line_velocity",
+            lambda: gb._line_velocity(g["targets"], g["sources"], g["monopole"][None], g["dipole"][None])[0]))
+    aero = ctx.vmod("ventorum.bodies.aerodynamics")
+    if aero is not None and size <= CPU_LIMIT:
+        h64 = {k: np.ascontiguousarray(v, dtype=np.float64) for k, v in host.items()}
+        comps.append(Comp(
+            "ventorum_numpy_cpu", "ventorum/bodies/aerodynamics.py:line_velocity",
+            lambda: aero.line_velocity(h64["targets"], h64["sources"], h64["monopole"], h64["dipole"])))
+    return Prep(ref=ref, tenuon=t_call, comps=comps, err=lambda out, ref=ref: _rel_err(out, ref))
+
+
 # --------------------------------------------------------------------------
 # Registry
 # --------------------------------------------------------------------------
@@ -1321,6 +1478,9 @@ CASES: dict[str, dict[str, Any]] = {
     "biot_savart_open_polyline_vjp": {"sizes": VJP_SIZES, "build": _case_vjp_segments},
     "biot_savart_open_polyline_vjp_chained": {"sizes": VJP_SIZES, "build": _case_vjp_chained},
     "biot_savart_2d_proj_vjp": {"sizes": VJP_SIZES, "build": _case_2d_proj_vjp},
+    "laplace_2d_segment_velocity_linear": {"sizes": PANEL2D_SIZES, "build": _case_panel2d_velocity_linear},
+    "laplace_2d_segment_stream_linear": {"sizes": PANEL2D_SIZES, "build": _case_panel2d_stream_linear},
+    "laplace_line_singularity_eval": {"sizes": EVAL_SIZES, "build": _case_line_singularity},
 }
 
 DTYPES = ("float64", "float32")
