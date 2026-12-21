@@ -265,6 +265,50 @@ TENUON_HD TENUON_FORCEINLINE void eval_vel_linear_global(
     Real& g1y,
     Real& g2x,
     Real& g2y) noexcept {
+    if constexpr (std::is_same_v<Real, float>) {
+        // Far from the panel the closed form below subtracts the panel length
+        // from terms of the same size (j1 = xi * j0 + eta * i0 - len), and
+        // float32 loses about log10(r / len) digits. There, the four integrals
+        // over s in [0, len] with weights (1 - s/len) and (s/len) of eta / D
+        // and (xi - s) / D, D = (xi - s)^2 + eta^2, have no cancellation and a
+        // smooth integrand, so a 4-point Gauss-Legendre rule gives them to about
+        // 1e-7 relative when the midpoint distance exceeds 2.5 panel lengths
+        // (P. J. Davis and P. Rabinowitz, "Methods of Numerical Integration",
+        // 2nd ed., Academic Press, 1984, section 2.7).
+        const float mid = xi - 0.5f * len;
+        if (mid * mid + eta * eta > 6.25f * len * len) {
+            constexpr float kNode[4] = {-0.8611363115940526f, -0.3399810435848563f,
+                                        0.3399810435848563f, 0.8611363115940526f};
+            constexpr float kWeight[4] = {0.3478548451374538f, 0.6521451548625461f,
+                                          0.6521451548625461f, 0.3478548451374538f};
+            float a1 = 0.0f;
+            float a2 = 0.0f;
+            float b1 = 0.0f;
+            float b2 = 0.0f;
+            TENUON_UNROLL
+            for (int q = 0; q < 4; ++q) {
+                const float frac = 0.5f * (1.0f + kNode[q]);  // s / len
+                const float s = frac * len;
+                const float dx = xi - s;
+                const float w = 0.5f * kWeight[q] / (dx * dx + eta * eta);
+                a1 += w * (1.0f - frac) * eta;
+                a2 += w * frac * eta;
+                b1 += w * (1.0f - frac) * dx;
+                b2 += w * frac * dx;
+            }
+            const float k = laplace2d_inv_2pi<float>() * len;
+            const float u1 = k * a1;
+            const float u2 = k * a2;
+            const float v1 = -k * b1;
+            const float v2 = -k * b2;
+            g1x = u1 * tx - v1 * ty;
+            g1y = u1 * ty + v1 * tx;
+            g2x = u2 * tx - v2 * ty;
+            g2y = u2 * ty + v2 * tx;
+            (void)inv_len;
+            return;
+        }
+    }
     const Real t2 = xi - len;
     const Real r1 = xi * xi + eta * eta;
     const Real r2 = t2 * t2 + eta * eta;
