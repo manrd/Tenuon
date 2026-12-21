@@ -352,3 +352,35 @@ def test_2d_proj_split_parity(dtype, n_t, n_s):
         src_group=_gpu(c["src_group"]), target_group=_gpu(c["target_group"]),
         target_rc2=_gpu(c["target_rc2"], tdt), use_cross_group=True)
     assert _rel(got, ref) <= TOL[dtype]
+
+
+def test_dlpack_fast_path_default_and_side_stream():
+    """Torch CUDA tensors cross as DLPack capsules only on the default stream.
+
+    On a non-default PyTorch stream the extension receives the tensors through
+    ``__dlpack__``, which orders the producer stream before the call. Both
+    paths must give the CPU reference result.
+    """
+    rng = np.random.default_rng(7)
+    n = 257
+    targets = rng.uniform(-2.0, 2.0, size=(n, 3))
+    seg_a = rng.uniform(-2.0, 2.0, size=(n, 3))
+    seg_b = seg_a + 0.4
+    strength = rng.uniform(-1.0, 1.0, size=(n,))
+    rc = np.full(n, 0.05)
+    ref = ops.biot_savart_segment_eval(targets, seg_a, seg_b, strength, rc)
+
+    got = ops.biot_savart_segment_eval(_gpu(targets), _gpu(seg_a), _gpu(seg_b), _gpu(strength), _gpu(rc))
+    assert _rel(got, ref) <= 1.0e-12
+
+    side = torch.cuda.Stream()
+    big = torch.rand((2048, 2048), device="cuda")
+    with torch.cuda.stream(side):
+        # Long work on the side stream, then the inputs are written on it.
+        for _ in range(4):
+            big = big @ big / 2048.0
+        tg = torch.empty((n, 3), dtype=torch.float64, device="cuda")
+        tg.copy_(torch.from_numpy(targets).to("cuda", non_blocking=True))
+        got_side = ops.biot_savart_segment_eval(tg, _gpu(seg_a), _gpu(seg_b), _gpu(strength), _gpu(rc))
+    side.synchronize()
+    assert _rel(got_side, ref) <= 1.0e-12
