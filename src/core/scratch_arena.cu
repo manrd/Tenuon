@@ -30,7 +30,7 @@ void* ScratchArena::allocate_raw(
     }
 #if TENUON_GPU_ENABLED
     void* ptr = nullptr;
-    TENUON_GPU_CHECK(cudaMallocAsync(&ptr, padded, stream_handle));
+    gpu_malloc_async(&ptr, padded, stream_handle);
     return ptr;
 #else
     (void)stream_handle;

@@ -1075,6 +1075,14 @@ struct LaplaceEvalReduceFunctor {
         }
     }
 
+    /// Combine two partial accumulators (source-split reduction).
+    TENUON_HD TENUON_FORCEINLINE void combine(acc_type& dst, const acc_type& src) const noexcept {
+        dst.phi += src.phi;
+        dst.grad.x += src.grad.x;
+        dst.grad.y += src.grad.y;
+        dst.grad.z += src.grad.z;
+    }
+
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE output_type finalize(
         const target_type& /*t*/, const acc_type& acc) const noexcept {
         return acc;
@@ -1717,6 +1725,103 @@ __global__ void laplace_polygon_single_matvec_tiled_kernel(
 
 }  // namespace detail
 
+namespace detail {
+
+/// Source-split kernel for the single-layer products and the paired system.
+/// One warp serves one target. The lanes share the polygon range in strided
+/// order, write the requested matrix entries directly (neighbouring lanes
+/// write neighbouring columns) and accumulate up to kSplitRegCols right-hand
+/// side columns per pass. The lane sums are combined in lane order, so the
+/// result is deterministic and repeatable.
+template <typename OutReal, int BLOCK_SIZE, bool HAS_B, bool WANT_DOUBLE, bool WANT_RHS>
+__global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_pair_split_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* TENUON_RESTRICT sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    double* TENUON_RESTRICT out_rhs) {
+    constexpr int kWarps = BLOCK_SIZE / 32;
+    constexpr int kCols = 6;
+    __shared__ double sh_acc[WANT_RHS ? kWarps : 1][32][kCols];
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const tenuon::core::Index i = static_cast<tenuon::core::Index>(blockIdx.x) * kWarps + warp;
+    const bool valid = (i < targets.size);
+    const tenuon::core::Index np = polys_a.size;
+    const tenuon::core::Vec3<double> xp =
+        valid ? targets.load(i) : tenuon::core::Vec3<double>::zero();
+    (void)polys_b;
+    (void)pair_scale;
+    (void)sigma;
+    (void)out_rhs;
+    (void)out_double;
+
+    const tenuon::core::Index col_limit = WANT_RHS ? n_cols : 1;
+    for (tenuon::core::Index col_base = 0; col_base < col_limit; col_base += kCols) {
+        [[maybe_unused]] const tenuon::core::Index chunk =
+            WANT_RHS ? ((col_base + kCols <= n_cols) ? kCols : (n_cols - col_base)) : 0;
+        const bool write_double = WANT_DOUBLE && (col_base == 0);
+        double acc[kCols] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        if (valid) {
+            for (tenuon::core::Index j = lane; j < np; j += 32) {
+                const Polygon3DElement<double>* pb = nullptr;
+                if constexpr (HAS_B) {
+                    pb = &polys_b.at_ref(j);
+                }
+                double phi_d = 0.0;
+                double phi_s = 0.0;
+                if (write_double) {
+                    eval_polygon_pair_entry<WANT_DOUBLE, WANT_RHS>(
+                        xp, polys_a.at_ref(j), pb, pair_scale,
+                        plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
+                    if constexpr (WANT_DOUBLE) {
+                        out_double.at(i, j) = static_cast<OutReal>(phi_d);
+                    }
+                } else if constexpr (WANT_RHS) {
+                    eval_polygon_pair_entry<false, true>(
+                        xp, polys_a.at_ref(j), pb, pair_scale,
+                        plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
+                }
+                if constexpr (WANT_RHS) {
+                    const double* sig_j = sigma +
+                        static_cast<std::size_t>(j) * static_cast<std::size_t>(n_cols) +
+                        static_cast<std::size_t>(col_base);
+                    TENUON_UNROLL
+                    for (int c = 0; c < kCols; ++c) {
+                        if (c < chunk) {
+                            acc[c] += phi_s * sig_j[c];
+                        }
+                    }
+                }
+            }
+        }
+        if constexpr (WANT_RHS) {
+            TENUON_UNROLL
+            for (int c = 0; c < kCols; ++c) {
+                sh_acc[warp][lane][c] = acc[c];
+            }
+            __syncwarp();
+            if (valid && lane < chunk) {
+                double sum = sh_acc[warp][0][lane];
+                for (int q = 1; q < 32; ++q) {
+                    sum += sh_acc[warp][q][lane];
+                }
+                out_rhs[static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols) +
+                        static_cast<std::size_t>(col_base) + static_cast<std::size_t>(lane)] = sum;
+            }
+            __syncwarp();
+        }
+    }
+}
+
+}  // namespace detail
+
 inline void laplace_polygon_single_matvec_cuda(
     tenuon::core::ConstVec3AoS<double> targets,
     Polygon3DView<double> polys,
@@ -1733,11 +1838,12 @@ inline void laplace_polygon_single_matvec_cuda(
         return;
     }
     constexpr int kBlock = 128;
-    constexpr int kRegCols = 6;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
-    detail::laplace_polygon_single_matvec_tiled_kernel<kBlock, kPolygonTileSize, kRegCols>
+    constexpr int kWarps = kBlock / 32;
+    const int grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
+    detail::laplace_polygon_pair_split_kernel<double, kBlock, false, false, true>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
-            targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out);
+            targets, polys, Polygon3DView<double>{}, 0.0, sigma, n_cols, plane_limit,
+            far_field_ratio, far_mode, tenuon::core::MatrixView<double>{}, out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
@@ -1991,22 +2097,21 @@ void laplace_polygon_pair_system_cuda(
     }
 
     constexpr int kBlock = 128;
-    constexpr int kRegCols = 6;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    constexpr int kWarps = kBlock / 32;
+    const int grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
 
     auto launch_single = [&](auto wd_tag, auto wr_tag) {
         constexpr bool WD = decltype(wd_tag)::value;
         constexpr bool WR = decltype(wr_tag)::value;
-        detail::laplace_polygon_pair_system_single_tiled_kernel<
-            OutReal, kBlock, kPolygonTileSize, kRegCols, WD, WR>
+        detail::laplace_polygon_pair_split_kernel<OutReal, kBlock, false, WD, WR>
             <<<grid, kBlock, 0, stream.native_handle()>>>(
-                targets, polys_a, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out_double, out_rhs);
+                targets, polys_a, Polygon3DView<double>{}, 0.0, sigma, n_cols,
+                plane_limit, far_field_ratio, far_mode, out_double, out_rhs);
     };
     auto launch_dual = [&](auto wd_tag, auto wr_tag) {
         constexpr bool WD = decltype(wd_tag)::value;
         constexpr bool WR = decltype(wr_tag)::value;
-        detail::laplace_polygon_pair_system_dual_tiled_kernel<
-            OutReal, kBlock, kPolygonPairTileSize, kRegCols, WD, WR>
+        detail::laplace_polygon_pair_split_kernel<OutReal, kBlock, true, WD, WR>
             <<<grid, kBlock, 0, stream.native_handle()>>>(
                 targets, polys_a, polys_b, pair_scale, sigma, n_cols,
                 plane_limit, far_field_ratio, far_mode, out_double, out_rhs);
@@ -2158,6 +2263,55 @@ __global__ void laplace_polygon_velocity_double_tiled_kernel(
     }
 }
 
+/// Flat velocity tensor kernel: one thread per (target, polygon) pair.
+/// The polygon index runs fastest, so a warp writes 96 contiguous output values.
+/// Each pair is independent and costs hundreds of FP64 operations, so this
+/// mapping fills every multiprocessor also when the target count is small.
+/// The polygon element is read from global memory through the L1 cache.
+template <typename OutReal, int BLOCK_SIZE, bool DOUBLE_LAYER>
+__global__ void laplace_polygon_velocity_flat_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    PlaneLimit plane_limit,
+    double reg_radius,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    OutReal* TENUON_RESTRICT out) {
+    const std::int64_t np = polys.size;
+    const std::int64_t total = static_cast<std::int64_t>(targets.size) * np;
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        const auto i = static_cast<tenuon::core::Index>(idx / np);
+        const auto j = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(i) * np);
+        const tenuon::core::Vec3<double> xp = targets.load(i);
+        tenuon::core::Vec3<double> v{};
+        if constexpr (DOUBLE_LAYER) {
+            (void)plane_limit;
+            v = eval_laplace_polygon_double_grad<double>(
+                xp, polys.at_ref(j), reg_radius, far_field_ratio, far_mode);
+        } else {
+            (void)reg_radius;
+            v = eval_laplace_polygon_single_grad<double>(
+                xp, polys.at_ref(j), plane_limit, far_field_ratio, far_mode);
+        }
+        const std::size_t off = static_cast<std::size_t>(idx) * 3U;
+        out[off + 0U] = static_cast<OutReal>(v.x);
+        out[off + 1U] = static_cast<OutReal>(v.y);
+        out[off + 2U] = static_cast<OutReal>(v.z);
+    }
+}
+
+/// Grid size of a flat pair kernel: enough blocks for every pair, capped at
+/// a few waves of resident blocks (the kernel uses a grid-stride loop).
+inline int flat_pair_grid(std::int64_t total, int block_size) {
+    const std::int64_t want = (total + block_size - 1) / block_size;
+    const std::int64_t cap =
+        static_cast<std::int64_t>(tenuon::core::current_device_sm_count()) * 32;
+    return static_cast<int>(want < cap ? want : cap);
+}
+
 }  // namespace detail
 
 /// Evaluate left-to-right weighted sum of double-layer matrices on CUDA (zero-spill tiled).
@@ -2216,11 +2370,10 @@ void laplace_polygon_velocity_single_cuda(
         throw std::invalid_argument("velocity_single output pointer must not be null.");
     }
     constexpr int kBlock = 128;
-    constexpr int kTile = 16;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
-    detail::laplace_polygon_velocity_single_tiled_kernel<OutReal, kBlock, kTile>
-        <<<grid, kBlock, 0, stream.native_handle()>>>(
-            targets, polys, plane_limit, far_field_ratio, far_mode, out);
+    const std::int64_t total = static_cast<std::int64_t>(targets.size) * polys.size;
+    detail::laplace_polygon_velocity_flat_kernel<OutReal, kBlock, false>
+        <<<detail::flat_pair_grid(total, kBlock), kBlock, 0, stream.native_handle()>>>(
+            targets, polys, plane_limit, 0.0, far_field_ratio, far_mode, out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
@@ -2243,11 +2396,10 @@ void laplace_polygon_velocity_double_cuda(
         throw std::invalid_argument("velocity_double output pointer must not be null.");
     }
     constexpr int kBlock = 128;
-    constexpr int kTile = 16;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
-    detail::laplace_polygon_velocity_double_tiled_kernel<OutReal, kBlock, kTile>
-        <<<grid, kBlock, 0, stream.native_handle()>>>(
-            targets, polys, reg_radius, far_field_ratio, far_mode, out);
+    const std::int64_t total = static_cast<std::int64_t>(targets.size) * polys.size;
+    detail::laplace_polygon_velocity_flat_kernel<OutReal, kBlock, true>
+        <<<detail::flat_pair_grid(total, kBlock), kBlock, 0, stream.native_handle()>>>(
+            targets, polys, PlaneLimit::MinusNormal, reg_radius, far_field_ratio, far_mode, out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 #endif

@@ -1,6 +1,8 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -108,5 +110,51 @@ inline void require_gpu_stream(const Stream& stream, const char* caller) {
             " requires a valid non-null GPU stream (CPU or moved-from streams are not allowed)");
     }
 }
+
+#if TENUON_GPU_ENABLED
+/// Allocate stream-ordered device memory from the Tenuon memory pool of the
+/// current device. The pool keeps freed memory cached between calls. Release
+/// the memory with cudaFreeAsync (hipFreeAsync on ROCm) on an ordered stream.
+/// ROCm builds and devices without memory pool support use the default pool.
+void gpu_malloc_async(void** ptr, std::size_t bytes, Stream::NativeHandle stream_handle);
+#endif
+
+#if TENUON_GPU_ENABLED
+/// Return the multiprocessor count of the current GPU device.
+/// The first query of each device reads the device attribute. Later queries read a cache.
+/// Launch heuristics use the value to decide if a grid fills the device.
+/// The function returns 1 if the query fails.
+inline int current_device_sm_count() noexcept {
+    constexpr int kMaxDevices = 64;
+    static std::atomic<int> cache[kMaxDevices] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return 1;
+    }
+    if (dev < kMaxDevices) {
+        const int cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached > 0) {
+            return cached;
+        }
+    }
+    int count = 0;
+#if TENUON_ROCM_ENABLED && !TENUON_CUDA_ENABLED
+    if (hipDeviceGetAttribute(&count, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess) {
+        count = 0;
+    }
+#else
+    if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        count = 0;
+    }
+#endif
+    if (count <= 0) {
+        return 1;
+    }
+    if (dev < kMaxDevices) {
+        cache[dev].store(count, std::memory_order_relaxed);
+    }
+    return count;
+}
+#endif
 
 }  // namespace tenuon::core

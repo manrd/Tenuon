@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "tenuon/core/config.hpp"
+#include "tenuon/core/math_types.hpp"
 #include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/scratch_arena.hpp"
 #include "tenuon/core/stream.hpp"
@@ -195,7 +196,7 @@ TENUON_HD TENUON_FORCEINLINE bool block3_check_row(
         scl += std::abs(term);
     }
     const Real bound = Real(8) * static_cast<Real>(n3 + 1) * std::numeric_limits<Real>::epsilon();
-    return std::isfinite(err) && std::isfinite(scl) && std::abs(err) <= bound * scl;
+    return tenuon::core::Math<Real>::isfinite(err) && tenuon::core::Math<Real>::isfinite(scl) && std::abs(err) <= bound * scl;
 }
 
 }  // namespace detail
@@ -291,7 +292,7 @@ inline void block3_schur_reduce_cpu(
                         }
                     }
                     const Real d = w[pivot * w_stride + v];
-                    if (d == Real(0) || !std::isfinite(d)) {
+                    if (d == Real(0) || !tenuon::core::Math<Real>::isfinite(d)) {
                         bad[k] = true;
                         break;
                     }
@@ -702,7 +703,7 @@ __global__ void block3_schur_reduce_kernel(
                 const Real d = w[piv * w_stride + v];
                 s_pivot = piv;
                 s_d = d;
-                if (d == Real(0) || !std::isfinite(d)) {
+                if (d == Real(0) || !tenuon::core::Math<Real>::isfinite(d)) {
                     s_bad = 1;
                     bad[k] = true;
                 } else {

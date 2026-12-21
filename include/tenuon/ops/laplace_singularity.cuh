@@ -140,6 +140,80 @@ __global__ void laplace_line_singularity_eval_kernel(
     }
 }
 
+/// Source-split kernel: LANES threads share the sources of one target and
+/// combine their partial sums in lane order (deterministic). Used while the
+/// target count alone cannot fill the device.
+template <typename Real, int BLOCK, int LANES>
+__global__ void __launch_bounds__(BLOCK) laplace_line_singularity_split_kernel(
+    const Real* __restrict__ targets,
+    tenuon::core::Index n_t,
+    const Real* __restrict__ sources,
+    const Real* __restrict__ monopole,
+    const Real* __restrict__ dipole,
+    tenuon::core::Index n_s,
+    Real* __restrict__ out) {
+    using M = tenuon::core::Math<Real>;
+    constexpr int kGroups = BLOCK / LANES;
+    __shared__ Real sh[kGroups][LANES][3];
+    __shared__ int sh_zero[kGroups];
+    const int group = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) % LANES;
+    const tenuon::core::Index i = static_cast<tenuon::core::Index>(blockIdx.x) * kGroups + group;
+    const bool valid = (i < n_t);
+    if (lane == 0) {
+        sh_zero[group] = 0;
+    }
+    __syncthreads();
+    Real ux = Real(0);
+    Real uy = Real(0);
+    Real uz = Real(0);
+    if (valid) {
+        const std::size_t ti = static_cast<std::size_t>(i) * 3U;
+        const Real tx = targets[ti + 0U];
+        const Real ty = targets[ti + 1U];
+        const Real tz = targets[ti + 2U];
+        bool hit_zero = false;
+        for (tenuon::core::Index k = lane; k < n_s; k += LANES) {
+            const std::size_t si = static_cast<std::size_t>(k) * 3U;
+            const Real rx = tx - sources[si + 0U];
+            const Real ry = ty - sources[si + 1U];
+            const Real rz = tz - sources[si + 2U];
+            const Real r2 = rx * rx + ry * ry + rz * rz;
+            if (r2 == Real(0)) {
+                hit_zero = true;
+            } else {
+                const Real inv_r = Real(1) / M::sqrt(r2);
+                const Real inv_r2 = inv_r * inv_r;
+                const Real inv_r3 = inv_r2 * inv_r;
+                const Real dx = dipole[si + 0U];
+                const Real dy = dipole[si + 1U];
+                const Real dz = dipole[si + 2U];
+                const Real dot_rd = rx * dx + ry * dy + rz * dz;
+                const Real radial = monopole[k] - Real(3) * dot_rd * inv_r2;
+                ux += (radial * rx + dx) * inv_r3;
+                uy += (radial * ry + dy) * inv_r3;
+                uz += (radial * rz + dz) * inv_r3;
+            }
+        }
+        if (hit_zero) {
+            sh_zero[group] = 1;
+        }
+    }
+    sh[group][lane][0] = ux;
+    sh[group][lane][1] = uy;
+    sh[group][lane][2] = uz;
+    __syncthreads();
+    if (valid && lane < 3) {
+        Real total = sh[group][0][lane];
+        for (int q = 1; q < LANES; ++q) {
+            total += sh[group][q][lane];
+        }
+        const std::size_t oi = static_cast<std::size_t>(i) * 3U + static_cast<std::size_t>(lane);
+        out[oi] = (sh_zero[group] != 0) ? std::numeric_limits<Real>::quiet_NaN()
+                                        : total * laplace_singularity_inv_4pi<Real>();
+    }
+}
+
 #endif
 
 }  // namespace detail
@@ -245,6 +319,20 @@ inline void laplace_line_singularity_eval_cuda(
         return;
     }
     constexpr int kTile = 128;
+    const std::int64_t sm_count = tenuon::core::current_device_sm_count();
+    if (static_cast<std::int64_t>(n_t) < 256 * sm_count) {
+        if (static_cast<std::int64_t>(n_t) < 8 * sm_count && n_s >= kTile) {
+            detail::laplace_line_singularity_split_kernel<Real, kTile, kTile>
+                <<<static_cast<unsigned int>(n_t), kTile, 0, stream.native_handle()>>>(
+                    targets, n_t, sources, monopole, dipole, n_s, out);
+        } else {
+            detail::laplace_line_singularity_split_kernel<Real, kTile, 32>
+                <<<static_cast<unsigned int>((n_t + 3) / 4), kTile, 0, stream.native_handle()>>>(
+                    targets, n_t, sources, monopole, dipole, n_s, out);
+        }
+        TENUON_GPU_CHECK(cudaGetLastError());
+        return;
+    }
     const unsigned int grid =
         static_cast<unsigned int>((n_t + static_cast<tenuon::core::Index>(kTile) - 1) /
                                   static_cast<tenuon::core::Index>(kTile));

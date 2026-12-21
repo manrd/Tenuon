@@ -327,6 +327,116 @@ def test_laplace_cuda_parity_torch():
     assert np.allclose(pair_r_gpu.cpu().numpy(), pair_r_cpu, rtol=1e-12, atol=1e-13)
 
 
+@pytest.mark.cuda
+def test_cuda_interact_dispatch_parity():
+    """Verify CUDA paths that instantiate the shared interact templates."""
+    if "cuda" not in tenuon.available_backends():
+        pytest.skip("CUDA backend not enabled in this build")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("No CUDA GPU available")
+
+    def to_gpu(arr):
+        return torch.as_tensor(arr, device="cuda")
+
+    rng = np.random.default_rng(20261220)
+    for dtype, tol in ((np.float64, 1e-12), (np.float32, 1e-5)):
+        n = 131
+        x = rng.standard_normal(n).astype(dtype)
+        y = rng.standard_normal(n).astype(dtype)
+        z = rng.standard_normal(n).astype(dtype)
+
+        y_cpu = y.copy()
+        ops.axpby(2.5, x, -0.75, y_cpu)
+        w_cpu = np.empty_like(x)
+        ops.axpbypcz(1.25, x, -0.5, y, 0.375, z, 0.125, out=w_cpu)
+
+        x_gpu = to_gpu(x)
+        y_gpu = to_gpu(y)
+        z_gpu = to_gpu(z)
+        y_ax_gpu = y_gpu.clone()
+        ops.axpby(2.5, x_gpu, -0.75, y_ax_gpu)
+        w_gpu = torch.empty_like(x_gpu)
+        ops.axpbypcz(1.25, x_gpu, -0.5, y_gpu, 0.375, z_gpu, 0.125, out=w_gpu)
+        torch.cuda.synchronize()
+        np.testing.assert_allclose(y_ax_gpu.cpu().numpy(), y_cpu, rtol=tol, atol=tol)
+        np.testing.assert_allclose(w_gpu.cpu().numpy(), w_cpu, rtol=tol, atol=tol)
+
+        px = rng.standard_normal((37, 3)).astype(dtype)
+        v1 = rng.standard_normal((37, 3)).astype(dtype)
+        v2 = rng.standard_normal((37, 3)).astype(dtype)
+        px_cpu = px.copy()
+        ops.fused_update_vec3(px_cpu, 0.5, v1, -0.25, v2, (0.1, 0.2, 0.3))
+        px_gpu = to_gpu(px)
+        ops.fused_update_vec3(px_gpu, 0.5, to_gpu(v1), -0.25, to_gpu(v2), (0.1, 0.2, 0.3))
+        torch.cuda.synchronize()
+        np.testing.assert_allclose(px_gpu.cpu().numpy(), px_cpu, rtol=tol, atol=tol)
+
+        nt, ns = 9, 13
+        targets = rng.uniform(-2.0, 2.0, size=(nt, 3)).astype(dtype)
+        normals = rng.normal(size=(nt, 3)).astype(dtype)
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        seg_a = rng.uniform(-2.0, 2.0, size=(ns, 3)).astype(dtype)
+        seg_b = seg_a + rng.uniform(0.2, 0.8, size=(ns, 3)).astype(dtype)
+        strength = rng.uniform(-2.0, 2.0, size=(ns,)).astype(dtype)
+        ray_dir = rng.normal(size=(ns, 3)).astype(dtype)
+        ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+
+        seg_eval_cpu = ops.biot_savart_segment_eval(
+            targets, seg_a, seg_b, strength, 0.05, regularization="finite_scully"
+        )
+        seg_eval_gpu = ops.biot_savart_segment_eval(
+            to_gpu(targets), to_gpu(seg_a), to_gpu(seg_b), to_gpu(strength), 0.05,
+            regularization="finite_scully",
+        )
+        seg_mat_cpu = ops.biot_savart_segment_matrix(
+            targets, normals, seg_a, seg_b, 0.05, regularization="finite_scully"
+        )
+        seg_mat_gpu = ops.biot_savart_segment_matrix(
+            to_gpu(targets), to_gpu(normals), to_gpu(seg_a), to_gpu(seg_b), 0.05,
+            regularization="finite_scully",
+        )
+        ray_eval_cpu = ops.biot_savart_ray_eval(
+            targets, seg_a, ray_dir, strength, 0.05, regularization="algebraic"
+        )
+        ray_eval_gpu = ops.biot_savart_ray_eval(
+            to_gpu(targets), to_gpu(seg_a), to_gpu(ray_dir), to_gpu(strength), 0.05,
+            regularization="algebraic",
+        )
+        ray_mat_cpu = ops.biot_savart_ray_matrix(
+            targets, normals, seg_a, ray_dir, 0.05, regularization="algebraic"
+        )
+        ray_mat_gpu = ops.biot_savart_ray_matrix(
+            to_gpu(targets), to_gpu(normals), to_gpu(seg_a), to_gpu(ray_dir), 0.05,
+            regularization="algebraic",
+        )
+        torch.cuda.synchronize()
+        for gpu_arr, cpu_arr in (
+            (seg_eval_gpu, seg_eval_cpu),
+            (seg_mat_gpu, seg_mat_cpu),
+            (ray_eval_gpu, ray_eval_cpu),
+            (ray_mat_gpu, ray_mat_cpu),
+        ):
+            np.testing.assert_allclose(gpu_arr.cpu().numpy(), cpu_arr, rtol=tol, atol=tol)
+
+    corners = _build_unit_icosphere_triangles(subdivisions=1)
+    tgt = np.array([[0.1, -0.2, 0.05], [3.0, -1.5, 0.8]], dtype=np.float64)
+    single = rng.standard_normal(corners.shape[0])
+    double = rng.standard_normal(corners.shape[0])
+    geom_cpu = ops.precompute_polygons_3d(corners)
+    phi_cpu, grad_cpu = ops.laplace_polygon_eval(
+        tgt, geom_cpu, single_density=single, double_density=double, far_field_ratio=5.0
+    )
+    geom_gpu = ops.precompute_polygons_3d(to_gpu(corners))
+    phi_gpu, grad_gpu = ops.laplace_polygon_eval(
+        to_gpu(tgt), geom_gpu, single_density=to_gpu(single),
+        double_density=to_gpu(double), far_field_ratio=5.0,
+    )
+    torch.cuda.synchronize()
+    np.testing.assert_allclose(phi_gpu.cpu().numpy(), phi_cpu, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(grad_gpu.cpu().numpy(), grad_cpu, rtol=1e-12, atol=1e-12)
+
+
 def test_laplace_readonly_inputs_and_num_threads():
     corners = _build_unit_icosphere_triangles(subdivisions=1)
     targets = np.array([[0.1, -0.2, 0.05], [3.0, -1.5, 0.8], [0.5, 0.2, -0.4]], dtype=np.float64)

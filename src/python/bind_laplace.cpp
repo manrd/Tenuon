@@ -37,10 +37,11 @@ struct PyDenseLU {
     std::variant<tenuon::ops::DenseLU<float>, tenuon::ops::DenseLU<double>> solver;
     std::string dtype_name;
 
-    explicit PyDenseLU(const std::string& dtype) : dtype_name(dtype) {
+    explicit PyDenseLU(const std::string& dtype, bool mixed_precision = false) : dtype_name(dtype) {
         if (dtype == "float64" || dtype == "f64") {
             dtype_name = "float64";
             solver.emplace<tenuon::ops::DenseLU<double>>();
+            std::get<tenuon::ops::DenseLU<double>>(solver).set_mixed_precision(mixed_precision);
         } else if (dtype == "float32" || dtype == "f32") {
             dtype_name = "float32";
             solver.emplace<tenuon::ops::DenseLU<float>>();
@@ -254,7 +255,8 @@ void bind_laplace(nb::module_& m) {
         .def_prop_ro("backend", [](const PyPolygon3DGeom& g) { return backend_name(g.backend); });
 
     nb::class_<PyDenseLU>(m, "DenseLU")
-        .def(nb::init<const std::string&>(), nb::arg("dtype") = "float64")
+        .def(nb::init<const std::string&, bool>(), nb::arg("dtype") = "float64",
+             nb::kw_only(), nb::arg("mixed_precision") = false)
         .def("factorize", &PyDenseLU::factorize, nb::arg("matrix"), nb::arg("stream") = nullptr)
         .def("solve", &PyDenseLU::solve, nb::arg("rhs"), nb::arg("stream") = nullptr)
         .def_prop_ro("dtype", [](const PyDenseLU& d) { return d.dtype_name; })
@@ -263,6 +265,15 @@ void bind_laplace(nb::module_& m) {
         })
         .def_prop_ro("is_factorized", [](const PyDenseLU& d) {
             return std::visit([](const auto& s) { return s.is_factorized(); }, d.solver);
+        })
+        .def_prop_ro("mixed_precision", [](const PyDenseLU& d) {
+            return std::visit([](const auto& s) { return s.mixed_precision(); }, d.solver);
+        })
+        .def_prop_ro("last_refinement_iterations", [](const PyDenseLU& d) {
+            return std::visit([](const auto& s) { return s.last_refinement_iterations(); }, d.solver);
+        })
+        .def_prop_ro("refinement_fallback", [](const PyDenseLU& d) {
+            return std::visit([](const auto& s) { return s.refinement_fallback(); }, d.solver);
         });
 
     m.def(

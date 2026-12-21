@@ -93,6 +93,45 @@ void test_buffer_invariants(tenuon::core::Backend backend) {
 }
 
 template <typename Real>
+void test_async_buffer_release(tenuon::core::Backend backend) {
+    using namespace tenuon::core;
+
+    Stream stream(backend);
+    constexpr std::size_t kCount = 4096U;
+    std::vector<Real> h_in(kCount);
+    std::vector<Real> h_out(kCount, Real(0));
+    for (std::size_t i = 0; i < kCount; ++i) {
+        h_in[i] = static_cast<Real>(i) * Real(0.5) - Real(7.0);
+    }
+
+    // Release each buffer while the stream still holds its queued copy. A
+    // synchronous cudaFree on pool memory corrupts the CUDA memory pool
+    // bookkeeping, which later shows up as an illegal memory access in an
+    // unrelated kernel. This loop is the lifetime pattern the gate exercised.
+    for (int it = 0; it < 32; ++it) {
+        DeviceBuffer<Real> buf(kCount, stream, backend);
+        buf.copy_from_host(h_in.data(), kCount, stream);
+    }
+    stream.synchronize();
+
+    // The pool must still serve a correct allocation after the releases.
+    DeviceBuffer<Real> check(kCount, stream, backend);
+    check.copy_from_host(h_in.data(), kCount, stream);
+    check.copy_to_host(h_out.data(), kCount, stream);
+    stream.synchronize();
+    for (std::size_t i = 0; i < kCount; ++i) {
+        TENUON_TEST_CHECK(h_out[i] == h_in[i]);
+    }
+
+    // An explicit release on a stream must also leave the pool usable.
+    DeviceBuffer<Real> explicit_buf(kCount, stream, backend);
+    explicit_buf.copy_from_host(h_in.data(), kCount, stream);
+    explicit_buf.clear_and_free(stream);
+    TENUON_TEST_CHECK(explicit_buf.empty());
+    stream.synchronize();
+}
+
+template <typename Real>
 void test_math_and_views() {
     using namespace tenuon::core;
 
@@ -225,10 +264,14 @@ int main() {
 
     test_buffer_invariants<float>(tenuon::core::Backend::Cpu);
     test_buffer_invariants<double>(tenuon::core::Backend::Cpu);
+    test_async_buffer_release<float>(tenuon::core::Backend::Cpu);
+    test_async_buffer_release<double>(tenuon::core::Backend::Cpu);
 
     if (tenuon::core::has_cuda_backend()) {
         test_buffer_invariants<float>(tenuon::core::Backend::Cuda);
         test_buffer_invariants<double>(tenuon::core::Backend::Cuda);
+        test_async_buffer_release<float>(tenuon::core::Backend::Cuda);
+        test_async_buffer_release<double>(tenuon::core::Backend::Cuda);
         std::cout << "test_core_buffers: CPU + CUDA passed\n";
     } else {
         std::cout << "test_core_buffers: CPU passed (CUDA unavailable)\n";

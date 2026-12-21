@@ -3,10 +3,81 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 
-from tenuon import _tenuon
+from tenuon import _tenuon as _tenuon_ext
 from tenuon._tenuon import DenseLU, Polygon3DGeom
+
+
+def _torch_on_default_stream(torch, device_index: int) -> bool:
+    """Return True when the current PyTorch stream of the device is the legacy default stream."""
+    raw = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+    if raw is not None:
+        return int(raw(device_index)) == 0
+    return int(torch.cuda.current_stream(device_index).cuda_stream) == 0
+
+
+def _dlpack_fast_call(fn):
+    """Wrap an extension function so that PyTorch CUDA tensors cross as DLPack capsules.
+
+    ``torch.Tensor.__dlpack__`` is a Python-level method that costs several
+    microseconds per tensor. When the current PyTorch stream is the legacy
+    default stream, ``__dlpack__`` does not synchronize any stream, so the
+    capsule of ``torch.utils.dlpack.to_dlpack`` gives the same result at a
+    fraction of the cost. In every other case the arguments pass unchanged.
+    """
+
+    def call(*args, **kwargs):
+        torch = sys.modules.get("torch")
+        if torch is None:
+            return fn(*args, **kwargs)
+        tensor_type = torch.Tensor
+        device = -1
+        for value in args:
+            if type(value) is tensor_type and value.is_cuda:
+                device = value.get_device()
+                break
+        if device < 0:
+            for value in kwargs.values():
+                if type(value) is tensor_type and value.is_cuda:
+                    device = value.get_device()
+                    break
+        if device < 0 or not _torch_on_default_stream(torch, device):
+            return fn(*args, **kwargs)
+        to_capsule = torch.utils.dlpack.to_dlpack
+        args = tuple(
+            to_capsule(v) if (type(v) is tensor_type and v.is_cuda and not v.requires_grad) else v
+            for v in args
+        )
+        if kwargs:
+            kwargs = {
+                k: (to_capsule(v) if (type(v) is tensor_type and v.is_cuda and not v.requires_grad) else v)
+                for k, v in kwargs.items()
+            }
+        return fn(*args, **kwargs)
+
+    call.__name__ = getattr(fn, "__name__", "call")
+    call.__doc__ = getattr(fn, "__doc__", None)
+    return call
+
+
+class _ExtensionProxy:
+    """Attribute proxy over the compiled extension with the DLPack fast path on its functions."""
+
+    def __init__(self, module) -> None:
+        self._module = module
+
+    def __getattr__(self, name: str):
+        value = getattr(self._module, name)
+        if callable(value) and not isinstance(value, type):
+            value = _dlpack_fast_call(value)
+        setattr(self, name, value)
+        return value
+
+
+_tenuon = _ExtensionProxy(_tenuon_ext)
 
 _F64_DTYPE = np.dtype(np.float64)
 _F32_DTYPE = np.dtype(np.float32)

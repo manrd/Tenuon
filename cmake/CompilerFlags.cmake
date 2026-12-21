@@ -4,9 +4,11 @@
 #
 # Floating-Point Policy:
 #   - Strict IEEE-754 arithmetic is the default (/fp:precise on MSVC; no fast-math).
-#   - Hardware FMA contraction (--fmad=true on nvcc, standard FMA intrinsics on CPU)
-#     stays enabled by default; cross-backend numerical parity is verified to < 1e-12
-#     relative L2 in FP64 and < 1e-5 in FP32.
+#   - Automatic FMA contraction is disabled on device code (--fmad=false on nvcc)
+#     so device arithmetic matches host evaluation order bit for bit. Explicit
+#     fused operations use Math<Real>::fma on both backends.
+#   - Cross-backend numerical parity is verified to < 1e-12 relative L2 in FP64
+#     and < 1e-5 in FP32.
 #   - Opt-in fast math (TENUON_INTERACT_FAST_MATH=ON) is scoped strictly to CUDA
 #     interact/ops targets.
 
@@ -59,6 +61,7 @@ function(tenuon_apply_cuda_flags target_name allow_fast_math)
     target_compile_options(${target_name} PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
         $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
     )
 
     if(TENUON_PTXAS_VERBOSE)
