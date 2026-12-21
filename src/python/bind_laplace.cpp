@@ -52,15 +52,16 @@ struct PyDenseLU {
 
     void factorize(const nb::ndarray<>& mat, const tenuon::core::Stream* stream_ptr) {
         const auto layout = require_2d_contiguous_layout(mat, "matrix");
-        if (layout != tenuon::core::Layout::ColMajor) {
+        const auto rows = tenuon::core::checked_index(mat.shape(0), "matrix.rows");
+        const auto cols = tenuon::core::checked_index(mat.shape(1), "matrix.cols");
+        if (layout != tenuon::core::Layout::ColMajor && !(rows <= 1U && cols <= 1U)) {
             throw nb::value_error("DenseLU.factorize requires a ColMajor (F-contiguous) square matrix");
         }
+        const auto eff_layout = tenuon::core::Layout::ColMajor;
         const auto backend = backend_from_dlpack(mat, "matrix");
         if (!tenuon::core::is_gpu_backend(backend)) {
             throw nb::value_error("DenseLU.factorize requires a GPU array (CUDA or ROCm)");
         }
-        const auto rows = tenuon::core::checked_index(mat.shape(0), "matrix.rows");
-        const auto cols = tenuon::core::checked_index(mat.shape(1), "matrix.cols");
         const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "DenseLU.factorize");
 
         if (dtype_name == "float64") {
@@ -68,7 +69,7 @@ struct PyDenseLU {
                 throw nb::value_error("DenseLU(float64) requires a float64 matrix");
             }
             auto view = tenuon::core::MatrixView<double>::make(
-                static_cast<double*>(mat.data()), rows, cols, layout);
+                static_cast<double*>(mat.data()), rows, cols, eff_layout);
             nb::gil_scoped_release release;
             std::get<tenuon::ops::DenseLU<double>>(solver).factorize(view, st);
         } else {
@@ -76,7 +77,7 @@ struct PyDenseLU {
                 throw nb::value_error("DenseLU(float32) requires a float32 matrix");
             }
             auto view = tenuon::core::MatrixView<float>::make(
-                static_cast<float*>(mat.data()), rows, cols, layout);
+                static_cast<float*>(mat.data()), rows, cols, eff_layout);
             nb::gil_scoped_release release;
             std::get<tenuon::ops::DenseLU<float>>(solver).factorize(view, st);
         }
@@ -84,15 +85,16 @@ struct PyDenseLU {
 
     void solve(const nb::ndarray<>& rhs, const tenuon::core::Stream* stream_ptr) const {
         const auto layout = require_2d_contiguous_layout(rhs, "rhs");
-        if (layout != tenuon::core::Layout::ColMajor) {
+        const auto rows = tenuon::core::checked_index(rhs.shape(0), "rhs.rows");
+        const auto cols = tenuon::core::checked_index(rhs.shape(1), "rhs.cols");
+        if (layout != tenuon::core::Layout::ColMajor && !(cols <= 1U && (rows <= 1U || rhs.stride(0) == 1))) {
             throw nb::value_error("DenseLU.solve requires a ColMajor (F-contiguous) rhs matrix");
         }
+        const auto eff_layout = tenuon::core::Layout::ColMajor;
         const auto backend = backend_from_dlpack(rhs, "rhs");
         if (!tenuon::core::is_gpu_backend(backend)) {
             throw nb::value_error("DenseLU.solve requires a GPU array (CUDA or ROCm)");
         }
-        const auto rows = tenuon::core::checked_index(rhs.shape(0), "rhs.rows");
-        const auto cols = tenuon::core::checked_index(rhs.shape(1), "rhs.cols");
         const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "DenseLU.solve");
 
         if (dtype_name == "float64") {
@@ -100,7 +102,7 @@ struct PyDenseLU {
                 throw nb::value_error("DenseLU(float64) requires a float64 rhs");
             }
             auto view = tenuon::core::MatrixView<double>::make(
-                static_cast<double*>(rhs.data()), rows, cols, layout);
+                static_cast<double*>(rhs.data()), rows, cols, eff_layout);
             nb::gil_scoped_release release;
             std::get<tenuon::ops::DenseLU<double>>(solver).solve(view, st);
         } else {
@@ -108,7 +110,7 @@ struct PyDenseLU {
                 throw nb::value_error("DenseLU(float32) requires a float32 rhs");
             }
             auto view = tenuon::core::MatrixView<float>::make(
-                static_cast<float*>(rhs.data()), rows, cols, layout);
+                static_cast<float*>(rhs.data()), rows, cols, eff_layout);
             nb::gil_scoped_release release;
             std::get<tenuon::ops::DenseLU<float>>(solver).solve(view, st);
         }

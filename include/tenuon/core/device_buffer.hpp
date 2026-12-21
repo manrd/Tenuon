@@ -319,6 +319,8 @@ private:
     std::size_t capacity_ = 0U;
     Backend backend_ = Backend::Cpu;
     int device_id_ = 0;
+    // Raw handle of the allocating stream. If the caller destroys the buffer
+    // without passing a stream, the allocating stream must still be alive.
     Stream::NativeHandle alloc_stream_ = nullptr;
 };
 

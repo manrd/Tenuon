@@ -221,10 +221,14 @@ def test_device_pool_reuse_after_free():
 
 
 def _lu_available() -> bool:
+    import tenuon
+
+    if not tenuon.cusolver_compiled():
+        return False
     try:
         ops.DenseLU("float64").factorize(torch.eye(4, dtype=torch.float64, device="cuda").t().contiguous().t())
         return True
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         return False
 
 

@@ -4,9 +4,26 @@
 from __future__ import annotations
 
 import atexit
+import os
+from pathlib import Path
 
-from tenuon import _tenuon, ops
-from tenuon._tenuon import (
+
+def _register_windows_cuda_dll_dirs() -> None:
+    """Register CUDA bin directory on Windows so CUDA and cuSOLVER DLLs resolve."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    cuda_path = os.environ.get("CUDA_PATH")
+    if not cuda_path:
+        return
+    bin_dir = Path(cuda_path) / "bin"
+    if bin_dir.is_dir():
+        os.add_dll_directory(str(bin_dir))
+
+
+_register_windows_cuda_dll_dirs()
+
+from tenuon import _tenuon, ops  # noqa: E402
+from tenuon._tenuon import (  # noqa: E402
     DeviceBuffer,
     Stream,
     available_backends,
