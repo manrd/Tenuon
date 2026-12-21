@@ -996,6 +996,57 @@ TENUON_HD void reduce_polyline_vjp_source(
     }
 }
 
+/// Reduce partial sums laid out with 29 slots per source (all gradient kinds),
+/// in ascending partial order 0..nb-1.
+template <typename Real>
+TENUON_HD void reduce_polyline_vjp_source_strided(
+    tenuon::core::Index j,
+    tenuon::core::Index ns,
+    tenuon::core::Index nb,
+    bool has_nodes,
+    bool has_chain,
+    const Real* TENUON_RESTRICT part,
+    PolylineVjpOut<Real>& out) noexcept {
+    constexpr std::size_t kSlots = 29U;
+    Real a[kSlots];
+    for (std::size_t q = 0; q < kSlots; ++q) {
+        a[q] = Real(0);
+    }
+    for (tenuon::core::Index b = 0; b < nb; ++b) {
+        const Real* slot = part + (static_cast<std::size_t>(b) * static_cast<std::size_t>(ns) +
+                                   static_cast<std::size_t>(j)) * kSlots;
+        TENUON_UNROLL
+        for (std::size_t q = 0; q < kSlots; ++q) {
+            a[q] += slot[q];
+        }
+    }
+    const std::size_t j3 = static_cast<std::size_t>(j) * 3U;
+    TENUON_UNROLL
+    for (std::size_t c = 0; c < 3U; ++c) {
+        out.g_seg_a[j3 + c] = a[0U + c];
+        out.g_seg_b[j3 + c] = a[3U + c];
+        out.g_end_a[j3 + c] = a[6U + c];
+        out.g_end_b[j3 + c] = a[9U + c];
+        out.g_ray_dir[j3 + c] = a[12U + c];
+    }
+    out.g_src_rc2[j] = a[15];
+    out.g_weight[j] = a[16];
+    if (has_nodes && out.g_node_a != nullptr && out.g_node_b != nullptr) {
+        TENUON_UNROLL
+        for (std::size_t c = 0; c < 3U; ++c) {
+            out.g_node_a[j3 + c] = a[17U + c];
+            out.g_node_b[j3 + c] = a[20U + c];
+        }
+    }
+    if (has_chain && out.g_chain_end_a != nullptr && out.g_chain_end_b != nullptr) {
+        TENUON_UNROLL
+        for (std::size_t c = 0; c < 3U; ++c) {
+            out.g_chain_end_a[j3 + c] = a[23U + c];
+            out.g_chain_end_b[j3 + c] = a[26U + c];
+        }
+    }
+}
+
 /// CPU scalar implementation of masked open-polyline forward evaluation.
 template <typename Real>
 void biot_savart_open_polyline_masked_forward_cpu(
@@ -1248,6 +1299,230 @@ void biot_savart_2d_proj_vjp_cpu(
     out.g_axis[2] = d2;
 }
 
+/// Per-target data shared by all pairs of one target in the pair-parallel VJP.
+template <typename Real>
+struct VjpTargetCtx {
+    tenuon::core::Vec3<Real> p;
+    tenuon::core::Vec3<Real> x;
+    Real tg_rc2;
+    std::int64_t tg;
+    std::int64_t own;
+    std::int64_t edge;
+    bool use_cross;
+    const Real* adj_row;
+};
+
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE VjpTargetCtx<Real> make_vjp_target_ctx(
+    tenuon::core::Index i,
+    const MaskedTargetView<Real>& targets,
+    const MaskedPolylineView<Real>& sources,
+    const Real* TENUON_RESTRICT adj_matrix,
+    tenuon::core::Index n_cols,
+    bool has_adj_matrix) noexcept {
+    VjpTargetCtx<Real> t{};
+    t.p = targets.load_pos(i);
+    t.x = targets.load_vec(i);
+    t.use_cross = targets.use_cross_group && targets.has_group() &&
+                  sources.has_group() && targets.target_rc2 != nullptr;
+    t.tg = t.use_cross ? targets.load_group(i) : 0;
+    t.tg_rc2 = t.use_cross ? targets.target_rc2[i] : Real(0);
+    t.own = targets.load_id(i);
+    t.edge = targets.load_edge(i);
+    t.adj_row = has_adj_matrix
+        ? (adj_matrix + static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols))
+        : nullptr;
+    return t;
+}
+
+/// References to the source-side gradient accumulators of one source. The pair
+/// function adds its contribution to them, so the caller can keep them in
+/// shared memory (registers stay free for the pair arithmetic).
+template <typename Real>
+struct VjpSrcGradRef {
+    tenuon::core::Vec3<Real>& ga;
+    tenuon::core::Vec3<Real>& gb;
+    tenuon::core::Vec3<Real>& gat;
+    tenuon::core::Vec3<Real>& gbt;
+    tenuon::core::Vec3<Real>& gd;
+    tenuon::core::Vec3<Real>& gak;
+    tenuon::core::Vec3<Real>& gbk;
+    tenuon::core::Vec3<Real>& gae;
+    tenuon::core::Vec3<Real>& gbe;
+    Real& grc2;
+    Real& gw;
+};
+
+/// Accumulator slots of one source in the order of vjp_src_block_stride:
+/// ga, gb, gat, gbt, gd (0..14), grc2 (15), gw (16), gak, gbk (17..22), gae, gbe (23..28).
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE VjpSrcGradRef<Real> vjp_slot_refs(Real* slot) noexcept {
+    using V3 = tenuon::core::Vec3<Real>;
+    return {*reinterpret_cast<V3*>(slot + 0), *reinterpret_cast<V3*>(slot + 3),
+            *reinterpret_cast<V3*>(slot + 6), *reinterpret_cast<V3*>(slot + 9),
+            *reinterpret_cast<V3*>(slot + 12), *reinterpret_cast<V3*>(slot + 17),
+            *reinterpret_cast<V3*>(slot + 20), *reinterpret_cast<V3*>(slot + 23),
+            *reinterpret_cast<V3*>(slot + 26), slot[15], slot[16]};
+}
+
+/// Forward velocity of the side legs of source k (no chain continuation).
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> vjp_side_legs_fwd(
+    const VjpTargetCtx<Real>& t,
+    const MaskedPolylineView<Real>& s,
+    tenuon::core::Index k,
+    Real floor) noexcept {
+    const bool other = t.use_cross && (t.tg != s.load_group(k));
+    const Real rc2 = s.src_rc2[k] + (other ? t.tg_rc2 : Real(0));
+    const auto a = s.load_vec3(s.seg_a, k);
+    const auto b = s.load_vec3(s.seg_b, k);
+    const auto at = s.load_vec3(s.end_a, k);
+    const auto bt = s.load_vec3(s.end_b, k);
+    const bool is_node = s.has_nodes() && s.load_has_node(k);
+    const auto ak = is_node ? s.load_vec3(s.node_a, k) : at;
+    const auto bk = is_node ? s.load_vec3(s.node_b, k) : bt;
+    auto v = tenuon::core::Vec3<Real>::zero();
+    if (t.edge != s.load_edge_a(k)) {
+        v = v + eval_seg_scully_fwd(t.p, ak, a, rc2, floor);
+    }
+    if (t.edge != s.load_edge_b(k)) {
+        v = v + eval_seg_scully_fwd(t.p, b, bk, rc2, floor);
+    }
+    if (is_node) {
+        const auto ae = s.has_chain() ? s.load_vec3(s.chain_end_a, k) : at;
+        const auto be = s.has_chain() ? s.load_vec3(s.chain_end_b, k) : bt;
+        if (t.edge != s.load_edge_ka(k)) {
+            v = v + eval_seg_scully_fwd(t.p, ae, ak, rc2, floor);
+        }
+        if (t.edge != s.load_edge_kb(k)) {
+            v = v + eval_seg_scully_fwd(t.p, bk, be, rc2, floor);
+        }
+    }
+    return v;
+}
+
+/// Forward value and reverse-mode gradients of one (target, source) pair.
+/// The arithmetic follows eval_masked_vjp_row. With leg chains, the adjoint of
+/// the side legs is the prefix sum of the chain predecessors (walked backward)
+/// and the side-leg velocity includes the chain successors (walked forward).
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE void vjp_pair(
+    const VjpTargetCtx<Real>& t,
+    const MaskedPolylineView<Real>& s,
+    tenuon::core::Index j,
+    Real floor,
+    tenuon::core::Vec3<Real>& gP,
+    tenuon::core::Vec3<Real>& gX,
+    Real& gtg,
+    VjpSrcGradRef<Real> g) noexcept {
+    using tenuon::core::dot;
+    using V3 = tenuon::core::Vec3<Real>;
+    const bool has_chain = s.has_chain();
+    const bool other = t.use_cross && (t.tg != s.load_group(j));
+    const Real rc2 = s.src_rc2[j] + (other ? t.tg_rc2 : Real(0));
+    const Real w = (s.weight != nullptr) ? s.weight[j] : Real(1);
+    const Real wf = (t.adj_row != nullptr) ? t.adj_row[s.load_col(j)] : Real(1);
+    const Real cij = wf * w;
+    const V3 u = t.x * cij;
+    const auto a = s.load_vec3(s.seg_a, j);
+    const auto b = s.load_vec3(s.seg_b, j);
+    const auto at = s.load_vec3(s.end_a, j);
+    const auto bt = s.load_vec3(s.end_b, j);
+    const auto d = s.load_vec3(s.ray_dir, j);
+    const bool is_node = s.has_nodes() && s.load_has_node(j);
+    const auto ak = is_node ? s.load_vec3(s.node_a, j) : at;
+    const auto bk = is_node ? s.load_vec3(s.node_b, j) : bt;
+
+    Real grc2 = Real(0);
+    V3 v = V3::zero();
+    if (!has_chain) {
+        if (t.own != s.load_id(j)) {
+            v = v + eval_seg_scully_vjp(t.p, a, b, rc2, floor, u, gP, g.ga, g.gb, grc2);
+        }
+        if (t.edge != s.load_edge_a(j)) {
+            auto g_la_a = V3::zero();
+            v = v + eval_seg_scully_vjp(t.p, ak, a, rc2, floor, u, gP, g_la_a, g.ga, grc2);
+            if (is_node) {
+                g.gak = g.gak + g_la_a;
+            } else {
+                g.gat = g.gat + g_la_a;
+            }
+        }
+        if (t.edge != s.load_edge_b(j)) {
+            auto g_lb_b = V3::zero();
+            v = v + eval_seg_scully_vjp(t.p, b, bk, rc2, floor, u, gP, g.gb, g_lb_b, grc2);
+            if (is_node) {
+                g.gbk = g.gbk + g_lb_b;
+            } else {
+                g.gbt = g.gbt + g_lb_b;
+            }
+        }
+        if (is_node) {
+            if (t.edge != s.load_edge_ka(j)) {
+                v = v + eval_seg_scully_vjp(t.p, at, ak, rc2, floor, u, gP, g.gat, g.gak, grc2);
+            }
+            if (t.edge != s.load_edge_kb(j)) {
+                v = v + eval_seg_scully_vjp(t.p, bk, bt, rc2, floor, u, gP, g.gbk, g.gbt, grc2);
+            }
+        }
+        v = v + eval_ray_scully_vjp(t.p, bt, d, rc2, floor, u, gP, g.gbt, g.gd, grc2);
+        v = v - eval_ray_scully_vjp(t.p, at, d, rc2, floor, u * Real(-1), gP, g.gat, g.gd, grc2);
+    } else {
+        V3 u_side = u;
+        for (tenuon::core::Index k = j; k > 0 && s.load_chain_next(k - 1);) {
+            --k;
+            const Real wk = (s.weight != nullptr) ? s.weight[k] : Real(1);
+            const Real wfk = (t.adj_row != nullptr) ? t.adj_row[s.load_col(k)] : Real(1);
+            u_side = u_side + t.x * (wfk * wk);
+        }
+        if (t.own != s.load_id(j)) {
+            v = v + eval_seg_scully_vjp(t.p, a, b, rc2, floor, u, gP, g.ga, g.gb, grc2);
+        }
+        V3 v_side = V3::zero();
+        if (t.edge != s.load_edge_a(j)) {
+            auto g_la_a = V3::zero();
+            v_side = v_side + eval_seg_scully_vjp(t.p, ak, a, rc2, floor, u_side, gP, g_la_a, g.ga, grc2);
+            if (is_node) {
+                g.gak = g.gak + g_la_a;
+            } else {
+                g.gat = g.gat + g_la_a;
+            }
+        }
+        if (t.edge != s.load_edge_b(j)) {
+            auto g_lb_b = V3::zero();
+            v_side = v_side + eval_seg_scully_vjp(t.p, b, bk, rc2, floor, u_side, gP, g.gb, g_lb_b, grc2);
+            if (is_node) {
+                g.gbk = g.gbk + g_lb_b;
+            } else {
+                g.gbt = g.gbt + g_lb_b;
+            }
+        }
+        if (is_node) {
+            const auto ae = s.load_vec3(s.chain_end_a, j);
+            const auto be = s.load_vec3(s.chain_end_b, j);
+            if (t.edge != s.load_edge_ka(j)) {
+                v_side = v_side + eval_seg_scully_vjp(t.p, ae, ak, rc2, floor, u_side, gP, g.gae, g.gak, grc2);
+            }
+            if (t.edge != s.load_edge_kb(j)) {
+                v_side = v_side + eval_seg_scully_vjp(t.p, bk, be, rc2, floor, u_side, gP, g.gbk, g.gbe, grc2);
+            }
+        }
+        for (tenuon::core::Index k = j; s.load_chain_next(k) && k + 1 < s.size;) {
+            ++k;
+            v_side = v_side + vjp_side_legs_fwd(t, s, k, floor);
+        }
+        v = v + v_side;
+        v = v + eval_ray_scully_vjp(t.p, bt, d, rc2, floor, u, gP, g.gbt, g.gd, grc2);
+        v = v - eval_ray_scully_vjp(t.p, at, d, rc2, floor, u * Real(-1), gP, g.gat, g.gd, grc2);
+    }
+    gX = gX + v * cij;
+    if (other) {
+        gtg += grc2;
+    }
+    g.grc2 += grc2;
+    g.gw += wf * dot(t.x, v);
+}
+
 #if TENUON_GPU_DEVICE_COMPILATION
 
 namespace detail {
@@ -1305,6 +1580,265 @@ __global__ void biot_savart_masked_vjp_blocks_kernel(
             i, targets, sources, adj_matrix, n_cols, has_adj_matrix,
             g_targets, g_vec, g_target_rc2, blk);
     }
+}
+
+/// Pair-parallel VJP, target side: LANES threads share the sources of one
+/// target and combine their partial sums in lane order (deterministic).
+template <typename Real, int BLOCK, int LANES>
+__global__ void __launch_bounds__(BLOCK) vjp_target_pass_kernel(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    const Real* TENUON_RESTRICT adj_matrix,
+    tenuon::core::Index n_cols,
+    bool has_adj_matrix,
+    Real* TENUON_RESTRICT g_targets,
+    Real* TENUON_RESTRICT g_vec,
+    Real* TENUON_RESTRICT g_target_rc2) {
+    constexpr int kGroups = BLOCK / LANES;
+    __shared__ Real sh[kGroups][LANES][7];
+    const int group = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) % LANES;
+    const tenuon::core::Index i = static_cast<tenuon::core::Index>(blockIdx.x) * kGroups + group;
+    const bool valid = (i < targets.size);
+    auto gP = tenuon::core::Vec3<Real>::zero();
+    auto gX = tenuon::core::Vec3<Real>::zero();
+    Real gtg = Real(0);
+    if (valid) {
+        const auto t = make_vjp_target_ctx(i, targets, sources, adj_matrix, n_cols, has_adj_matrix);
+        const Real floor = vjp_floor<Real>();
+        Real dummy[29];
+        for (tenuon::core::Index j = lane; j < sources.size; j += LANES) {
+            vjp_pair(t, sources, j, floor, gP, gX, gtg, vjp_slot_refs(dummy));
+        }
+    }
+    sh[group][lane][0] = gP.x;
+    sh[group][lane][1] = gP.y;
+    sh[group][lane][2] = gP.z;
+    sh[group][lane][3] = gX.x;
+    sh[group][lane][4] = gX.y;
+    sh[group][lane][5] = gX.z;
+    sh[group][lane][6] = gtg;
+    __syncthreads();
+    if (valid && lane < 7) {
+        Real acc = sh[group][0][lane];
+        for (int q = 1; q < LANES; ++q) {
+            acc += sh[group][q][lane];
+        }
+        const std::size_t i3 = static_cast<std::size_t>(i) * 3U;
+        if (lane < 3) {
+            g_targets[i3 + static_cast<std::size_t>(lane)] = acc;
+        } else if (lane < 6) {
+            g_vec[i3 + static_cast<std::size_t>(lane - 3)] = acc;
+        } else {
+            g_target_rc2[i] = acc;
+        }
+    }
+}
+
+/// Pair-parallel VJP, source side: LANES threads share the targets of one
+/// source. Each lane accumulates its partial gradient in shared memory; the
+/// lane partials are combined in lane order (deterministic).
+template <typename Real, int BLOCK, int LANES>
+__global__ void __launch_bounds__(BLOCK, 1) vjp_source_pass_kernel(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    const Real* TENUON_RESTRICT adj_matrix,
+    tenuon::core::Index n_cols,
+    bool has_adj_matrix,
+    PolylineVjpOut<Real> out) {
+    constexpr int kGroups = BLOCK / LANES;
+    constexpr int kSlots = 29;
+    __shared__ Real sh[kGroups][LANES][kSlots];
+    const int group = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) % LANES;
+    const tenuon::core::Index j = static_cast<tenuon::core::Index>(blockIdx.x) * kGroups + group;
+    const bool valid = (j < sources.size);
+    Real* acc = sh[group][lane];
+    for (int q = 0; q < kSlots; ++q) {
+        acc[q] = Real(0);
+    }
+    if (valid) {
+        const Real floor = vjp_floor<Real>();
+        for (tenuon::core::Index i = lane; i < targets.size; i += LANES) {
+            const auto t = make_vjp_target_ctx(i, targets, sources, adj_matrix, n_cols, has_adj_matrix);
+            auto gP = tenuon::core::Vec3<Real>::zero();
+            auto gX = tenuon::core::Vec3<Real>::zero();
+            Real gtg = Real(0);
+            vjp_pair(t, sources, j, floor, gP, gX, gtg, vjp_slot_refs(acc));
+        }
+    }
+    __syncthreads();
+    if (valid && lane < kSlots) {
+        Real total = sh[group][0][lane];
+        for (int q = 1; q < LANES; ++q) {
+            total += sh[group][q][lane];
+        }
+        const std::size_t j3 = static_cast<std::size_t>(j) * 3U;
+        const int c = lane;
+        Real* dst = nullptr;
+        std::size_t off = 0U;
+        if (c < 15) {
+            switch (c / 3) {
+                case 0: dst = out.g_seg_a; break;
+                case 1: dst = out.g_seg_b; break;
+                case 2: dst = out.g_end_a; break;
+                case 3: dst = out.g_end_b; break;
+                default: dst = out.g_ray_dir; break;
+            }
+            off = j3 + static_cast<std::size_t>(c % 3);
+        } else if (c == 15) {
+            dst = out.g_src_rc2;
+            off = static_cast<std::size_t>(j);
+        } else if (c == 16) {
+            dst = out.g_weight;
+            off = static_cast<std::size_t>(j);
+        } else if (c < 23) {
+            dst = (c < 20) ? out.g_node_a : out.g_node_b;
+            off = j3 + static_cast<std::size_t>((c - 17) % 3);
+            if (!sources.has_nodes()) {
+                dst = nullptr;
+            }
+        } else {
+            dst = (c < 26) ? out.g_chain_end_a : out.g_chain_end_b;
+            off = j3 + static_cast<std::size_t>((c - 23) % 3);
+            if (!sources.has_chain()) {
+                dst = nullptr;
+            }
+        }
+        if (dst != nullptr) {
+            dst[off] = total;
+        }
+    }
+}
+
+/// Deterministic block sum of NV values per thread: warp shuffle trees in a
+/// fixed order, then the warp results in warp order. Thread 0 receives totals.
+template <typename Real, int BLOCK, int NV>
+__device__ __forceinline__ void vjp_block_sum(Real (&v)[NV], Real (*sh)[NV]) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    TENUON_UNROLL
+    for (int q = 0; q < NV; ++q) {
+        Real x = v[q];
+        for (int off = 16; off > 0; off >>= 1) {
+            x += __shfl_down_sync(0xffffffffU, x, off);
+        }
+        v[q] = x;
+    }
+    if (lane == 0) {
+        TENUON_UNROLL
+        for (int q = 0; q < NV; ++q) {
+            sh[warp][q] = v[q];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        TENUON_UNROLL
+        for (int q = 0; q < NV; ++q) {
+            Real x = sh[0][q];
+            for (int w = 1; w < BLOCK / 32; ++w) {
+                x += sh[w][q];
+            }
+            v[q] = x;
+        }
+    }
+    __syncthreads();
+}
+
+/// Single-pass tiled VJP: block (sx, ty) evaluates every pair of source tile sx
+/// (one source per thread) and target slice ty (targets in ascending order).
+/// Source gradients accumulate per thread in shared memory and go to
+/// src_part[ty][j]; target gradients are block-summed per target and go to
+/// tgt_part[sx][i]. Each partial slot is written by exactly one block.
+template <typename Real, int BLOCK>
+__global__ void __launch_bounds__(BLOCK, 1) vjp_tiled_kernel(
+    MaskedTargetView<Real> targets,
+    MaskedPolylineView<Real> sources,
+    const Real* TENUON_RESTRICT adj_matrix,
+    tenuon::core::Index n_cols,
+    bool has_adj_matrix,
+    tenuon::core::Index slice,
+    Real* TENUON_RESTRICT tgt_part,
+    Real* TENUON_RESTRICT src_part) {
+    constexpr int kSlots = 29;
+    __shared__ Real sh_acc[BLOCK][kSlots];
+    __shared__ Real sh_red[BLOCK / 32][7];
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    const tenuon::core::Index sx = blockIdx.x;
+    const tenuon::core::Index ty = blockIdx.y;
+    const tenuon::core::Index j = sx * BLOCK + static_cast<tenuon::core::Index>(threadIdx.x);
+    const bool valid_j = (j < ns);
+    Real* acc = sh_acc[threadIdx.x];
+    for (int q = 0; q < kSlots; ++q) {
+        acc[q] = Real(0);
+    }
+    const tenuon::core::Index i0 = ty * slice;
+    const tenuon::core::Index i1 = (i0 + slice < nt) ? (i0 + slice) : nt;
+    const Real floor = vjp_floor<Real>();
+    for (tenuon::core::Index i = i0; i < i1; ++i) {
+        const auto t = make_vjp_target_ctx(i, targets, sources, adj_matrix, n_cols, has_adj_matrix);
+        auto gP = tenuon::core::Vec3<Real>::zero();
+        auto gX = tenuon::core::Vec3<Real>::zero();
+        Real gtg = Real(0);
+        if (valid_j) {
+            vjp_pair(t, sources, j, floor, gP, gX, gtg, vjp_slot_refs(acc));
+        }
+        Real v[7] = {gP.x, gP.y, gP.z, gX.x, gX.y, gX.z, gtg};
+        vjp_block_sum<Real, BLOCK, 7>(v, sh_red);
+        if (threadIdx.x == 0) {
+            Real* dst = tgt_part + (static_cast<std::size_t>(sx) * static_cast<std::size_t>(nt) +
+                                    static_cast<std::size_t>(i)) * 7U;
+            TENUON_UNROLL
+            for (int q = 0; q < 7; ++q) {
+                dst[q] = v[q];
+            }
+        }
+    }
+    if (valid_j) {
+        Real* dst = src_part + (static_cast<std::size_t>(ty) * static_cast<std::size_t>(ns) +
+                                static_cast<std::size_t>(j)) * kSlots;
+        for (int q = 0; q < kSlots; ++q) {
+            dst[q] = acc[q];
+        }
+    }
+}
+
+/// Sum the target partials of every source tile in tile order.
+template <typename Real>
+__global__ void vjp_target_finish_kernel(
+    tenuon::core::Index nt, tenuon::core::Index n_tiles, const Real* TENUON_RESTRICT tgt_part,
+    Real* TENUON_RESTRICT g_targets, Real* TENUON_RESTRICT g_vec, Real* TENUON_RESTRICT g_target_rc2) {
+    const tenuon::core::Index i = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= nt) {
+        return;
+    }
+    Real a[7] = {Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0)};
+    for (tenuon::core::Index b = 0; b < n_tiles; ++b) {
+        const Real* src = tgt_part + (static_cast<std::size_t>(b) * static_cast<std::size_t>(nt) +
+                                      static_cast<std::size_t>(i)) * 7U;
+        TENUON_UNROLL
+        for (int q = 0; q < 7; ++q) {
+            a[q] += src[q];
+        }
+    }
+    const std::size_t i3 = static_cast<std::size_t>(i) * 3U;
+    g_targets[i3 + 0U] = a[0]; g_targets[i3 + 1U] = a[1]; g_targets[i3 + 2U] = a[2];
+    g_vec[i3 + 0U] = a[3]; g_vec[i3 + 1U] = a[4]; g_vec[i3 + 2U] = a[5];
+    g_target_rc2[i] = a[6];
+}
+
+/// Sum the source partials of every target slice in slice order (reuses the
+/// row-block reduction of the CPU reference layout).
+template <typename Real>
+__global__ void vjp_source_finish_kernel(
+    tenuon::core::Index ns, tenuon::core::Index n_slices, bool has_nodes, bool has_chain,
+    const Real* TENUON_RESTRICT src_part, PolylineVjpOut<Real> out) {
+    const tenuon::core::Index j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (j >= ns) {
+        return;
+    }
+    reduce_polyline_vjp_source_strided<Real>(j, ns, n_slices, has_nodes, has_chain, src_part, out);
 }
 
 template <typename Real>
@@ -1412,6 +1946,315 @@ __global__ void biot_savart_2d_proj_vjp_blocks_kernel(
     block_axis[ba + 2U] = gd_blk.z;
 }
 
+/// One (target, source) pair of the projected 2D VJP. Returns the gradient
+/// parts of the pair; the arithmetic follows biot_savart_2d_proj_vjp_blocks_kernel.
+template <typename Real>
+struct Proj2DPairGrad {
+    tenuon::core::Vec3<Real> gr;   // d/d target (minus d/d source)
+    tenuon::core::Vec3<Real> gqn;  // d/d normal
+    tenuon::core::Vec3<Real> gd;   // d/d axis
+    Real gD;                       // d/d core (target or source)
+    Real gw;                       // d/d strength
+};
+
+template <typename Real>
+[[nodiscard]] __device__ __forceinline__ Proj2DPairGrad<Real> proj2d_vjp_pair(
+    const OrientedTarget<Real>& t, Real tg_rc2, std::int64_t tg, bool use_cross,
+    const Line2DSourceView<Real>& sources, tenuon::core::Index j,
+    tenuon::core::Vec3<Real> axis, Real gw_in, bool& other) {
+    using tenuon::core::cross;
+    using tenuon::core::dot;
+    const Real inv_2pi = Real(2) * tenuon::core::Math<Real>::inv_4pi();
+    const std::size_t j3 = static_cast<std::size_t>(j) * 3U;
+    const tenuon::core::Vec3<Real> p = {sources.sources[j3 + 0U], sources.sources[j3 + 1U], sources.sources[j3 + 2U]};
+    const Real gamma = sources.strength[j];
+    const Real rc2_s = (sources.rc2_src != nullptr) ? sources.rc2_src[j] : sources.scalar_rc2;
+    other = use_cross && (tg != load_group_id(sources.src_group, sources.src_group_i64, j));
+    const Real c2 = rc2_s + (other ? tg_rc2 : Real(0));
+    const auto r = t.pos - p;
+    const auto v = cross(axis, r);
+    const Real denom = dot(r, r) + c2;
+    const Real inv_d = Real(1) / denom;
+    const Real k = inv_2pi * gamma * inv_d;
+    const Real e = dot(v, t.normal);
+    const Real ge = gw_in * k;
+    const Real gk = gw_in * e;
+    Proj2DPairGrad<Real> g{};
+    g.gD = -gk * k * inv_d;
+    g.gqn = v * ge;
+    const auto gv = t.normal * ge;
+    g.gr = r * (Real(2) * g.gD) + cross(gv, axis);
+    g.gd = cross(r, gv);
+    g.gw = gk * inv_2pi * inv_d;
+    return g;
+}
+
+/// Projected 2D VJP, target side: LANES threads share the sources of one
+/// target. Writes the target gradients and one axis partial per target.
+template <typename Real, int BLOCK, int LANES>
+__global__ void __launch_bounds__(BLOCK) proj2d_vjp_target_kernel(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    const Real* TENUON_RESTRICT adj_out,
+    Real* TENUON_RESTRICT g_targets,
+    Real* TENUON_RESTRICT g_normals,
+    Real* TENUON_RESTRICT g_target_rc2,
+    Real* TENUON_RESTRICT axis_part) {
+    constexpr int kGroups = BLOCK / LANES;
+    __shared__ Real sh[kGroups][LANES][10];
+    const int group = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) % LANES;
+    const tenuon::core::Index i = static_cast<tenuon::core::Index>(blockIdx.x) * kGroups + group;
+    const bool valid = (i < targets.size);
+    const bool use_cross = target_core.use_cross_group &&
+                           (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
+                           (target_core.target_rc2 != nullptr) &&
+                           (sources.src_group != nullptr || sources.src_group_i64 != nullptr);
+    Real acc[10] = {Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0)};
+    if (valid) {
+        const auto t = targets.load(i);
+        const std::int64_t tg = use_cross
+            ? load_group_id(target_core.target_group, target_core.target_group_i64, i) : 0;
+        const Real tg_rc2 = use_cross ? target_core.target_rc2[i] : Real(0);
+        const Real gw = adj_out[i];
+        for (tenuon::core::Index j = lane; j < sources.size; j += LANES) {
+            bool other = false;
+            const auto g = proj2d_vjp_pair(t, tg_rc2, tg, use_cross, sources, j, axis, gw, other);
+            acc[0] += g.gr.x; acc[1] += g.gr.y; acc[2] += g.gr.z;
+            acc[3] += g.gqn.x; acc[4] += g.gqn.y; acc[5] += g.gqn.z;
+            if (other) {
+                acc[6] += g.gD;
+            }
+            acc[7] += g.gd.x; acc[8] += g.gd.y; acc[9] += g.gd.z;
+        }
+    }
+    TENUON_UNROLL
+    for (int q = 0; q < 10; ++q) {
+        sh[group][lane][q] = acc[q];
+    }
+    __syncthreads();
+    if (valid && lane < 10) {
+        Real total = sh[group][0][lane];
+        for (int q = 1; q < LANES; ++q) {
+            total += sh[group][q][lane];
+        }
+        const std::size_t i3 = static_cast<std::size_t>(i) * 3U;
+        if (lane < 3) {
+            g_targets[i3 + static_cast<std::size_t>(lane)] = total;
+        } else if (lane < 6) {
+            g_normals[i3 + static_cast<std::size_t>(lane - 3)] = total;
+        } else if (lane == 6) {
+            g_target_rc2[i] = total;
+        } else {
+            axis_part[i3 + static_cast<std::size_t>(lane - 7)] = total;
+        }
+    }
+}
+
+/// Projected 2D VJP, source side: LANES threads share the targets of one source.
+template <typename Real, int BLOCK, int LANES>
+__global__ void __launch_bounds__(BLOCK) proj2d_vjp_source_kernel(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    const Real* TENUON_RESTRICT adj_out,
+    Proj2DVjpOut<Real> out) {
+    constexpr int kGroups = BLOCK / LANES;
+    __shared__ Real sh[kGroups][LANES][5];
+    const int group = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) % LANES;
+    const tenuon::core::Index j = static_cast<tenuon::core::Index>(blockIdx.x) * kGroups + group;
+    const bool valid = (j < sources.size);
+    const bool use_cross = target_core.use_cross_group &&
+                           (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
+                           (target_core.target_rc2 != nullptr) &&
+                           (sources.src_group != nullptr || sources.src_group_i64 != nullptr);
+    Real acc[5] = {Real(0), Real(0), Real(0), Real(0), Real(0)};
+    if (valid) {
+        for (tenuon::core::Index i = lane; i < targets.size; i += LANES) {
+            const auto t = targets.load(i);
+            const std::int64_t tg = use_cross
+                ? load_group_id(target_core.target_group, target_core.target_group_i64, i) : 0;
+            const Real tg_rc2 = use_cross ? target_core.target_rc2[i] : Real(0);
+            bool other = false;
+            const auto g = proj2d_vjp_pair(t, tg_rc2, tg, use_cross, sources, j, axis, adj_out[i], other);
+            acc[0] -= g.gr.x; acc[1] -= g.gr.y; acc[2] -= g.gr.z;
+            acc[3] += g.gw;
+            acc[4] += g.gD;
+        }
+    }
+    TENUON_UNROLL
+    for (int q = 0; q < 5; ++q) {
+        sh[group][lane][q] = acc[q];
+    }
+    __syncthreads();
+    if (valid && lane < 5) {
+        Real total = sh[group][0][lane];
+        for (int q = 1; q < LANES; ++q) {
+            total += sh[group][q][lane];
+        }
+        const std::size_t j3 = static_cast<std::size_t>(j) * 3U;
+        if (lane < 3) {
+            out.g_sources[j3 + static_cast<std::size_t>(lane)] = total;
+        } else if (lane == 3) {
+            out.g_weight[j] = total;
+        } else {
+            out.g_src_rc2[j] = total;
+        }
+    }
+}
+
+/// Single-pass tiled projected 2D VJP: block (sx, ty) evaluates every pair of
+/// source tile sx and target slice ty. Target values (10: target, normal, core,
+/// axis parts) go to tgt_part[sx][i]; source values (5) go to src_part[ty][j].
+template <typename Real, int BLOCK, int SPT>
+__global__ void __launch_bounds__(BLOCK) proj2d_vjp_tiled_kernel(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    const Real* TENUON_RESTRICT adj_out,
+    tenuon::core::Index slice,
+    Real* TENUON_RESTRICT tgt_part,
+    Real* TENUON_RESTRICT src_part) {
+    __shared__ Real sh_red[BLOCK / 32][10];
+    __shared__ Real sh_src[BLOCK * SPT][5];
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    const tenuon::core::Index sx = blockIdx.x;
+    const tenuon::core::Index ty = blockIdx.y;
+    const tenuon::core::Index j0 = sx * (BLOCK * SPT);
+    const bool use_cross = target_core.use_cross_group &&
+                           (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
+                           (target_core.target_rc2 != nullptr) &&
+                           (sources.src_group != nullptr || sources.src_group_i64 != nullptr);
+    for (int q = static_cast<int>(threadIdx.x); q < BLOCK * SPT; q += BLOCK) {
+        TENUON_UNROLL
+        for (int c = 0; c < 5; ++c) {
+            sh_src[q][c] = Real(0);
+        }
+    }
+    const tenuon::core::Index i0 = ty * slice;
+    const tenuon::core::Index i1 = (i0 + slice < nt) ? (i0 + slice) : nt;
+    for (tenuon::core::Index i = i0; i < i1; ++i) {
+        const auto t = targets.load(i);
+        const std::int64_t tg = use_cross
+            ? load_group_id(target_core.target_group, target_core.target_group_i64, i) : 0;
+        const Real tg_rc2 = use_cross ? target_core.target_rc2[i] : Real(0);
+        const Real gw_i = adj_out[i];
+        Real v[10] = {Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0)};
+        for (int r = 0; r < SPT; ++r) {
+            const int local = r * BLOCK + static_cast<int>(threadIdx.x);
+            const tenuon::core::Index j = j0 + local;
+            if (j < ns) {
+                bool other = false;
+                const auto g = proj2d_vjp_pair(t, tg_rc2, tg, use_cross, sources, j, axis, gw_i, other);
+                v[0] += g.gr.x; v[1] += g.gr.y; v[2] += g.gr.z;
+                v[3] += g.gqn.x; v[4] += g.gqn.y; v[5] += g.gqn.z;
+                v[6] += other ? g.gD : Real(0);
+                v[7] += g.gd.x; v[8] += g.gd.y; v[9] += g.gd.z;
+                Real* acc = sh_src[local];
+                acc[0] -= g.gr.x; acc[1] -= g.gr.y; acc[2] -= g.gr.z;
+                acc[3] += g.gw;
+                acc[4] += g.gD;
+            }
+        }
+        vjp_block_sum<Real, BLOCK, 10>(v, sh_red);
+        if (threadIdx.x == 0) {
+            Real* dst = tgt_part + (static_cast<std::size_t>(sx) * static_cast<std::size_t>(nt) +
+                                    static_cast<std::size_t>(i)) * 10U;
+            TENUON_UNROLL
+            for (int q = 0; q < 10; ++q) {
+                dst[q] = v[q];
+            }
+        }
+    }
+    for (int q = static_cast<int>(threadIdx.x); q < BLOCK * SPT; q += BLOCK) {
+        const tenuon::core::Index j = j0 + q;
+        if (j < ns) {
+            Real* dst = src_part + (static_cast<std::size_t>(ty) * static_cast<std::size_t>(ns) +
+                                    static_cast<std::size_t>(j)) * 5U;
+            TENUON_UNROLL
+            for (int c = 0; c < 5; ++c) {
+                dst[c] = sh_src[q][c];
+            }
+        }
+    }
+}
+
+/// Finish the projected 2D VJP: target sums over tiles, source sums over slices,
+/// and the axis partial of each target (summed later in a fixed order).
+template <typename Real>
+__global__ void proj2d_vjp_finish_kernel(
+    tenuon::core::Index nt, tenuon::core::Index ns, tenuon::core::Index n_tiles, tenuon::core::Index n_slices,
+    const Real* TENUON_RESTRICT tgt_part, const Real* TENUON_RESTRICT src_part,
+    Proj2DVjpOut<Real> out, Real* TENUON_RESTRICT axis_part) {
+    const tenuon::core::Index k = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (k < nt) {
+        Real a[10] = {Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0), Real(0)};
+        for (tenuon::core::Index b = 0; b < n_tiles; ++b) {
+            const Real* src = tgt_part + (static_cast<std::size_t>(b) * static_cast<std::size_t>(nt) +
+                                          static_cast<std::size_t>(k)) * 10U;
+            TENUON_UNROLL
+            for (int q = 0; q < 10; ++q) {
+                a[q] += src[q];
+            }
+        }
+        const std::size_t k3 = static_cast<std::size_t>(k) * 3U;
+        out.g_targets[k3 + 0U] = a[0]; out.g_targets[k3 + 1U] = a[1]; out.g_targets[k3 + 2U] = a[2];
+        out.g_normals[k3 + 0U] = a[3]; out.g_normals[k3 + 1U] = a[4]; out.g_normals[k3 + 2U] = a[5];
+        out.g_target_rc2[k] = a[6];
+        axis_part[k3 + 0U] = a[7]; axis_part[k3 + 1U] = a[8]; axis_part[k3 + 2U] = a[9];
+    }
+    if (k < ns) {
+        Real a[5] = {Real(0), Real(0), Real(0), Real(0), Real(0)};
+        for (tenuon::core::Index b = 0; b < n_slices; ++b) {
+            const Real* src = src_part + (static_cast<std::size_t>(b) * static_cast<std::size_t>(ns) +
+                                          static_cast<std::size_t>(k)) * 5U;
+            TENUON_UNROLL
+            for (int q = 0; q < 5; ++q) {
+                a[q] += src[q];
+            }
+        }
+        const std::size_t k3 = static_cast<std::size_t>(k) * 3U;
+        out.g_sources[k3 + 0U] = a[0]; out.g_sources[k3 + 1U] = a[1]; out.g_sources[k3 + 2U] = a[2];
+        out.g_weight[k] = a[3];
+        out.g_src_rc2[k] = a[4];
+    }
+}
+
+/// Sum the per-target axis partials in a fixed order (one block, fixed tree).
+template <typename Real, int BLOCK>
+__global__ void __launch_bounds__(BLOCK) proj2d_axis_sum_kernel(
+    tenuon::core::Index nt, const Real* TENUON_RESTRICT axis_part, Real* TENUON_RESTRICT g_axis) {
+    __shared__ Real sh[3][BLOCK];
+    Real a0 = Real(0), a1 = Real(0), a2 = Real(0);
+    for (tenuon::core::Index i = threadIdx.x; i < nt; i += BLOCK) {
+        const std::size_t i3 = static_cast<std::size_t>(i) * 3U;
+        a0 += axis_part[i3 + 0U];
+        a1 += axis_part[i3 + 1U];
+        a2 += axis_part[i3 + 2U];
+    }
+    sh[0][threadIdx.x] = a0;
+    sh[1][threadIdx.x] = a1;
+    sh[2][threadIdx.x] = a2;
+    __syncthreads();
+    for (int off = BLOCK / 2; off > 0; off >>= 1) {
+        if (static_cast<int>(threadIdx.x) < off) {
+            sh[0][threadIdx.x] += sh[0][threadIdx.x + off];
+            sh[1][threadIdx.x] += sh[1][threadIdx.x + off];
+            sh[2][threadIdx.x] += sh[2][threadIdx.x + off];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x < 3) {
+        g_axis[threadIdx.x] = sh[threadIdx.x][0];
+    }
+}
+
 template <typename Real>
 __global__ void biot_savart_2d_proj_vjp_reduce_kernel(
     tenuon::core::Index ns,
@@ -1488,29 +2331,31 @@ void biot_savart_open_polyline_vjp_cuda(
         return;
     }
     const auto cs = stream.native_handle();
-    const tenuon::core::Index nb = vjp_row_block_count(nt);
-    const bool has_nodes = sources.has_nodes();
-    const bool has_chain = sources.has_chain();
-    const std::size_t s_stride = vjp_src_block_stride(has_nodes, has_chain);
-    const std::size_t buf_count =
-        static_cast<std::size_t>(nb) * static_cast<std::size_t>(ns) * s_stride;
+    // Single pass over source tiles (one source per thread) and target slices.
+    // The slice count fills the device and stays bounded, so the partial
+    // buffers are O(N). All sums run in a fixed order (deterministic).
+    constexpr int kBlock = 128;
+    const std::int64_t sm_count = tenuon::core::current_device_sm_count();
+    const std::int64_t n_tiles = (static_cast<std::int64_t>(ns) + kBlock - 1) / kBlock;
+    std::int64_t n_slices = (4 * sm_count + n_tiles - 1) / n_tiles;
+    n_slices = n_slices < 1 ? 1 : (n_slices > nt ? static_cast<std::int64_t>(nt) : n_slices);
+    n_slices = n_slices > 65535 ? 65535 : n_slices;
+    const std::int64_t slice = (static_cast<std::int64_t>(nt) + n_slices - 1) / n_slices;
+    n_slices = (static_cast<std::int64_t>(nt) + slice - 1) / slice;
     tenuon::core::ScratchArena arena(stream.backend());
-    auto block_buf = arena.allocate<Real>(buf_count, stream);
-
-    constexpr int kZeroBlock = 256;
-    const int zgrid = static_cast<int>((buf_count + kZeroBlock - 1) / kZeroBlock);
-    detail::zero_buffer_kernel<Real><<<zgrid, kZeroBlock, 0, cs>>>(block_buf.data(), buf_count);
+    auto tgt_part = arena.allocate<Real>(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(nt) * 7U, stream);
+    auto src_part = arena.allocate<Real>(static_cast<std::size_t>(n_slices) * static_cast<std::size_t>(ns) * 29U, stream);
+    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(n_slices));
+    detail::vjp_tiled_kernel<Real, kBlock><<<grid, kBlock, 0, cs>>>(
+        targets, sources, adj_matrix, n_cols, has_adj_matrix, static_cast<tenuon::core::Index>(slice),
+        tgt_part.data(), src_part.data());
     TENUON_GPU_CHECK(cudaGetLastError());
-
-    detail::biot_savart_masked_vjp_blocks_kernel<Real><<<static_cast<int>(nb), 1, 0, cs>>>(
-        targets, sources, adj_matrix, n_cols, has_adj_matrix, nb,
-        out.g_targets, out.g_vec, out.g_target_rc2, block_buf.data());
+    detail::vjp_target_finish_kernel<Real><<<static_cast<int>((nt + 127) / 128), 128, 0, cs>>>(
+        nt, static_cast<tenuon::core::Index>(n_tiles), tgt_part.data(), out.g_targets, out.g_vec, out.g_target_rc2);
     TENUON_GPU_CHECK(cudaGetLastError());
-
-    constexpr int kRedBlock = 128;
-    const int rgrid = static_cast<int>((ns + kRedBlock - 1) / kRedBlock);
-    detail::biot_savart_masked_vjp_reduce_kernel<Real><<<rgrid, kRedBlock, 0, cs>>>(
-        ns, nb, has_nodes, has_chain, block_buf.data(), out);
+    detail::vjp_source_finish_kernel<Real><<<static_cast<int>((ns + 127) / 128), 128, 0, cs>>>(
+        ns, static_cast<tenuon::core::Index>(n_slices), sources.has_nodes(), sources.has_chain(),
+        src_part.data(), out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
@@ -1530,29 +2375,31 @@ void biot_savart_2d_proj_vjp_cuda(
         return;
     }
     const auto cs = stream.native_handle();
-    const tenuon::core::Index nb = vjp_row_block_count(nt);
-    constexpr std::size_t kSrcStride = 5U;
-    const std::size_t buf_count =
-        static_cast<std::size_t>(nb) * static_cast<std::size_t>(ns) * kSrcStride;
-    const std::size_t axis_count = static_cast<std::size_t>(nb) * 3U;
+    // Single pass over source tiles and target slices, then fixed-order sums.
+    constexpr int kBlock = 128;
+    constexpr int kSpt = 8;
+    const std::int64_t sm_count = tenuon::core::current_device_sm_count();
+    const std::int64_t n_tiles = (static_cast<std::int64_t>(ns) + kBlock * kSpt - 1) / (kBlock * kSpt);
+    std::int64_t n_slices = (4 * sm_count + n_tiles - 1) / n_tiles;
+    n_slices = n_slices < 1 ? 1 : (n_slices > nt ? static_cast<std::int64_t>(nt) : n_slices);
+    n_slices = n_slices > 65535 ? 65535 : n_slices;
+    const std::int64_t slice = (static_cast<std::int64_t>(nt) + n_slices - 1) / n_slices;
+    n_slices = (static_cast<std::int64_t>(nt) + slice - 1) / slice;
     tenuon::core::ScratchArena arena(stream.backend());
-    auto block_buf = arena.allocate<Real>(buf_count, stream);
-    auto block_axis = arena.allocate<Real>(axis_count, stream);
-
-    constexpr int kZeroBlock = 256;
-    const int zgrid = static_cast<int>((buf_count + kZeroBlock - 1) / kZeroBlock);
-    detail::zero_buffer_kernel<Real><<<zgrid, kZeroBlock, 0, cs>>>(block_buf.data(), buf_count);
+    auto axis_part = arena.allocate<Real>(static_cast<std::size_t>(nt) * 3U, stream);
+    auto tgt_part = arena.allocate<Real>(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(nt) * 10U, stream);
+    auto src_part = arena.allocate<Real>(static_cast<std::size_t>(n_slices) * static_cast<std::size_t>(ns) * 5U, stream);
+    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(n_slices));
+    detail::proj2d_vjp_tiled_kernel<Real, kBlock, kSpt><<<grid, kBlock, 0, cs>>>(
+        targets, sources, axis, target_core, adj_out, static_cast<tenuon::core::Index>(slice),
+        tgt_part.data(), src_part.data());
     TENUON_GPU_CHECK(cudaGetLastError());
-
-    detail::biot_savart_2d_proj_vjp_blocks_kernel<Real><<<static_cast<int>(nb), 1, 0, cs>>>(
-        targets, sources, axis, target_core, adj_out, nb,
-        out.g_targets, out.g_normals, out.g_target_rc2, block_buf.data(), block_axis.data());
+    const tenuon::core::Index nmax = nt > ns ? nt : ns;
+    detail::proj2d_vjp_finish_kernel<Real><<<static_cast<int>((nmax + 127) / 128), 128, 0, cs>>>(
+        nt, ns, static_cast<tenuon::core::Index>(n_tiles), static_cast<tenuon::core::Index>(n_slices),
+        tgt_part.data(), src_part.data(), out, axis_part.data());
     TENUON_GPU_CHECK(cudaGetLastError());
-
-    constexpr int kRedBlock = 128;
-    const int rgrid = static_cast<int>((ns + kRedBlock - 1) / kRedBlock);
-    detail::biot_savart_2d_proj_vjp_reduce_kernel<Real><<<rgrid, kRedBlock, 0, cs>>>(
-        ns, nb, block_buf.data(), block_axis.data(), out);
+    detail::proj2d_axis_sum_kernel<Real, 256><<<1, 256, 0, cs>>>(nt, axis_part.data(), out.g_axis);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 

@@ -401,3 +401,113 @@ def test_open_polyline_matrix_scatter_wide_columns(n_cols):
         _gpu(c["targets"]), _gpu(c["normals"]), _gpu(c["vertices"]), ray_dir=_gpu(c["ray_dir"]),
         scale=_gpu(sign), rc2=_gpu(c["rc2"]), col_index=_gpu(col), n_cols=n_cols)
     assert _rel(got, ref) <= 1.0e-12
+
+
+def _vjp_case(nt: int, ns: int, seed: int):
+    rng = np.random.default_rng(seed)
+    n_cols = max(4, ns // 4)
+
+    def u(*shape):
+        return rng.uniform(-2.0, 2.0, size=shape)
+
+    c = {
+        "targets": u(nt, 3), "target_vec": rng.normal(size=(nt, 3)),
+        "seg_a": u(ns, 3), "seg_b": u(ns, 3), "node_a": u(ns, 3), "node_b": u(ns, 3),
+        "end_a": u(ns, 3), "end_b": u(ns, 3), "chain_end_a": u(ns, 3), "chain_end_b": u(ns, 3),
+    }
+    rd = rng.normal(size=(ns, 3))
+    c["ray_dir"] = rd / np.linalg.norm(rd, axis=1, keepdims=True)
+    c["src_rc2"] = rng.uniform(5.0e-3, 5.0e-2, size=ns)
+    c["target_rc2"] = rng.uniform(5.0e-3, 5.0e-2, size=nt)
+    c["weight"] = rng.normal(size=ns)
+    js, it = np.arange(ns), np.arange(nt)
+    c["src_group"] = (js % 2).astype(np.int64)
+    c["target_group"] = (it % 2).astype(np.int64)
+    c["target_id"] = (it % 5).astype(np.int64)
+    c["src_id"] = (js % 5).astype(np.int64)
+    c["target_edge"] = (it % 11).astype(np.int64)
+    c["edge_a"] = ((js * 2) % 11).astype(np.int64)
+    c["edge_b"] = ((js * 2 + 1) % 11).astype(np.int64)
+    c["edge_ka"] = ((js * 3) % 11).astype(np.int64)
+    c["edge_kb"] = ((js * 3 + 2) % 11).astype(np.int64)
+    c["col_index"] = (js % n_cols).astype(np.int64)
+    c["node_flags"] = (js % 3 != 0).astype(np.int8)
+    nxt = np.zeros(ns, dtype=np.int8)
+    if ns > 2:
+        nxt[1:-1:3] = 1
+        nxt[2:-1:7] = 1  # some chains of length three
+    c["chain_next"] = nxt
+    c["adj_matrix"] = rng.normal(size=(nt, n_cols))
+    straight = c["node_flags"] == 0
+    c["node_a"][straight] = c["end_a"][straight]
+    c["node_b"][straight] = c["end_b"][straight]
+    return {k: np.ascontiguousarray(v) for k, v in c.items()}
+
+
+def _vjp_call(c, chained, adj, to=None):
+    f = (lambda x: x) if to is None else to
+    extra = {}
+    if chained:
+        extra = {k: f(c[k]) for k in ("node_a", "node_b", "node_flags", "edge_ka", "edge_kb",
+                                      "chain_end_a", "chain_end_b", "chain_next")}
+    if adj:
+        extra.update(col_index=f(c["col_index"]), adj_matrix=f(c["adj_matrix"]))
+    return ops.biot_savart_open_polyline_vjp(
+        f(c["targets"]), f(c["target_vec"]), f(c["seg_a"]), f(c["seg_b"]), f(c["end_a"]), f(c["end_b"]),
+        f(c["ray_dir"]), f(c["src_rc2"]),
+        target_rc2=f(c["target_rc2"]), src_group=f(c["src_group"]), target_group=f(c["target_group"]),
+        target_id=f(c["target_id"]), src_id=f(c["src_id"]), target_edge=f(c["target_edge"]),
+        edge_a=f(c["edge_a"]), edge_b=f(c["edge_b"]), weight=f(c["weight"]),
+        use_cross_group=True, **extra)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("chained", [False, True])
+@pytest.mark.parametrize("adj", [False, True])
+@pytest.mark.parametrize("nt,ns", [(1, 1), (7, 300), (300, 7), (130, 129)])
+def test_open_polyline_vjp_cuda_parity(dtype, chained, adj, nt, ns):
+    c = _vjp_case(nt, ns, 5 + nt + ns)
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    float_keys = {"targets", "target_vec", "seg_a", "seg_b", "node_a", "node_b", "end_a", "end_b",
+                  "chain_end_a", "chain_end_b", "ray_dir", "src_rc2", "target_rc2", "weight", "adj_matrix"}
+
+    def to(x):
+        for k, v in c.items():
+            if v is x:
+                return _gpu(x, tdt) if k in float_keys else _gpu(x)
+        return x
+
+    ref = _vjp_call(c, chained, adj)
+    got = _vjp_call(c, chained, adj, to)
+    again = _vjp_call(c, chained, adj, to)
+    assert len(got) == len(ref)
+    tol = 1.0e-11 if dtype == "float64" else 1.0e-5
+    for g, r, g2 in zip(got, ref, again, strict=True):
+        assert _rel(g, r) <= tol
+        assert torch.equal(g, g2)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("nt,ns", [(1, 1), (9, 400), (400, 9), (257, 255)])
+def test_2d_proj_vjp_cuda_parity(dtype, nt, ns):
+    rng = np.random.default_rng(nt * 7 + ns)
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    normals = rng.normal(size=(nt, 3))
+    sources = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    strength = rng.normal(size=ns)
+    axis = np.array([0.0, 1.0, 0.0])
+    adj = rng.normal(size=nt)
+    rc2 = rng.uniform(5.0e-3, 5.0e-2, size=ns)
+    trc2 = rng.uniform(5.0e-3, 5.0e-2, size=nt)
+    sg = (np.arange(ns) % 2).astype(np.int64)
+    tg = (np.arange(nt) % 2).astype(np.int64)
+    ref = ops.biot_savart_2d_proj_vjp(targets, normals, sources, strength, axis, adj, rc2=rc2,
+                                      src_group=sg, target_group=tg, target_rc2=trc2, use_cross_group=True)
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    args = [_gpu(x, tdt) for x in (targets, normals, sources, strength)]
+    got = ops.biot_savart_2d_proj_vjp(*args, _gpu(axis, tdt), _gpu(adj, tdt), rc2=_gpu(rc2, tdt),
+                                      src_group=_gpu(sg), target_group=_gpu(tg), target_rc2=_gpu(trc2, tdt),
+                                      use_cross_group=True)
+    tol = 1.0e-11 if dtype == "float64" else 1.0e-5
+    for g, r in zip(got, ref, strict=True):
+        assert _rel(g, r) <= tol
