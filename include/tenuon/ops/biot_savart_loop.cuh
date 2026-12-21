@@ -164,6 +164,9 @@ template <typename Real>
     const V3 c = tenuon::core::cross(r1, r2);
     const Real d01 = tenuon::core::dot(r0, r1);
     const Real d02 = tenuon::core::dot(r0, r2);
+    // Each branch forms one numerator and one denominator, so a segment needs
+    // one division instead of two. The two-division form is kept for the rare
+    // case where the combined denominator is not a normal number.
     Real k = Real(0);
     if (d01 < Real(0) || d02 > Real(0)) {
         const Real d1 = tenuon::core::dot(r1, r1) + eps;
@@ -172,7 +175,12 @@ template <typename Real>
         const Real nn = n1 * n2;
         const Real e = nn + tenuon::core::dot(r1, r2);
         if (e > eps) {
-            k = M::inv_4pi() * ((n1 + n2) / (nn * e)) * (dd / (dd + rc2));
+            const Real den = nn * e * (dd + rc2);
+            if (den > eps && M::isfinite(den)) {
+                k = M::inv_4pi() * (((n1 + n2) * dd) / den);
+            } else {
+                k = M::inv_4pi() * ((n1 + n2) / (nn * e)) * (dd / (dd + rc2));
+            }
         }
     } else {
         const Real cr2 = tenuon::core::dot(c, c);
@@ -181,10 +189,17 @@ template <typename Real>
         const Real nn = n1 * n2;
         if (denom > eps && nn > eps) {
             const Real dt = tenuon::core::dot(r1, r2);
-            const Real proj = (dt >= Real(0))
-                ? ((n1 + n2) * cr2 / (nn * M::max(nn + dt, eps)))
-                : ((n1 + n2) * (nn - dt) / nn);
-            k = M::inv_4pi() * (proj / denom);
+            const bool pos = (dt >= Real(0));
+            const Real num = pos ? ((n1 + n2) * cr2) : ((n1 + n2) * (nn - dt));
+            const Real den = pos ? (nn * M::max(nn + dt, eps) * denom) : (nn * denom);
+            if (den > eps && M::isfinite(den)) {
+                k = M::inv_4pi() * (num / den);
+            } else {
+                const Real proj = pos
+                    ? ((n1 + n2) * cr2 / (nn * M::max(nn + dt, eps)))
+                    : ((n1 + n2) * (nn - dt) / nn);
+                k = M::inv_4pi() * (proj / denom);
+            }
         }
     }
     return c * k;

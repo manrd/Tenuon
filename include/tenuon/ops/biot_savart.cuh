@@ -725,21 +725,35 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
         const Real d01 = tenuon::core::dot(r0, r1);
         const Real d02 = tenuon::core::dot(r0, r2);
 
+        // Each branch forms one numerator and one denominator, so a pair needs
+        // one division instead of two. The two-division form is kept for the
+        // rare case where the combined denominator is not a normal number.
         Real k = Real(0);
         if (d01 < Real(0) || d02 > Real(0)) {
             const Real e = nn + dt;
             if (e > eps) {
                 const Real big_d2 = (d01 < Real(0)) ? d1 : d2;
-                const Real scully = big_d2 / (big_d2 + rc2);
-                k = ((n1 + n2) / (nn * e)) * scully;
+                const Real den = nn * e * (big_d2 + rc2);
+                if (den > eps && M::isfinite(den)) {
+                    k = ((n1 + n2) * big_d2) / den;
+                } else {
+                    k = ((n1 + n2) / (nn * e)) * (big_d2 / (big_d2 + rc2));
+                }
             }
         } else {
             const Real denom = cr2 + rc2 * r0_sq;
             if (denom > eps && nn > eps) {
-                const Real proj = (dt >= Real(0))
-                    ? ((n1 + n2) * cr2 / (nn * M::max(nn + dt, eps)))
-                    : ((n1 + n2) * (nn - dt) / nn);
-                k = proj / denom;
+                const bool pos = (dt >= Real(0));
+                const Real num = pos ? ((n1 + n2) * cr2) : ((n1 + n2) * (nn - dt));
+                const Real den = pos ? (nn * M::max(nn + dt, eps) * denom) : (nn * denom);
+                if (den > eps && M::isfinite(den)) {
+                    k = num / den;
+                } else {
+                    const Real proj = pos
+                        ? ((n1 + n2) * cr2 / (nn * M::max(nn + dt, eps)))
+                        : ((n1 + n2) * (nn - dt) / nn);
+                    k = proj / denom;
+                }
             }
         }
         return c * k;
@@ -1578,6 +1592,61 @@ __global__ void biot_savart_open_polyline_tensor_kernel(
     }
 }
 
+/// Source-split kernel for the projected 2D sums: one warp per target, the
+/// lanes share the source range, and the float64 lane sums are combined in
+/// lane order (deterministic). The pair arithmetic matches the tiled kernel.
+template <typename Real, int BLOCK_SIZE>
+__global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_2d_proj_split_kernel(
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    tenuon::core::Vec3<Real> axis,
+    TargetCoreView<Real> target_core,
+    Real* TENUON_RESTRICT out) {
+    constexpr int kWarps = BLOCK_SIZE / 32;
+    __shared__ double sh_acc[kWarps][32];
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const tenuon::core::Index i = static_cast<tenuon::core::Index>(blockIdx.x) * kWarps + warp;
+    const bool valid = (i < targets.size);
+    const Real inv_2pi = Real(2) * tenuon::core::Math<Real>::inv_4pi();
+    const bool has_tg = (target_core.target_group != nullptr) || (target_core.target_group_i64 != nullptr);
+    const bool has_sg = (sources.src_group != nullptr) || (sources.src_group_i64 != nullptr);
+    const bool cross = target_core.use_cross_group && has_tg && target_core.target_rc2 != nullptr && has_sg;
+    double acc = 0.0;
+    if (valid) {
+        const auto tgt = targets.load(i);
+        const std::int64_t t_grp =
+            cross ? load_group_id(target_core.target_group, target_core.target_group_i64, i) : 0;
+        const Real t_rc2 = cross ? target_core.target_rc2[i] : Real(0);
+        for (tenuon::core::Index j = lane; j < sources.size; j += 32) {
+            const std::size_t off = static_cast<std::size_t>(j) * 3U;
+            const tenuon::core::Vec3<Real> r{
+                tgt.pos.x - sources.sources[off],
+                tgt.pos.y - sources.sources[off + 1U],
+                tgt.pos.z - sources.sources[off + 2U]};
+            const tenuon::core::Vec3<Real> v = tenuon::core::cross(axis, r);
+            Real rc2_eff = load_source_rc2(sources.rc2_src, sources.scalar_rc2, j);
+            if (cross && t_grp != load_group_id(sources.src_group, sources.src_group_i64, j)) {
+                rc2_eff += t_rc2;
+            }
+            const Real denom = tenuon::core::dot(r, r) + rc2_eff;
+            if (denom > Real(0)) {
+                const Real fac = inv_2pi * sources.strength[j] / denom;
+                acc += static_cast<double>(tenuon::core::dot(v, tgt.normal) * fac);
+            }
+        }
+    }
+    sh_acc[warp][lane] = acc;
+    __syncwarp();
+    if (valid && lane == 0) {
+        double total = sh_acc[warp][0];
+        for (int q = 1; q < 32; ++q) {
+            total += sh_acc[warp][q];
+        }
+        out[i] = static_cast<Real>(total);
+    }
+}
+
 /// Grid size of a flat pair kernel: enough blocks for every pair, capped at a
 /// few waves of resident blocks (the kernels use a grid-stride loop).
 inline int open_polyline_flat_grid(std::int64_t total, int block_size) {
@@ -1890,6 +1959,16 @@ void biot_savart_2d_proj_cuda(
         return;
     }
     constexpr int kBlock = 128;
+    if (static_cast<std::int64_t>(targets.size) <
+        detail::kOpenPolylineSplitTargetsPerSm * tenuon::core::current_device_sm_count()) {
+        constexpr int kWarps = kBlock / 32;
+        const int split_grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
+        detail::biot_savart_2d_proj_split_kernel<Real, kBlock>
+            <<<split_grid, kBlock, 0, stream.native_handle()>>>(
+                targets, sources, axis, target_core, out);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        return;
+    }
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_2d_proj_tiled_kernel<Real, kBlock, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
