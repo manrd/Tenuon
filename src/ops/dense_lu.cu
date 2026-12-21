@@ -204,6 +204,9 @@ DenseLU<Real>::DenseLU()
       dev_info_(tenuon::core::Backend::Cuda) {
     check_cusolver(cusolverDnCreate(&handle_), "cusolverDnCreate");
     check_cusolver(cusolverDnCreateParams(&params_), "cusolverDnCreateParams");
+    // The cuBLAS handle of the refinement is created with the solver handle, so
+    // no handle creation happens inside factorize() or solve().
+    check_cublas(cublasCreate(&blas_), "cublasCreate");
 }
 
 template <typename Real>
