@@ -291,8 +291,12 @@ __global__ void __launch_bounds__(BLOCK_SIZE) tiled_assemble_dual_flat_kernel(
 /// blocks than this number times the multiprocessor count.
 inline constexpr int kDualFlatBlocksPerSm = 1024;
 
-/// Largest entry count that uses the flat assembly kernel (256 by 256).
+/// Largest entry count that always uses the flat assembly kernel (256 by 256).
 inline constexpr std::int64_t kFlatAssembleMaxEntries = 65536;
+
+/// Larger matrices use the flat kernel while the tiled grid has fewer than
+/// this number of blocks per multiprocessor.
+inline constexpr int kFlatBlocksPerSm = 4;
 
 template <int BLOCK_SIZE, int TILE_SIZE, typename TargetView, typename SourceView,
           typename OutReal, typename Functor>
@@ -305,9 +309,20 @@ void tiled_assemble_cuda(
     tenuon::core::require_gpu_stream(stream, "tiled_assemble");
     const std::int64_t total =
         static_cast<std::int64_t>(targets.size) * static_cast<std::int64_t>(sources.size);
-    if (total <= kFlatAssembleMaxEntries) {
-        const int want = static_cast<int>((total + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        const int grid = (want < 4096) ? want : 4096;
+    // The tiled kernels give one thread to one target (ColMajor) or one source
+    // (RowMajor). The flat kernel is used for small matrices and while the
+    // tiled grid would give the device fewer than kFlatBlocksPerSm blocks
+    // per multiprocessor.
+    const tenuon::core::Index lines =
+        (out.layout == tenuon::core::Layout::ColMajor) ? targets.size : sources.size;
+    const std::int64_t tiled_blocks =
+        (static_cast<std::int64_t>(lines) + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    const int sm_count = tenuon::core::current_device_sm_count();
+    if (total <= kFlatAssembleMaxEntries ||
+        tiled_blocks < static_cast<std::int64_t>(kFlatBlocksPerSm) * sm_count) {
+        const std::int64_t want = (total + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        const std::int64_t cap = static_cast<std::int64_t>(sm_count) * 32;
+        const int grid = static_cast<int>(want < cap ? want : cap);
         tiled_assemble_flat_kernel<TargetView, SourceView, OutReal, Functor, BLOCK_SIZE>
             <<<grid, BLOCK_SIZE, 0, stream.native_handle()>>>(targets, sources, out, functor);
         TENUON_GPU_CHECK(cudaGetLastError());

@@ -17,6 +17,11 @@ namespace detail {
 /// pays off while the target grid alone cannot fill the device.
 inline constexpr tenuon::core::Index kSourceSplitMaxTargets = 1024;
 
+/// Larger target counts also use the source-split kernel while they are below
+/// this number of targets per multiprocessor (the target-per-thread grid would
+/// then hold fewer than two blocks of 128 threads per multiprocessor).
+inline constexpr tenuon::core::Index kSourceSplitTargetsPerSm = 256;
+
 template <int BLOCK_SIZE, int TARGETS_PER_THREAD, int TILE_SIZE,
           typename TargetView, typename SourceView, typename OutputView, typename Functor>
 void tiled_reduce_cuda(
@@ -172,7 +177,9 @@ void tiled_reduce_cuda(
     const tenuon::core::Stream& stream) {
     tenuon::core::require_gpu_stream(stream, "tiled_reduce");
     if constexpr (TARGETS_PER_THREAD == 1) {
-        if (targets.size <= kSourceSplitMaxTargets) {
+        if (targets.size <= kSourceSplitMaxTargets ||
+            targets.size < kSourceSplitTargetsPerSm *
+                               static_cast<tenuon::core::Index>(tenuon::core::current_device_sm_count())) {
             constexpr int kWarps = BLOCK_SIZE / 32;
             const int grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
             tiled_reduce_split_kernel<
