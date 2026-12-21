@@ -16,7 +16,6 @@
 #include "tenuon/core/views.hpp"
 
 #if defined(TENUON_ENABLE_CUSOLVER) && (TENUON_ENABLE_CUSOLVER != 0)
-    #include <cublas_v2.h>
     #include <cusolverDn.h>
 #elif defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
     #include <rocblas/rocblas.h>
@@ -77,7 +76,6 @@ private:
     cusolverDnHandle_t handle_ = nullptr;
     cusolverDnParams_t params_ = nullptr;
     tenuon::core::DeviceBuffer<std::int64_t> ipiv_{tenuon::core::Backend::Cpu};
-    mutable cublasHandle_t blas_ = nullptr;
     // Mixed-precision state (used only for Real = double).
     mutable tenuon::core::DeviceBuffer<float> low_{tenuon::core::Backend::Cpu};
     mutable tenuon::core::DeviceBuffer<float> low_rhs_{tenuon::core::Backend::Cpu};

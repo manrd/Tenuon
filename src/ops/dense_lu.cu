@@ -21,13 +21,6 @@ inline void check_cusolver(cusolverStatus_t status, const char* call) {
     }
 }
 
-inline void check_cublas(cublasStatus_t status, const char* call) {
-    if (status != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error(
-            std::string("cuBLAS error (") + call + "): code " + std::to_string(static_cast<int>(status)));
-    }
-}
-
 template <typename Real>
 constexpr cudaDataType cuda_data_type() noexcept {
     if constexpr (std::is_same_v<Real, float>) {
@@ -182,6 +175,71 @@ __global__ void __launch_bounds__(BLOCK) refine_check_kernel(
     }
 }
 
+// Residual r = b - A x for the refinement, without cuBLAS. A column chunk of
+// kResidualChunk columns and a block of rows give one partial sum per row and
+// right-hand side; the finish kernel adds the chunks in chunk order, so the
+// result is deterministic. A is ColMajor, so threads of a block read
+// consecutive rows of one column (coalesced).
+constexpr int kResidualRows = 128;
+constexpr int kResidualChunk = 256;
+constexpr int kResidualRhs = 8;
+
+__global__ void __launch_bounds__(kResidualRows) residual_partial_kernel(
+    std::int64_t n, std::int64_t m, const double* __restrict__ a, std::int64_t lda,
+    const double* __restrict__ x, std::int64_t ldx, double* __restrict__ part) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * kResidualRows + threadIdx.x;
+    const std::int64_t kc = blockIdx.y;
+    const std::int64_t k0 = kc * kResidualChunk;
+    const std::int64_t k1 = (k0 + kResidualChunk < n) ? (k0 + kResidualChunk) : n;
+    __shared__ double s_x[kResidualChunk][kResidualRhs];
+    for (std::int64_t c0 = 0; c0 < m; c0 += kResidualRhs) {
+        const std::int64_t cb = (m - c0 < kResidualRhs) ? (m - c0) : kResidualRhs;
+        __syncthreads();
+        for (std::int64_t t = threadIdx.x; t < (k1 - k0) * kResidualRhs; t += kResidualRows) {
+            const std::int64_t kk = t / kResidualRhs;
+            const std::int64_t c = t - kk * kResidualRhs;
+            s_x[kk][c] = (c < cb) ? x[(k0 + kk) + (c0 + c) * ldx] : 0.0;
+        }
+        __syncthreads();
+        if (i < n) {
+            double acc[kResidualRhs];
+#pragma unroll
+            for (int c = 0; c < kResidualRhs; ++c) {
+                acc[c] = 0.0;
+            }
+            for (std::int64_t k = k0; k < k1; ++k) {
+                const double av = a[i + k * lda];
+#pragma unroll
+                for (int c = 0; c < kResidualRhs; ++c) {
+                    acc[c] += av * s_x[k - k0][c];
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < kResidualRhs; ++c) {
+                if (c < cb) {
+                    part[(kc * m + c0 + c) * n + i] = acc[c];
+                }
+            }
+        }
+    }
+}
+
+__global__ void residual_finish_kernel(
+    std::int64_t n, std::int64_t m, std::int64_t n_chunks, const double* __restrict__ part,
+    const double* __restrict__ b, double* __restrict__ r) {
+    const std::int64_t total = n * m;
+    for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        const std::int64_t c = idx / n;
+        const std::int64_t i = idx - c * n;
+        double ax = 0.0;
+        for (std::int64_t kc = 0; kc < n_chunks; ++kc) {
+            ax += part[(kc * m + c) * n + i];
+        }
+        r[i + c * n] = b[i + c * n] - ax;
+    }
+}
+
 inline int elementwise_grid(std::int64_t total) {
     const std::int64_t want = (total + 255) / 256;
     return static_cast<int>(want < 4096 ? (want > 0 ? want : 1) : 4096);
@@ -204,9 +262,6 @@ DenseLU<Real>::DenseLU()
       dev_info_(tenuon::core::Backend::Cuda) {
     check_cusolver(cusolverDnCreate(&handle_), "cusolverDnCreate");
     check_cusolver(cusolverDnCreateParams(&params_), "cusolverDnCreateParams");
-    // The cuBLAS handle of the refinement is created with the solver handle, so
-    // no handle creation happens inside factorize() or solve().
-    check_cublas(cublasCreate(&blas_), "cublasCreate");
 }
 
 template <typename Real>
@@ -219,7 +274,6 @@ DenseLU<Real>::DenseLU(DenseLU&& other) noexcept
     : handle_(std::exchange(other.handle_, nullptr)),
       params_(std::exchange(other.params_, nullptr)),
       ipiv_(std::move(other.ipiv_)),
-      blas_(std::exchange(other.blas_, nullptr)),
       low_(std::move(other.low_)),
       low_rhs_(std::move(other.low_rhs_)),
       work_(std::move(other.work_)),
@@ -247,7 +301,6 @@ DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
         handle_ = std::exchange(other.handle_, nullptr);
         params_ = std::exchange(other.params_, nullptr);
         ipiv_ = std::move(other.ipiv_);
-        blas_ = std::exchange(other.blas_, nullptr);
         low_ = std::move(other.low_);
         low_rhs_ = std::move(other.low_rhs_);
         work_ = std::move(other.work_);
@@ -273,10 +326,6 @@ DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
 
 template <typename Real>
 void DenseLU<Real>::release() noexcept {
-    if (blas_ != nullptr) {
-        (void)cublasDestroy(blas_);
-        blas_ = nullptr;
-    }
     if (params_ != nullptr) {
         (void)cusolverDnDestroyParams(params_);
         params_ = nullptr;
@@ -479,17 +528,17 @@ void DenseLU<Real>::solve_mixed(
                 "cusolverDnXgetrs");
             return;
         }
-        if (blas_ == nullptr) {
-            check_cublas(cublasCreate(&blas_), "cublasCreate");
-        }
-        check_cublas(cublasSetStream(blas_, s), "cublasSetStream");
-        check_cublas(cublasSetPointerMode(blas_, CUBLAS_POINTER_MODE_HOST), "cublasSetPointerMode");
 
-        // work_ holds b (n x m) then r (n x m), both with leading dimension n.
-        work_.reserve(2U * nm, stream);
+        // work_ holds b (n x m), r (n x m) and the residual partial sums, all
+        // with leading dimension n.
+        const std::int64_t n_chunks = (n + kResidualChunk - 1) / kResidualChunk;
+        work_.reserve((2U + static_cast<std::size_t>(n_chunks)) * nm, stream);
         low_rhs_.resize(nm, stream);
         double* b_copy = work_.data();
         double* r = work_.data() + nm;
+        double* part = work_.data() + 2U * nm;
+        const dim3 res_grid(static_cast<unsigned>((n + kResidualRows - 1) / kResidualRows),
+                            static_cast<unsigned>(n_chunks));
         const int grid = elementwise_grid(n * m);
 
         convert_matrix_kernel<double, double><<<grid, 256, 0, s>>>(n, m, rhs.ptr, ldx, b_copy, n);
@@ -507,19 +556,15 @@ void DenseLU<Real>::solve_mixed(
 
         const double scale =
             std::sqrt(static_cast<double>(n)) * std::numeric_limits<double>::epsilon();
-        const double minus_one = -1.0;
-        const double one = 1.0;
         bool converged = false;
         int iters = 0;
         for (int it = 0; it <= kMaxRefineIterations; ++it) {
             // r = b - A x in float64.
-            TENUON_GPU_CHECK(cudaMemcpyAsync(r, b_copy, nm * sizeof(double), cudaMemcpyDeviceToDevice, s));
-            check_cublas(
-                cublasDgemm(
-                    blas_, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(n), static_cast<int>(m),
-                    static_cast<int>(n), &minus_one, lu_view_.ptr, static_cast<int>(lda),
-                    rhs.ptr, static_cast<int>(ldx), &one, r, static_cast<int>(n)),
-                "cublasDgemm");
+            residual_partial_kernel<<<res_grid, kResidualRows, 0, s>>>(
+                n, m, lu_view_.ptr, lda, rhs.ptr, ldx, part);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            residual_finish_kernel<<<grid, 256, 0, s>>>(n, m, n_chunks, part, b_copy, r);
+            TENUON_GPU_CHECK(cudaGetLastError());
             refine_check_kernel<256><<<1, 256, 0, s>>>(
                 n, m, r, n, rhs.ptr, ldx, norms_.data(), scale, flag_.data());
             TENUON_GPU_CHECK(cudaGetLastError());
