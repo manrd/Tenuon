@@ -305,3 +305,50 @@ def test_dense_lu_default_mode_unchanged():
     # The default mode factorizes in place, so the matrix now holds the LU factors.
     assert not np.array_equal(ag.cpu().numpy(), a)
     assert lu.last_refinement_iterations == 0
+
+
+@pytest.mark.parametrize("m,n_cols", [(1, 1), (33, 6), (200, 9)])
+def test_laplace_matvec_and_pair_system_split_parity(m, n_cols):
+    corners, targets = _polygons(m, 21 + m)
+    corners_b = corners.copy()
+    corners_b[:, :, 0] += 2.2
+    corners_b[:, :, 1] *= -1.0
+    rng = np.random.default_rng(m)
+    sigma = rng.standard_normal((m, n_cols))
+    ga, gb = ops.precompute_polygons_3d(corners), ops.precompute_polygons_3d(corners_b)
+    gag, gbg = ops.precompute_polygons_3d(_gpu(corners)), ops.precompute_polygons_3d(_gpu(corners_b))
+    tg, sg = _gpu(targets), _gpu(sigma)
+
+    ref = ops.laplace_polygon_single_matvec(targets, ga, sigma, far_field_ratio=5.0)
+    got = ops.laplace_polygon_single_matvec(tg, gag, sg, far_field_ratio=5.0)
+    again = ops.laplace_polygon_single_matvec(tg, gag, sg, far_field_ratio=5.0)
+    assert _rel(got, ref) <= 1.0e-12
+    assert torch.equal(got, again)
+
+    for layout in ("row_major", "col_major"):
+        for geom_b, geom_bg in ((None, None), (gb, gbg)):
+            ref_d, ref_r = ops.laplace_polygon_pair_system(
+                targets, ga, geom_b, -1.0, sigma, far_field_ratio=5.0, layout=layout)
+            got_d, got_r = ops.laplace_polygon_pair_system(
+                tg, gag, geom_bg, -1.0, sg, far_field_ratio=5.0, layout=layout)
+            assert _rel(got_d, ref_d) <= 1.0e-12
+            assert _rel(got_r, ref_r) <= 1.0e-12
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("n_t,n_s", [(1, 1), (64, 64), (300, 41), (5000, 17)])
+def test_2d_proj_split_parity(dtype, n_t, n_s):
+    c = _polyline_case(n_t, n_s, 2, 400 + n_t)
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    sources = np.ascontiguousarray(c["vertices"][:, 0, :])
+    axis = np.array([1.0, 0.0, 0.0])
+    ref = ops.biot_savart_2d_proj(
+        c["targets"], c["normals"], sources, c["strength"], axis, c["rc2"],
+        src_group=c["src_group"], target_group=c["target_group"], target_rc2=c["target_rc2"],
+        use_cross_group=True)
+    got = ops.biot_savart_2d_proj(
+        _gpu(c["targets"], tdt), _gpu(c["normals"], tdt), _gpu(sources, tdt), _gpu(c["strength"], tdt),
+        axis.astype(np.float64 if dtype == "float64" else np.float32), _gpu(c["rc2"], tdt),
+        src_group=_gpu(c["src_group"]), target_group=_gpu(c["target_group"]),
+        target_rc2=_gpu(c["target_rc2"], tdt), use_cross_group=True)
+    assert _rel(got, ref) <= TOL[dtype]
