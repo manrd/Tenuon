@@ -61,7 +61,7 @@ def _polyline_case(n_t: int, n_s: int, n_verts: int, seed: int):
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-@pytest.mark.parametrize("n_t,n_s", [(1, 1), (1, 37), (37, 1), (64, 64), (129, 70), (700, 33)])
+@pytest.mark.parametrize("n_t,n_s", [(1, 1), (1, 37), (37, 1), (64, 64), (129, 70), (700, 33), (5, 300), (64, 256)])
 @pytest.mark.parametrize("regularization", ["finite_scully", "algebraic", "cutoff"])
 def test_open_polyline_eval_and_tensor_parity(dtype, n_t, n_s, regularization):
     c = _polyline_case(n_t, n_s, 4, 1000 + n_t + n_s)
@@ -336,7 +336,7 @@ def test_laplace_matvec_and_pair_system_split_parity(m, n_cols):
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-@pytest.mark.parametrize("n_t,n_s", [(1, 1), (64, 64), (300, 41), (5000, 17)])
+@pytest.mark.parametrize("n_t,n_s", [(1, 1), (64, 64), (300, 41), (5000, 17), (17, 500)])
 def test_2d_proj_split_parity(dtype, n_t, n_s):
     c = _polyline_case(n_t, n_s, 2, 400 + n_t)
     tdt = torch.float64 if dtype == "float64" else torch.float32
@@ -384,3 +384,20 @@ def test_dlpack_fast_path_default_and_side_stream():
         got_side = ops.biot_savart_segment_eval(tg, _gpu(seg_a), _gpu(seg_b), _gpu(strength), _gpu(rc))
     side.synchronize()
     assert _rel(got_side, ref) <= 1.0e-12
+
+
+@pytest.mark.parametrize("n_cols", [8192, 9001])
+def test_open_polyline_matrix_scatter_wide_columns(n_cols):
+    """Column lists in shared memory (up to 8192 columns) and in global memory (above)."""
+    n_t, n_s = 9, n_cols + 400
+    c = _polyline_case(n_t, n_s, 3, 31)
+    rng = np.random.default_rng(n_cols)
+    col = rng.integers(0, n_cols, size=n_s).astype(np.int64)
+    sign = rng.choice([-1.0, 1.0], size=n_s)
+    ref = ops.biot_savart_open_polyline_matrix(
+        c["targets"], c["normals"], c["vertices"], ray_dir=c["ray_dir"], scale=sign,
+        rc2=c["rc2"], col_index=col, n_cols=n_cols)
+    got = ops.biot_savart_open_polyline_matrix(
+        _gpu(c["targets"]), _gpu(c["normals"]), _gpu(c["vertices"]), ray_dir=_gpu(c["ray_dir"]),
+        scale=_gpu(sign), rc2=_gpu(c["rc2"]), col_index=_gpu(col), n_cols=n_cols)
+    assert _rel(got, ref) <= 1.0e-12
