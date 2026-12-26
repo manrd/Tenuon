@@ -451,6 +451,7 @@ if(TENUON_BUILD_TESTS)
     tenuon_add_cpp_test(test_laplace_polygon tests/cpp/test_laplace_polygon.cu)
     tenuon_add_cpp_test(test_panel2d_and_block_elim tests/cpp/test_panel2d_and_block_elim.cu)
     tenuon_add_cpp_test(test_gpu_pool tests/cpp/test_gpu_pool.cu)
+    tenuon_add_cpp_test(test_gpu_math tests/cpp/test_gpu_math.cu)
 
     # The host-only object links first on purpose (ODR regression for dispatch templates).
     tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/test_dispatch_odr.cu")
