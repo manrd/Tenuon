@@ -32,8 +32,19 @@ void launch_biot_savart_2d_proj_cuda(
     tenuon::core::Vec3<Real> axis,
     TargetCoreView<Real> target_core,
     Real* out,
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode) {
+    biot_savart_2d_proj_cuda<Real>(targets, sources, axis, target_core, out, stream, acc_mode);
+}
+
+void launch_biot_savart_2d_proj_mixed_f64_f32_cuda(
+    OrientedTargetView<double> targets,
+    Line2DSourceView<double> sources,
+    tenuon::core::Vec3<double> axis,
+    TargetCoreView<double> target_core,
+    float* out,
     const tenuon::core::Stream& stream) {
-    biot_savart_2d_proj_cuda<Real>(targets, sources, axis, target_core, out, stream);
+    biot_savart_2d_proj_mixed_f64_f32_cuda(targets, sources, axis, target_core, out, stream);
 }
 
 template <typename Real>
@@ -91,10 +102,10 @@ template void launch_biot_savart_polyline_diff_tensor_cuda<double>(
 
 template void launch_biot_savart_2d_proj_cuda<float>(
     OrientedTargetView<float>, Line2DSourceView<float>, tenuon::core::Vec3<float>,
-    TargetCoreView<float>, float*, const tenuon::core::Stream&);
+    TargetCoreView<float>, float*, const tenuon::core::Stream&, AccumulateMode);
 template void launch_biot_savart_2d_proj_cuda<double>(
     OrientedTargetView<double>, Line2DSourceView<double>, tenuon::core::Vec3<double>,
-    TargetCoreView<double>, double*, const tenuon::core::Stream&);
+    TargetCoreView<double>, double*, const tenuon::core::Stream&, AccumulateMode);
 
 template void launch_biot_savart_2d_proj_vjp_cuda<float>(
     OrientedTargetView<float>, Line2DSourceView<float>, tenuon::core::Vec3<float>,

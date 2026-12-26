@@ -96,15 +96,20 @@ __all__ = [
     "axpby",
     "axpbypcz",
     "biot_savart_2d_proj",
+    "biot_savart_2d_proj_batch",
     "biot_savart_2d_proj_into",
     "biot_savart_2d_proj_vjp",
     "biot_savart_closed_loop_eval",
     "biot_savart_closed_loop_matrix",
+    "biot_savart_closed_loop_normal_eval",
     "biot_savart_closed_loop_tensor",
     "biot_savart_open_polyline_eval",
+    "biot_savart_open_polyline_eval_batch",
     "biot_savart_open_polyline_masked_forward",
     "biot_savart_open_polyline_matrix",
+    "biot_savart_open_polyline_matrix_batch",
     "biot_savart_open_polyline_tensor",
+    "biot_savart_open_polyline_tensor_batch",
     "biot_savart_open_polyline_vjp",
     "biot_savart_polyline_diff_eval",
     "biot_savart_polyline_diff_tensor",
@@ -355,6 +360,8 @@ def biot_savart_2d_proj(
     target_group=None,
     target_rc2=None,
     use_cross_group: bool = False,
+    accumulate: str = "compensated",
+    out_dtype=None,
     out=None,
     stream=None,
     num_threads: int | None = None,
@@ -382,6 +389,13 @@ def biot_savart_2d_proj(
         Optional per-target squared core radius added for cross-group pairs.
     use_cross_group : bool, default=False
         When True, add *target_rc2[i]* when ``target_group[i] != src_group[j]``.
+    accumulate : str, default="compensated"
+        Accumulation mode for float32 inputs: ``"compensated"`` (Neumaier FP32)
+        or ``"float64"``.
+    out_dtype : str or dtype or None, optional
+        Optional output dtype (``"float32"`` or ``"float64"``). When inputs
+        are float64 and ``out_dtype="float32"``, relative coordinate subtraction
+        and accumulation run in float64 while the kernel body runs in float32.
     out : array_like or None, optional
         Preallocated output vector of shape ``(N_t,)``.
     stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
@@ -395,7 +409,8 @@ def biot_savart_2d_proj(
         Normal-projected sums of shape ``(N_t,)``.
     """
     if out is None:
-        out = _alloc_like(targets, (int(targets.shape[0]),))
+        out_dt = None if out_dtype is None else _resolve_dtype_name(out_dtype)
+        out = _alloc_like(targets, (int(targets.shape[0]),), dtype=out_dt)
     rc_arr, rc_scalar = _split_reg_radius(rc2)
     ax = (float(axis[0]), float(axis[1]), float(axis[2]))
     _tenuon.biot_savart_2d_proj_into(
@@ -410,6 +425,63 @@ def biot_savart_2d_proj(
         _coerce_index_array(target_group),
         target_rc2,
         bool(use_cross_group),
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+        accumulate,
+    )
+    return out
+
+
+def biot_savart_2d_proj_batch(
+    targets,
+    normals,
+    sources,
+    strength,
+    axis,
+    *,
+    rc2=0.0,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate normal-projected 2D regularized Biot-Savart sums for a batch of K cases.
+
+    Parameters
+    ----------
+    targets, normals : array_like
+        Shared target coordinates and projection vectors, shape ``(N_t, 3)``.
+    sources : array_like
+        Shared line-source coordinates, shape ``(N_s, 3)``.
+    strength : array_like
+        Per-case source strengths, shape ``(K, N_s)``.
+    axis : array_like
+        Per-case shared unit axis vector, shape ``(K, 3)``.
+    rc2 : float or array_like, default=0.0
+        Squared smoothing core radius (scalar or shape ``(N_s,)``).
+    out : array_like or None, optional
+        Preallocated output array of shape ``(K, N_t)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU worker thread count.
+
+    Returns
+    -------
+    array_like
+        Normal-projected sums of shape ``(K, N_t)``.
+    """
+    if out is None:
+        out = _alloc_like(targets, (int(strength.shape[0]), int(targets.shape[0])))
+    rc_arr, rc_scalar = _split_reg_radius(rc2)
+    _tenuon.biot_savart_2d_proj_batch_into(
+        targets,
+        normals,
+        sources,
+        strength,
+        axis,
+        rc_arr,
+        rc_scalar,
         out,
         _coerce_stream(stream),
         _coerce_num_threads(num_threads),
@@ -432,6 +504,7 @@ def biot_savart_open_polyline_eval(
     include_rays: bool = True,
     regularization: str = "finite_scully",
     accumulate: str = "auto",
+    out_dtype=None,
     out=None,
     stream=None,
     num_threads: int | None = None,
@@ -463,7 +536,11 @@ def biot_savart_open_polyline_eval(
     regularization : str, default="finite_scully"
         Regularization model: ``"finite_scully"``, ``"algebraic"``, or ``"cutoff"``.
     accumulate : str, default="auto"
-        Accumulation mode: ``"auto"`` or ``"float64"``.
+        Accumulation mode: ``"auto"``, ``"compensated"``, or ``"float64"``.
+    out_dtype : str or dtype or None, optional
+        Optional output dtype (``"float32"`` or ``"float64"``). When inputs
+        are float64 and ``out_dtype="float32"``, relative coordinate subtraction
+        and accumulation run in float64 while the kernel body runs in float32.
     out : array_like or None, optional
         Preallocated output array of shape ``(N_t, 3)``.
     stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
@@ -477,7 +554,8 @@ def biot_savart_open_polyline_eval(
         Evaluated vector field of shape ``(N_t, 3)``.
     """
     if out is None:
-        out = _alloc_like(targets, (int(targets.shape[0]), 3))
+        out_dt = None if out_dtype is None else _resolve_dtype_name(out_dtype)
+        out = _alloc_like(targets, (int(targets.shape[0]), 3), dtype=out_dt)
     rc_arr, rc_scalar = _split_reg_radius(rc2)
     _tenuon.biot_savart_open_polyline_eval_into(
         targets,
@@ -490,6 +568,74 @@ def biot_savart_open_polyline_eval(
         _coerce_index_array(target_group),
         target_rc2,
         bool(use_cross_group),
+        bool(include_segments),
+        bool(include_rays),
+        out,
+        regularization,
+        accumulate,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def biot_savart_open_polyline_eval_batch(
+    targets,
+    vertices,
+    ray_dir,
+    strength,
+    *,
+    rc2=0.0,
+    include_segments: bool = True,
+    include_rays: bool = True,
+    regularization: str = "finite_scully",
+    accumulate: str = "auto",
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate regularized Biot-Savart velocity sums across a batch of K cases.
+
+    Parameters
+    ----------
+    targets : array_like
+        Shared target point coordinates, shape ``(N_t, 3)``.
+    vertices : array_like or sequence of array_like
+        Shared ordered polyline vertices, shape ``(N_s, n_verts, 3)`` or tuple/list.
+    ray_dir : array_like
+        Unit end-ray directions, shape ``(K, 3)`` or ``(K, N_s, 3)``.
+    strength : array_like
+        Per-case polyline strengths, shape ``(K, N_s)``.
+    rc2 : float or array_like, default=0.0
+        Squared smoothing core radius (scalar or shape ``(N_s,)``).
+    include_segments, include_rays : bool, default=True
+        Select whether finite segments and/or semi-infinite end rays are summed.
+    regularization : str, default="finite_scully"
+        Regularization model.
+    accumulate : str, default="auto"
+        Accumulation mode: ``"auto"``, ``"compensated"``, or ``"float64"``.
+    out : array_like or None, optional
+        Preallocated output array of shape ``(K, N_t, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU worker thread count.
+
+    Returns
+    -------
+    array_like
+        Evaluated vector fields of shape ``(K, N_t, 3)``.
+    """
+    if out is None:
+        out = _alloc_like(targets, (int(strength.shape[0]), int(targets.shape[0]), 3))
+    rc_arr, rc_scalar = _split_reg_radius(rc2)
+    _tenuon.biot_savart_open_polyline_eval_batch_into(
+        targets,
+        vertices,
+        ray_dir,
+        strength,
+        rc_arr,
+        rc_scalar,
         bool(include_segments),
         bool(include_rays),
         out,
@@ -519,6 +665,7 @@ def biot_savart_open_polyline_matrix(
     include_rays: bool = True,
     regularization: str = "finite_scully",
     layout: str = "row_major",
+    out_dtype=None,
     out=None,
     stream=None,
     num_threads: int | None = None,
@@ -554,6 +701,10 @@ def biot_savart_open_polyline_matrix(
         Regularization model.
     layout : str, default="row_major"
         Output matrix layout when *out* is None.
+    out_dtype : str or dtype or None, optional
+        Optional output dtype (``"float32"`` or ``"float64"``). When inputs
+        are float64 and ``out_dtype="float32"``, relative coordinate subtraction
+        and accumulation run in float64 while the kernel body runs in float32.
     out : array_like or None, optional
         Preallocated output matrix of shape ``(N_t, n_cols)``.
     stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
@@ -573,7 +724,8 @@ def biot_savart_open_polyline_matrix(
         cols = _polyline_source_count(vertices) if n_cols is None else int(n_cols)
         if col_index is not None and n_cols is None:
             raise ValueError("n_cols must be provided when col_index is set and out is None.")
-        out = _alloc_like(targets, (int(targets.shape[0]), cols), order=order)
+        out_dt = None if out_dtype is None else _resolve_dtype_name(out_dtype)
+        out = _alloc_like(targets, (int(targets.shape[0]), cols), order=order, dtype=out_dt)
     rc_arr, rc_scalar = _split_reg_radius(rc2)
     _tenuon.biot_savart_open_polyline_matrix_into(
         targets,
@@ -598,6 +750,78 @@ def biot_savart_open_polyline_matrix(
     return out
 
 
+def biot_savart_open_polyline_matrix_batch(
+    targets,
+    normals,
+    vertices,
+    ray_dir,
+    *,
+    rc2=0.0,
+    col_index=None,
+    n_cols: int | None = None,
+    include_segments: bool = True,
+    include_rays: bool = True,
+    regularization: str = "finite_scully",
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Assemble normal-projected open-polyline matrices across a batch of K cases.
+
+    Parameters
+    ----------
+    targets, normals : array_like
+        Shared target coordinates and projection vectors, shape ``(N_t, 3)``.
+    vertices : array_like or sequence of array_like
+        Shared ordered polyline vertices, shape ``(N_s, n_verts, 3)`` or tuple/list.
+    ray_dir : array_like
+        Unit end-ray directions, shape ``(K, 3)`` or ``(K, N_s, 3)``.
+    rc2 : float or array_like, default=0.0
+        Squared smoothing core radius (scalar or shape ``(N_s,)``).
+    col_index : array_like or None, optional
+        Optional shared destination column index per source, shape ``(N_s,)``.
+    n_cols : int or None, optional
+        Output column count when *out* is None and *col_index* is set.
+    include_segments, include_rays : bool, default=True
+        Select whether finite segments and/or semi-infinite end rays are summed.
+    regularization : str, default="finite_scully"
+        Regularization model.
+    out : array_like or None, optional
+        Preallocated output array of shape ``(K, N_t, n_cols)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU worker thread count.
+
+    Returns
+    -------
+    array_like
+        Batched normal-projected matrices of shape ``(K, N_t, n_cols)``.
+    """
+    if out is None:
+        cols = _polyline_source_count(vertices) if n_cols is None else int(n_cols)
+        if col_index is not None and n_cols is None:
+            raise ValueError("n_cols must be provided when col_index is set and out is None.")
+        out = _alloc_like(targets, (int(ray_dir.shape[0]), int(targets.shape[0]), cols))
+    rc_arr, rc_scalar = _split_reg_radius(rc2)
+    _tenuon.biot_savart_open_polyline_matrix_batch_into(
+        targets,
+        normals,
+        vertices,
+        ray_dir,
+        rc_arr,
+        rc_scalar,
+        _coerce_index_array(col_index),
+        bool(include_segments),
+        bool(include_rays),
+        out,
+        regularization,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
 def biot_savart_open_polyline_tensor(
     targets,
     vertices,
@@ -606,17 +830,20 @@ def biot_savart_open_polyline_tensor(
     scale=None,
     rc2=0.0,
     src_group=None,
+    col_index=None,
+    n_cols: int | None = None,
     target_group=None,
     target_rc2=None,
     use_cross_group: bool = False,
     include_segments: bool = True,
     include_rays: bool = True,
     regularization: str = "finite_scully",
+    out_dtype=None,
     out=None,
     stream=None,
     num_threads: int | None = None,
 ):
-    """Assemble full open-polyline velocity tensor of shape ``(N_t, N_s, 3)``.
+    """Assemble full open-polyline velocity tensor of shape ``(N_t, n_cols, 3)``.
 
     Parameters
     ----------
@@ -632,6 +859,12 @@ def biot_savart_open_polyline_tensor(
         Squared smoothing core radius (scalar or shape ``(N_s,)``).
     src_group, target_group : array_like or None, optional
         Optional integer group IDs for cross-group regularization.
+    col_index : array_like or None, optional
+        Optional destination column index per source, shape ``(N_s,)``.
+        Requires *n_cols* (or preallocated *out*). Accumulates in ascending
+        source order.
+    n_cols : int or None, optional
+        Output column count when *out* is None and *col_index* is set.
     target_rc2 : array_like or None, optional
         Optional per-target squared core radius added for cross-group pairs.
     use_cross_group : bool, default=False
@@ -640,8 +873,12 @@ def biot_savart_open_polyline_tensor(
         Select whether finite segments and/or semi-infinite end rays are summed.
     regularization : str, default="finite_scully"
         Regularization model.
+    out_dtype : str or dtype or None, optional
+        Optional output dtype (``"float32"`` or ``"float64"``). When inputs
+        are float64 and ``out_dtype="float32"``, relative coordinate subtraction
+        and accumulation run in float64 while the kernel body runs in float32.
     out : array_like or None, optional
-        Preallocated output tensor of shape ``(N_t, N_s, 3)``.
+        Preallocated output tensor of shape ``(N_t, n_cols, 3)``.
     stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
     num_threads : int or None, optional
@@ -650,10 +887,14 @@ def biot_savart_open_polyline_tensor(
     Returns
     -------
     array_like
-        Velocity tensor of shape ``(N_t, N_s, 3)``.
+        Velocity tensor of shape ``(N_t, n_cols, 3)``.
     """
     if out is None:
-        out = _alloc_like(targets, (int(targets.shape[0]), _polyline_source_count(vertices), 3))
+        cols = _polyline_source_count(vertices) if n_cols is None else int(n_cols)
+        if col_index is not None and n_cols is None:
+            raise ValueError("n_cols must be provided when col_index is set and out is None.")
+        out_dt = None if out_dtype is None else _resolve_dtype_name(out_dtype)
+        out = _alloc_like(targets, (int(targets.shape[0]), cols, 3), dtype=out_dt)
     rc_arr, rc_scalar = _split_reg_radius(rc2)
     _tenuon.biot_savart_open_polyline_tensor_into(
         targets,
@@ -666,6 +907,70 @@ def biot_savart_open_polyline_tensor(
         _coerce_index_array(target_group),
         target_rc2,
         bool(use_cross_group),
+        bool(include_segments),
+        bool(include_rays),
+        out,
+        regularization,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+        _coerce_index_array(col_index),
+    )
+    return out
+
+
+def biot_savart_open_polyline_tensor_batch(
+    targets,
+    vertices,
+    ray_dir,
+    *,
+    rc2=0.0,
+    include_segments: bool = True,
+    include_rays: bool = True,
+    regularization: str = "finite_scully",
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Assemble open-polyline velocity tensors across a batch of K cases.
+
+    Parameters
+    ----------
+    targets : array_like
+        Shared target coordinates, shape ``(N_t, 3)``.
+    vertices : array_like or sequence of array_like
+        Shared ordered polyline vertices, shape ``(N_s, n_verts, 3)`` or tuple/list.
+    ray_dir : array_like
+        Unit end-ray directions, shape ``(K, 3)`` or ``(K, N_s, 3)``.
+    rc2 : float or array_like, default=0.0
+        Squared smoothing core radius (scalar or shape ``(N_s,)``).
+    include_segments, include_rays : bool, default=True
+        Select whether finite segments and/or semi-infinite end rays are summed.
+    regularization : str, default="finite_scully"
+        Regularization model.
+    out : array_like or None, optional
+        Preallocated output tensor of shape ``(K, N_t, N_s, 3)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU worker thread count.
+
+    Returns
+    -------
+    array_like
+        Batched velocity tensors of shape ``(K, N_t, N_s, 3)``.
+    """
+    if out is None:
+        out = _alloc_like(
+            targets,
+            (int(ray_dir.shape[0]), int(targets.shape[0]), _polyline_source_count(vertices), 3),
+        )
+    rc_arr, rc_scalar = _split_reg_radius(rc2)
+    _tenuon.biot_savart_open_polyline_tensor_batch_into(
+        targets,
+        vertices,
+        ray_dir,
+        rc_arr,
+        rc_scalar,
         bool(include_segments),
         bool(include_rays),
         out,
@@ -1907,6 +2212,71 @@ def biot_savart_closed_loop_eval(
     rc2_arr, rc2_scalar = _split_rc2(rc2)
     _tenuon.biot_savart_closed_loop_eval_into(
         targets,
+        corners,
+        side_nodes,
+        side_counts,
+        weight,
+        rc2_arr,
+        rc2_scalar,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
+def biot_savart_closed_loop_normal_eval(
+    targets,
+    normals,
+    corners,
+    *,
+    side_nodes=None,
+    side_counts=None,
+    weight=None,
+    rc2=0.0,
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Evaluate normal-projected Biot-Savart velocity of closed 4-corner loops.
+
+    Fuses the closed-loop velocity evaluation and dot product with *normals*
+    without allocating an ``(N_t, 3)`` intermediate buffer.
+
+    Parameters
+    ----------
+    targets, normals : array_like
+        Target point coordinates and projection vectors, shape ``(N_t, 3)``.
+    corners : array_like
+        Cyclic loop corner coordinates, shape ``(N_s, 4, 3)``.
+    side_nodes : array_like or None, optional
+        Optional intermediate side-edge polyline nodes, shape ``(N_s, 2, K, 3)``.
+    side_counts : array_like or None, optional
+        Active intermediate node counts per side edge, shape ``(N_s, 2)``, int64.
+    weight : array_like or None, optional
+        Per-loop weights, shape ``(N_s,)``. None uses unit weight.
+    rc2 : float or array_like, default=0.0
+        Squared core radius: scalar, ``(N_s,)``, ``(C,)``, ``(N_t, N_s)``, or
+        ``(N_t, C)`` with ``N_s % C == 0`` for periodic repetition.
+    out : array_like or None, optional
+        Preallocated output vector of shape ``(N_t,)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Normal-projected induced velocity of shape ``(N_t,)``.
+    """
+    nt = int(targets.shape[0])
+    if out is None:
+        out = _alloc_like(targets, (nt,))
+    rc2_arr, rc2_scalar = _split_rc2(rc2)
+    _tenuon.biot_savart_closed_loop_normal_eval_into(
+        targets,
+        normals,
         corners,
         side_nodes,
         side_counts,

@@ -15,6 +15,15 @@ void launch_biot_savart_closed_loop_eval_cuda(
 }
 
 template <typename Real>
+void launch_biot_savart_closed_loop_normal_eval_cuda(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* out,
+    const tenuon::core::Stream& stream) {
+    biot_savart_closed_loop_normal_eval_cuda<Real>(targets, loops, out, stream);
+}
+
+template <typename Real>
 void launch_biot_savart_closed_loop_matrix_cuda(
     OrientedTargetView<Real> targets,
     ClosedLoopView<Real> loops,
@@ -38,6 +47,11 @@ template void launch_biot_savart_closed_loop_eval_cuda<float>(
 template void launch_biot_savart_closed_loop_eval_cuda<double>(
     tenuon::core::ConstVec3AoS<double>, ClosedLoopView<double>, tenuon::core::Vec3AoS<double>,
     const tenuon::core::Stream&);
+
+template void launch_biot_savart_closed_loop_normal_eval_cuda<float>(
+    OrientedTargetView<float>, ClosedLoopView<float>, float*, const tenuon::core::Stream&);
+template void launch_biot_savart_closed_loop_normal_eval_cuda<double>(
+    OrientedTargetView<double>, ClosedLoopView<double>, double*, const tenuon::core::Stream&);
 
 template void launch_biot_savart_closed_loop_matrix_cuda<float>(
     OrientedTargetView<float>, ClosedLoopView<float>, tenuon::core::MatrixView<float>,

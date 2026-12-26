@@ -386,6 +386,45 @@ void biot_savart_closed_loop_eval_cpu(
 }
 
 template <typename Real>
+void biot_savart_closed_loop_normal_eval_cpu(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* TENUON_RESTRICT out,
+    int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = loops.size;
+    if (nt <= 0) {
+        return;
+    }
+    if (ns <= 0) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            out[i] = Real(0);
+        }
+        return;
+    }
+    const bool run_par =
+        (num_threads != 1) && (static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(ns) >= 1024);
+    auto run_row = [&](tenuon::core::Index i) {
+        const auto tgt = targets.load(i);
+        tenuon::core::Vec3<Real> acc = tenuon::core::Vec3<Real>::zero();
+        for (tenuon::core::Index j = 0; j < ns; ++j) {
+            const Real rc2 = loops.load_rc2(i, j);
+            const Real w = loops.load_weight(j);
+            acc += detail::eval_closed_loop_unit(tgt.pos, loops, j, rc2) * w;
+        }
+        out[i] = tenuon::core::dot(acc, tgt.normal);
+    };
+    if (!run_par) {
+        for (tenuon::core::Index i = 0; i < nt; ++i) {
+            run_row(i);
+        }
+    } else {
+        tenuon::core::parallel_for(nt, num_threads, run_row, tenuon::core::CpuSchedule::Dynamic);
+    }
+}
+
+template <typename Real>
 void biot_savart_closed_loop_matrix_cpu(
     OrientedTargetView<Real> targets,
     ClosedLoopView<Real> loops,
@@ -801,6 +840,95 @@ __global__ void __launch_bounds__(BLOCK) biot_savart_closed_loop_eval_split_kern
     }
 }
 
+template <typename Real, int BLOCK = 128>
+__global__ void biot_savart_closed_loop_normal_eval_kernel(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* TENUON_RESTRICT out) {
+    const tenuon::core::Index i =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK + threadIdx.x;
+    if (i >= targets.size) {
+        return;
+    }
+    const auto tgt = targets.load(i);
+    tenuon::core::Vec3<Real> acc = tenuon::core::Vec3<Real>::zero();
+    for (tenuon::core::Index j = 0; j < loops.size; ++j) {
+        const Real rc2 = loops.load_rc2(i, j);
+        const Real w = loops.load_weight(j);
+        acc += eval_closed_loop_unit(tgt.pos, loops, j, rc2) * w;
+    }
+    out[i] = tenuon::core::dot(acc, tgt.normal);
+}
+
+template <typename Real, int BLOCK, int LANES = 32>
+__global__ void __launch_bounds__(BLOCK) biot_savart_closed_loop_normal_eval_split_kernel(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* TENUON_RESTRICT out) {
+    static_assert(BLOCK % LANES == 0 && LANES % 32 == 0, "LANES must divide BLOCK");
+    constexpr bool kCompensated = std::is_same_v<Real, float>;
+    constexpr int kGroups = BLOCK / LANES;
+    __shared__ Real sh_sum[kGroups][LANES][3];
+    __shared__ Real sh_comp[kGroups][LANES][3];
+    const int warp = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) % LANES;
+    const tenuon::core::Index i = static_cast<tenuon::core::Index>(blockIdx.x) * kGroups + warp;
+    const bool valid = (i < targets.size);
+    tenuon::core::Vec3<Real> sum = tenuon::core::Vec3<Real>::zero();
+    tenuon::core::Vec3<Real> comp = tenuon::core::Vec3<Real>::zero();
+    if (valid) {
+        const auto tgt = targets.load(i);
+        for (tenuon::core::Index j = lane; j < loops.size; j += LANES) {
+            const auto v = eval_closed_loop_unit(tgt.pos, loops, j, loops.load_rc2(i, j)) * loops.load_weight(j);
+            if constexpr (kCompensated) {
+                NeumaierVec3<Real>::add_scalar(sum.x, comp.x, v.x);
+                NeumaierVec3<Real>::add_scalar(sum.y, comp.y, v.y);
+                NeumaierVec3<Real>::add_scalar(sum.z, comp.z, v.z);
+            } else {
+                sum += v;
+            }
+        }
+    }
+    sh_sum[warp][lane][0] = sum.x;
+    sh_sum[warp][lane][1] = sum.y;
+    sh_sum[warp][lane][2] = sum.z;
+    sh_comp[warp][lane][0] = comp.x;
+    sh_comp[warp][lane][1] = comp.y;
+    sh_comp[warp][lane][2] = comp.z;
+    if constexpr (LANES == 32) {
+        __syncwarp();
+    } else {
+        __syncthreads();
+    }
+    if (valid && lane == 0) {
+        Real sx = sh_sum[warp][0][0], cx = sh_comp[warp][0][0];
+        Real sy = sh_sum[warp][0][1], cy = sh_comp[warp][0][1];
+        Real sz = sh_sum[warp][0][2], cz = sh_comp[warp][0][2];
+        for (int q = 1; q < LANES; ++q) {
+            if constexpr (kCompensated) {
+                NeumaierVec3<Real>::add_scalar(sx, cx, sh_sum[warp][q][0]);
+                NeumaierVec3<Real>::add_scalar(sy, cy, sh_sum[warp][q][1]);
+                NeumaierVec3<Real>::add_scalar(sz, cz, sh_sum[warp][q][2]);
+                cx += sh_comp[warp][q][0];
+                cy += sh_comp[warp][q][1];
+                cz += sh_comp[warp][q][2];
+            } else {
+                sx += sh_sum[warp][q][0];
+                sy += sh_sum[warp][q][1];
+                sz += sh_sum[warp][q][2];
+            }
+        }
+        const tenuon::core::Vec3<Real> vel{
+            kCompensated ? (sx + cx) : sx,
+            kCompensated ? (sy + cy) : sy,
+            kCompensated ? (sz + cz) : sz};
+        const std::size_t off = static_cast<std::size_t>(i) * 3U;
+        const tenuon::core::Vec3<Real> n{
+            targets.normals[off], targets.normals[off + 1U], targets.normals[off + 2U]};
+        out[i] = tenuon::core::dot(vel, n);
+    }
+}
+
 /// Target count below which the source-split eval kernel is used, per multiprocessor.
 inline constexpr std::int64_t kClosedLoopSplitTargetsPerSm = 512;
 
@@ -836,6 +964,42 @@ void biot_savart_closed_loop_eval_cuda(
     }
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_closed_loop_eval_kernel<Real, kBlock>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
+    TENUON_GPU_CHECK(cudaGetLastError());
+}
+
+template <typename Real>
+void biot_savart_closed_loop_normal_eval_cuda(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* TENUON_RESTRICT out,
+    const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "biot_savart_closed_loop_normal_eval_cuda");
+    if (targets.size <= 0) {
+        return;
+    }
+    constexpr int kBlock = 128;
+    const std::int64_t sm_count = tenuon::core::current_device_sm_count();
+    if (static_cast<std::int64_t>(targets.size) <
+        detail::kClosedLoopSplitTargetsPerSm * sm_count) {
+        constexpr int kWarps = kBlock / 32;
+        if (static_cast<std::int64_t>(targets.size) <
+                detail::kBlockPerTargetMaxTargetsPerSm * sm_count &&
+            loops.size >= kBlock) {
+            detail::biot_savart_closed_loop_normal_eval_split_kernel<Real, kBlock, kBlock>
+                <<<static_cast<int>(targets.size), kBlock, 0, stream.native_handle()>>>(
+                    targets, loops, out);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            return;
+        }
+        const int split_grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
+        detail::biot_savart_closed_loop_normal_eval_split_kernel<Real, kBlock, 32>
+            <<<split_grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        return;
+    }
+    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    detail::biot_savart_closed_loop_normal_eval_kernel<Real, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(targets, loops, out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }

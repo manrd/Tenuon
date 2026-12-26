@@ -6,6 +6,7 @@
 #include "tenuon/core/stream.hpp"
 #include "tenuon/core/views.hpp"
 #include "tenuon/ops/biot_savart.cuh"
+#include "tenuon/ops/biot_savart_batch.cuh"
 #include "tenuon/ops/biot_savart_loop.cuh"
 #include "tenuon/ops/biot_savart_vjp.cuh"
 #include "tenuon/ops/block_elim.cuh"
@@ -66,6 +67,15 @@ void launch_biot_savart_2d_proj_cpu(
     tenuon::core::Vec3<Real> axis,
     TargetCoreView<Real> target_core,
     Real* out,
+    int num_threads = 0,
+    AccumulateMode acc_mode = AccumulateMode::Float64);
+
+void launch_biot_savart_2d_proj_mixed_f64_f32_cpu(
+    OrientedTargetView<double> targets,
+    Line2DSourceView<double> sources,
+    tenuon::core::Vec3<double> axis,
+    TargetCoreView<double> target_core,
+    float* out,
     int num_threads = 0);
 
 template <typename Real>
@@ -80,12 +90,32 @@ void launch_biot_savart_open_polyline_eval_cpu(
     AccumulateMode acc_mode = AccumulateMode::Auto,
     int num_threads = 0);
 
+void launch_biot_savart_open_polyline_eval_mixed_f64_f32_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    OpenPolylineView<double> sources,
+    TargetCoreView<double> target_core,
+    tenuon::core::Vec3AoS<float> out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    int num_threads = 0);
+
 template <typename Real>
 void launch_biot_savart_open_polyline_matrix_cpu(
     OrientedTargetView<Real> targets,
     OpenPolylineView<Real> sources,
     TargetCoreView<Real> target_core,
     tenuon::core::MatrixView<Real> out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    int num_threads = 0);
+
+void launch_biot_savart_open_polyline_matrix_mixed_f64_f32_cpu(
+    OrientedTargetView<double> targets,
+    OpenPolylineView<double> sources,
+    TargetCoreView<double> target_core,
+    tenuon::core::MatrixView<float> out,
     bool include_segments,
     bool include_rays,
     Regularization reg,
@@ -100,6 +130,70 @@ void launch_biot_savart_open_polyline_tensor_cpu(
     bool include_segments,
     bool include_rays,
     Regularization reg,
+    int num_threads = 0,
+    tenuon::core::Index n_cols = -1);
+
+void launch_biot_savart_open_polyline_tensor_mixed_f64_f32_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    OpenPolylineView<double> sources,
+    TargetCoreView<double> target_core,
+    float* out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    int num_threads = 0,
+    tenuon::core::Index n_cols = -1);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_eval_batch_cpu(
+    tenuon::core::Index n_batch,
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    const Real* ray_dir,
+    bool ray_dir_per_source,
+    const Real* strength,
+    Real* out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    AccumulateMode acc_mode = AccumulateMode::Auto,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_matrix_batch_cpu(
+    tenuon::core::Index n_batch,
+    OrientedTargetView<Real> targets,
+    OpenPolylineView<Real> sources,
+    const Real* ray_dir,
+    bool ray_dir_per_source,
+    tenuon::core::Index n_cols,
+    Real* out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_tensor_batch_cpu(
+    tenuon::core::Index n_batch,
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    const Real* ray_dir,
+    bool ray_dir_per_source,
+    Real* out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_2d_proj_batch_cpu(
+    tenuon::core::Index n_batch,
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    const Real* strength_batch,
+    const Real* axis_batch,
+    Real* out,
     int num_threads = 0);
 
 template <typename Real>
@@ -256,6 +350,13 @@ void launch_biot_savart_closed_loop_eval_cpu(
     tenuon::core::ConstVec3AoS<Real> targets,
     ClosedLoopView<Real> loops,
     tenuon::core::Vec3AoS<Real> out,
+    int num_threads = 0);
+
+template <typename Real>
+void launch_biot_savart_closed_loop_normal_eval_cpu(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* out,
     int num_threads = 0);
 
 template <typename Real>
@@ -507,6 +608,15 @@ void launch_biot_savart_2d_proj_cuda(
     tenuon::core::Vec3<Real> axis,
     TargetCoreView<Real> target_core,
     Real* out,
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode = AccumulateMode::Float64);
+
+void launch_biot_savart_2d_proj_mixed_f64_f32_cuda(
+    OrientedTargetView<double> targets,
+    Line2DSourceView<double> sources,
+    tenuon::core::Vec3<double> axis,
+    TargetCoreView<double> target_core,
+    float* out,
     const tenuon::core::Stream& stream);
 
 template <typename Real>
@@ -521,12 +631,32 @@ void launch_biot_savart_open_polyline_eval_cuda(
     const tenuon::core::Stream& stream,
     AccumulateMode acc_mode = AccumulateMode::Auto);
 
+void launch_biot_savart_open_polyline_eval_mixed_f64_f32_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    OpenPolylineView<double> sources,
+    TargetCoreView<double> target_core,
+    tenuon::core::Vec3AoS<float> out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream);
+
 template <typename Real>
 void launch_biot_savart_open_polyline_matrix_cuda(
     OrientedTargetView<Real> targets,
     OpenPolylineView<Real> sources,
     TargetCoreView<Real> target_core,
     tenuon::core::MatrixView<Real> out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream);
+
+void launch_biot_savart_open_polyline_matrix_mixed_f64_f32_cuda(
+    OrientedTargetView<double> targets,
+    OpenPolylineView<double> sources,
+    TargetCoreView<double> target_core,
+    tenuon::core::MatrixView<float> out,
     bool include_segments,
     bool include_rays,
     Regularization reg,
@@ -541,6 +671,70 @@ void launch_biot_savart_open_polyline_tensor_cuda(
     bool include_segments,
     bool include_rays,
     Regularization reg,
+    const tenuon::core::Stream& stream,
+    tenuon::core::Index n_cols = -1);
+
+void launch_biot_savart_open_polyline_tensor_mixed_f64_f32_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    OpenPolylineView<double> sources,
+    TargetCoreView<double> target_core,
+    float* out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream,
+    tenuon::core::Index n_cols = -1);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_eval_batch_cuda(
+    tenuon::core::Index n_batch,
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    const Real* ray_dir,
+    bool ray_dir_per_source,
+    const Real* strength,
+    Real* out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream,
+    AccumulateMode acc_mode = AccumulateMode::Auto);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_matrix_batch_cuda(
+    tenuon::core::Index n_batch,
+    OrientedTargetView<Real> targets,
+    OpenPolylineView<Real> sources,
+    const Real* ray_dir,
+    bool ray_dir_per_source,
+    tenuon::core::Index n_cols,
+    Real* out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_open_polyline_tensor_batch_cuda(
+    tenuon::core::Index n_batch,
+    tenuon::core::ConstVec3AoS<Real> targets,
+    OpenPolylineView<Real> sources,
+    const Real* ray_dir,
+    bool ray_dir_per_source,
+    Real* out,
+    bool include_segments,
+    bool include_rays,
+    Regularization reg,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_2d_proj_batch_cuda(
+    tenuon::core::Index n_batch,
+    OrientedTargetView<Real> targets,
+    Line2DSourceView<Real> sources,
+    const Real* strength_batch,
+    const Real* axis_batch,
+    Real* out,
     const tenuon::core::Stream& stream);
 
 template <typename Real>
@@ -703,6 +897,13 @@ void launch_biot_savart_closed_loop_eval_cuda(
     tenuon::core::ConstVec3AoS<Real> targets,
     ClosedLoopView<Real> loops,
     tenuon::core::Vec3AoS<Real> out,
+    const tenuon::core::Stream& stream);
+
+template <typename Real>
+void launch_biot_savart_closed_loop_normal_eval_cuda(
+    OrientedTargetView<Real> targets,
+    ClosedLoopView<Real> loops,
+    Real* out,
     const tenuon::core::Stream& stream);
 
 template <typename Real>

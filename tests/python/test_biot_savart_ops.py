@@ -936,3 +936,242 @@ def test_biot_savart_vjp_fd_determinism_and_ventorum_parity():
     )
     for idx_t, (got_a, ref_a) in enumerate(zip(r2_1, t_ref)):
         assert np.allclose(got_a, ref_a, rtol=1e-12, atol=1e-13), f"trefftz_vjp mismatch idx={idx_t}"
+
+
+def test_fp64_geom_fp32_out_close_proximity_accuracy():
+    """FP64 coordinate subtraction with FP32 kernel body achieves <= 1e-6 error near offset 10.0."""
+    rng = np.random.default_rng(2028)
+    offset = np.array([10.0, 10.0, 10.0], dtype=np.float64)
+    ns = 32
+    nt = 24
+    # Place polylines near offset 10.0 with a target passing 1e-3 from ray/segment.
+    base_y = np.linspace(-1.0, 1.0, ns)
+    verts = np.empty((ns, 4, 3), dtype=np.float64)
+    verts[:, 0, :] = offset + np.column_stack([np.full(ns, 0.5), base_y, np.zeros(ns)])
+    verts[:, 1, :] = offset + np.column_stack([np.zeros(ns), base_y, np.zeros(ns)])
+    verts[:, 2, :] = offset + np.column_stack([np.zeros(ns), base_y + 0.08, np.zeros(ns)])
+    verts[:, 3, :] = offset + np.column_stack([np.full(ns, 0.5), base_y + 0.08, np.zeros(ns)])
+
+    targets = np.empty((nt, 3), dtype=np.float64)
+    targets[:, 0] = offset[0] + np.linspace(0.1, 0.9, nt)
+    targets[:, 1] = offset[1] + base_y[:nt] + 1.0e-3
+    targets[:, 2] = offset[2] + 1.0e-3
+    normals = rng.normal(size=(nt, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    ray_dir = np.tile(np.array([1.0, 0.0, 0.0], dtype=np.float64), (ns, 1))
+    strength = rng.uniform(-2.0, 2.0, size=ns)
+    rc2 = np.full(ns, 1.0e-6, dtype=np.float64)
+    col_index = (np.arange(ns) % 8).astype(np.int32)
+
+    def _rel_err(got, ref):
+        denom = max(float(np.max(np.abs(ref))), 1.0e-30)
+        return float(np.max(np.abs(np.asarray(got, dtype=np.float64) - ref)) / denom)
+
+    # Open polyline eval.
+    ref_e = ops.biot_savart_open_polyline_eval(
+        targets, verts, ray_dir=ray_dir, strength=strength, rc2=rc2
+    )
+    got_e = ops.biot_savart_open_polyline_eval(
+        targets, verts, ray_dir=ray_dir, strength=strength, rc2=rc2, out_dtype="float32"
+    )
+    assert got_e.dtype == np.float32
+    assert _rel_err(got_e, ref_e) <= 1.0e-6
+
+    # Compare against pre-rounded FP32 inputs (expected to be significantly less accurate).
+    pre_e = ops.biot_savart_open_polyline_eval(
+        targets.astype(np.float32),
+        verts.astype(np.float32),
+        ray_dir=ray_dir.astype(np.float32),
+        strength=strength.astype(np.float32),
+        rc2=rc2.astype(np.float32),
+    )
+    assert _rel_err(got_e, ref_e) < _rel_err(pre_e, ref_e)
+
+    # Open polyline matrix (direct and scattered).
+    ref_m = ops.biot_savart_open_polyline_matrix(
+        targets, normals, verts, ray_dir=ray_dir, scale=strength, rc2=rc2
+    )
+    got_m = ops.biot_savart_open_polyline_matrix(
+        targets, normals, verts, ray_dir=ray_dir, scale=strength, rc2=rc2, out_dtype="float32"
+    )
+    assert got_m.dtype == np.float32
+    assert _rel_err(got_m, ref_m) <= 1.0e-6
+
+    ref_ms = ops.biot_savart_open_polyline_matrix(
+        targets, normals, verts, ray_dir=ray_dir, scale=strength, rc2=rc2,
+        col_index=col_index, n_cols=8,
+    )
+    got_ms = ops.biot_savart_open_polyline_matrix(
+        targets, normals, verts, ray_dir=ray_dir, scale=strength, rc2=rc2,
+        col_index=col_index, n_cols=8, out_dtype="float32",
+    )
+    assert got_ms.dtype == np.float32
+    assert _rel_err(got_ms, ref_ms) <= 1.0e-6
+
+    # Open polyline tensor (direct and scattered).
+    ref_t = ops.biot_savart_open_polyline_tensor(
+        targets, verts, ray_dir=ray_dir, scale=strength, rc2=rc2
+    )
+    got_t = ops.biot_savart_open_polyline_tensor(
+        targets, verts, ray_dir=ray_dir, scale=strength, rc2=rc2, out_dtype="float32"
+    )
+    assert got_t.dtype == np.float32
+    assert _rel_err(got_t, ref_t) <= 1.0e-6
+
+    ref_ts = ops.biot_savart_open_polyline_tensor(
+        targets, verts, ray_dir=ray_dir, scale=strength, rc2=rc2,
+        col_index=col_index, n_cols=8,
+    )
+    got_ts = ops.biot_savart_open_polyline_tensor(
+        targets, verts, ray_dir=ray_dir, scale=strength, rc2=rc2,
+        col_index=col_index, n_cols=8, out_dtype="float32",
+    )
+    assert got_ts.dtype == np.float32
+    assert _rel_err(got_ts, ref_ts) <= 1.0e-6
+
+    # 2D projected Biot-Savart.
+    sources = verts[:, 0, :].copy()
+    axis = (1.0, 0.0, 0.0)
+    ref_2d = ops.biot_savart_2d_proj(targets, normals, sources, strength, axis, rc2)
+    got_2d = ops.biot_savart_2d_proj(
+        targets, normals, sources, strength, axis, rc2, out_dtype="float32"
+    )
+    assert got_2d.dtype == np.float32
+    assert _rel_err(got_2d, ref_2d) <= 1.0e-6
+
+
+def test_2d_proj_accumulate_modes_fp32():
+    rng = np.random.default_rng(91)
+    nt, ns = 32, 128
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3)).astype(np.float32)
+    normals = rng.normal(size=(nt, 3)).astype(np.float32)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    sources = rng.uniform(-2.0, 2.0, size=(ns, 3)).astype(np.float32)
+    strength = rng.uniform(-3.0, 3.0, size=ns).astype(np.float32)
+    rc2 = np.full(ns, 0.02, dtype=np.float32)
+    axis = (1.0, 0.0, 0.0)
+
+    out_comp = ops.biot_savart_2d_proj(
+        targets, normals, sources, strength, axis, rc2, accumulate="compensated"
+    )
+    out_f64 = ops.biot_savart_2d_proj(
+        targets, normals, sources, strength, axis, rc2, accumulate="float64"
+    )
+    assert out_comp.dtype == np.float32
+    assert out_f64.dtype == np.float32
+    assert np.allclose(out_comp, out_f64, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("ray_per_source", [False, True])
+def test_biot_savart_batch_operators_cpu(dtype, ray_per_source):
+    rng = np.random.default_rng(555 + int(ray_per_source))
+    k_batch, nt, ns, nv, ncols = 4, 21, 17, 4, 7
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3)).astype(dtype)
+    normals = rng.normal(size=(nt, 3)).astype(dtype)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    base = rng.uniform(-1.5, 1.5, size=(ns, 1, 3)).astype(dtype)
+    steps = rng.uniform(0.1, 0.35, size=(ns, nv, 3)).astype(dtype)
+    verts = np.ascontiguousarray(base + np.cumsum(steps, axis=1))
+    rc2 = rng.uniform(0.005, 0.03, size=ns).astype(dtype)
+    strength = rng.uniform(-2.0, 2.0, size=(k_batch, ns)).astype(dtype)
+    col_index = (np.arange(ns) % ncols).astype(np.int32)
+
+    if ray_per_source:
+        ray_dir = rng.normal(size=(k_batch, ns, 3)).astype(dtype)
+        ray_dir /= np.linalg.norm(ray_dir, axis=2, keepdims=True)
+    else:
+        ray_dir = rng.normal(size=(k_batch, 3)).astype(dtype)
+        ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+
+    tol = 1.0e-13 if dtype == np.float64 else 1.0e-5
+
+    out_eval = ops.biot_savart_open_polyline_eval_batch(
+        targets, verts, ray_dir, strength, rc2=rc2
+    )
+    out_mat = ops.biot_savart_open_polyline_matrix_batch(
+        targets, normals, verts, ray_dir, rc2=rc2
+    )
+    out_mat_sc = ops.biot_savart_open_polyline_matrix_batch(
+        targets, normals, verts, ray_dir, rc2=rc2, col_index=col_index, n_cols=ncols
+    )
+    out_ten = ops.biot_savart_open_polyline_tensor_batch(
+        targets, verts, ray_dir, rc2=rc2
+    )
+    assert out_eval.shape == (k_batch, nt, 3)
+    assert out_mat.shape == (k_batch, nt, ns)
+    assert out_mat_sc.shape == (k_batch, nt, ncols)
+    assert out_ten.shape == (k_batch, nt, ns, 3)
+
+    for k in range(k_batch):
+        rd_k = ray_dir[k] if ray_per_source else np.broadcast_to(ray_dir[k], (ns, 3)).copy()
+        ref_e = ops.biot_savart_open_polyline_eval(
+            targets, verts, ray_dir=rd_k, strength=strength[k], rc2=rc2
+        )
+        ref_m = ops.biot_savart_open_polyline_matrix(
+            targets, normals, verts, ray_dir=rd_k, rc2=rc2
+        )
+        ref_ms = ops.biot_savart_open_polyline_matrix(
+            targets, normals, verts, ray_dir=rd_k, rc2=rc2, col_index=col_index, n_cols=ncols
+        )
+        ref_t = ops.biot_savart_open_polyline_tensor(
+            targets, verts, ray_dir=rd_k, rc2=rc2
+        )
+        assert np.allclose(out_eval[k], ref_e, rtol=tol, atol=tol)
+        assert np.allclose(out_mat[k], ref_m, rtol=tol, atol=tol)
+        assert np.allclose(out_mat_sc[k], ref_ms, rtol=tol, atol=tol)
+        assert np.allclose(out_ten[k], ref_t, rtol=tol, atol=tol)
+
+    # 2D projected batch.
+    sources = verts[:, 0, :].copy()
+    axes = rng.normal(size=(k_batch, 3)).astype(dtype)
+    axes /= np.linalg.norm(axes, axis=1, keepdims=True)
+    out_2d = ops.biot_savart_2d_proj_batch(targets, normals, sources, strength, axes, rc2=rc2)
+    assert out_2d.shape == (k_batch, nt)
+    for k in range(k_batch):
+        ref_2d = ops.biot_savart_2d_proj(targets, normals, sources, strength[k], axes[k], rc2)
+        assert np.allclose(out_2d[k], ref_2d, rtol=tol, atol=tol)
+
+    # Empty batch returns empty array without error.
+    empty_str = np.empty((0, ns), dtype=dtype)
+    empty_rd = np.empty((0, ns, 3) if ray_per_source else (0, 3), dtype=dtype)
+    assert ops.biot_savart_open_polyline_eval_batch(targets, verts, empty_rd, empty_str, rc2=rc2).shape == (0, nt, 3)
+    assert ops.biot_savart_2d_proj_batch(targets, normals, sources, empty_str, np.empty((0, 3), dtype=dtype), rc2=rc2).shape == (0, nt)
+
+
+def test_closed_loop_normal_eval_and_tensor_scatter_cpu():
+    rng = np.random.default_rng(707)
+    nt, ns, ncols = 35, 29, 9
+    targets = rng.uniform(-2.0, 2.0, size=(nt, 3))
+    normals = rng.normal(size=(nt, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    c0 = rng.uniform(-1.5, 1.5, size=(ns, 1, 3))
+    offs = np.array([[0.0, 0.0, 0.0], [0.4, 0.03, 0.0], [0.35, 0.45, 0.04], [-0.02, 0.42, 0.03]])
+    corners = np.ascontiguousarray(c0 + offs[None, :, :])
+    weight = rng.normal(size=ns)
+    rc2 = rng.uniform(0.01, 0.04, size=ns)
+
+    vel = ops.biot_savart_closed_loop_eval(targets, corners, weight=weight, rc2=rc2)
+    ref_n = np.einsum("ij,ij->i", vel, normals)
+    got_n = ops.biot_savart_closed_loop_normal_eval(targets, normals, corners, weight=weight, rc2=rc2)
+    assert got_n.shape == (nt,)
+    assert np.allclose(got_n, ref_n, rtol=1e-13, atol=1e-14)
+
+    # Open polyline tensor column scatter with both int32 and int64 col_index.
+    verts = np.ascontiguousarray(corners)
+    ray_dir = rng.normal(size=(ns, 3))
+    ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+    full_t = ops.biot_savart_open_polyline_tensor(
+        targets, verts, ray_dir=ray_dir, scale=weight, rc2=rc2
+    )
+    for idt in (np.int32, np.int64):
+        col_idx = (np.arange(ns) % ncols).astype(idt)
+        ref_sc = np.zeros((nt, ncols, 3), dtype=np.float64)
+        for j in range(ns):
+            ref_sc[:, col_idx[j], :] += full_t[:, j, :]
+        got_sc = ops.biot_savart_open_polyline_tensor(
+            targets, verts, ray_dir=ray_dir, scale=weight, rc2=rc2,
+            col_index=col_idx, n_cols=ncols,
+        )
+        assert got_sc.shape == (nt, ncols, 3)
+        assert np.allclose(got_sc, ref_sc, rtol=1e-13, atol=1e-14)

@@ -724,3 +724,109 @@ def test_laplace_double_pair_matvec_and_selective_matrices_cuda(m, n_cols, ff_or
     assert b_none is None
     assert _rel(b_only, ref_b) <= 1.0e-12
     assert _rel(c_only, ref_c) <= 1.0e-12
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("ray_per_source", [False, True])
+def test_biot_savart_batch_operators_cuda_parity(dtype, ray_per_source):
+    k_batch, n_t, n_s, n_cols = 4, 33, 29, 9
+    c = _polyline_case(n_t, n_s, 4, 900 + int(ray_per_source))
+    rng = np.random.default_rng(910 + int(ray_per_source))
+    np_dt = np.float64 if dtype == "float64" else np.float32
+    tdt = torch.float64 if dtype == "float64" else torch.float32
+    targets = c["targets"].astype(np_dt)
+    normals = c["normals"].astype(np_dt)
+    verts = c["vertices"].astype(np_dt)
+    rc2 = c["rc2"].astype(np_dt)
+    strength = rng.uniform(-2.0, 2.0, size=(k_batch, n_s)).astype(np_dt)
+    col_idx = (np.arange(n_s) % n_cols).astype(np.int32)
+    if ray_per_source:
+        ray_dir = rng.normal(size=(k_batch, n_s, 3)).astype(np_dt)
+        ray_dir /= np.linalg.norm(ray_dir, axis=2, keepdims=True)
+    else:
+        ray_dir = rng.normal(size=(k_batch, 3)).astype(np_dt)
+        ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+
+    ref_e = ops.biot_savart_open_polyline_eval_batch(targets, verts, ray_dir, strength, rc2=rc2)
+    got_e = ops.biot_savart_open_polyline_eval_batch(
+        _gpu(targets, tdt), _gpu(verts, tdt), _gpu(ray_dir, tdt), _gpu(strength, tdt), rc2=_gpu(rc2, tdt)
+    )
+    assert _rel(got_e, ref_e) <= TOL[dtype]
+
+    ref_m = ops.biot_savart_open_polyline_matrix_batch(
+        targets, normals, verts, ray_dir, rc2=rc2, col_index=col_idx, n_cols=n_cols
+    )
+    got_m = ops.biot_savart_open_polyline_matrix_batch(
+        _gpu(targets, tdt), _gpu(normals, tdt), _gpu(verts, tdt), _gpu(ray_dir, tdt),
+        rc2=_gpu(rc2, tdt), col_index=_gpu(col_idx), n_cols=n_cols,
+    )
+    assert _rel(got_m, ref_m) <= TOL[dtype]
+
+    ref_t = ops.biot_savart_open_polyline_tensor_batch(targets, verts, ray_dir, rc2=rc2)
+    got_t = ops.biot_savart_open_polyline_tensor_batch(
+        _gpu(targets, tdt), _gpu(verts, tdt), _gpu(ray_dir, tdt), rc2=_gpu(rc2, tdt)
+    )
+    assert _rel(got_t, ref_t) <= TOL[dtype]
+
+    sources = verts[:, 0, :].copy()
+    axes = rng.normal(size=(k_batch, 3)).astype(np_dt)
+    axes /= np.linalg.norm(axes, axis=1, keepdims=True)
+    ref_2d = ops.biot_savart_2d_proj_batch(targets, normals, sources, strength, axes, rc2=rc2)
+    got_2d = ops.biot_savart_2d_proj_batch(
+        _gpu(targets, tdt), _gpu(normals, tdt), _gpu(sources, tdt),
+        _gpu(strength, tdt), _gpu(axes, tdt), rc2=_gpu(rc2, tdt),
+    )
+    assert _rel(got_2d, ref_2d) <= TOL[dtype]
+
+
+def test_mixed_f64_f32_and_closed_loop_normal_eval_and_tensor_scatter_cuda():
+    n_t, n_s, n_cols = 41, 35, 11
+    c = _polyline_case(n_t, n_s, 4, 404)
+    tg, ng, vg = _gpu(c["targets"]), _gpu(c["normals"]), _gpu(c["vertices"])
+    rg, sg, rcg = _gpu(c["ray_dir"]), _gpu(c["strength"]), _gpu(c["rc2"])
+    col_i32 = (np.arange(n_s) % n_cols).astype(np.int32)
+
+    ref_e = ops.biot_savart_open_polyline_eval(
+        c["targets"], c["vertices"], ray_dir=c["ray_dir"], strength=c["strength"],
+        rc2=c["rc2"], out_dtype="float32",
+    )
+    got_e = ops.biot_savart_open_polyline_eval(
+        tg, vg, ray_dir=rg, strength=sg, rc2=rcg, out_dtype="float32",
+    )
+    assert got_e.dtype == torch.float32
+    assert _rel(got_e, ref_e) <= 1.0e-5
+
+    ref_m = ops.biot_savart_open_polyline_matrix(
+        c["targets"], c["normals"], c["vertices"], ray_dir=c["ray_dir"], scale=c["strength"],
+        rc2=c["rc2"], out_dtype="float32",
+    )
+    got_m = ops.biot_savart_open_polyline_matrix(
+        tg, ng, vg, ray_dir=rg, scale=sg, rc2=rcg, out_dtype="float32",
+    )
+    assert _rel(got_m, ref_m) <= 1.0e-5
+
+    ref_ts = ops.biot_savart_open_polyline_tensor(
+        c["targets"], c["vertices"], ray_dir=c["ray_dir"], scale=c["strength"],
+        rc2=c["rc2"], col_index=col_i32, n_cols=n_cols,
+    )
+    got_ts = ops.biot_savart_open_polyline_tensor(
+        tg, vg, ray_dir=rg, scale=sg, rc2=rcg, col_index=_gpu(col_i32), n_cols=n_cols,
+    )
+    assert _rel(got_ts, ref_ts) <= 1.0e-12
+
+    ref_2d = ops.biot_savart_2d_proj(
+        c["targets"], c["normals"], c["vertices"][:, 0, :].copy(), c["strength"],
+        (1.0, 0.0, 0.0), c["rc2"], out_dtype="float32",
+    )
+    got_2d = ops.biot_savart_2d_proj(
+        tg, ng, _gpu(c["vertices"][:, 0, :].copy()), sg,
+        (1.0, 0.0, 0.0), rcg, out_dtype="float32",
+    )
+    assert _rel(got_2d, ref_2d) <= 1.0e-5
+
+    targets, normals, corners, weight, rc2 = _loop_case(n_t, n_s, 405)
+    ref_n = ops.biot_savart_closed_loop_normal_eval(targets, normals, corners, weight=weight, rc2=rc2)
+    got_n = ops.biot_savart_closed_loop_normal_eval(
+        _gpu(targets), _gpu(normals), _gpu(corners), weight=_gpu(weight), rc2=_gpu(rc2)
+    )
+    assert _rel(got_n, ref_n) <= 1.0e-12
