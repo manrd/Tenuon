@@ -74,7 +74,8 @@ public:
     /// not converge, solve() computes a float64 LU of the matrix and uses it.
     /// Small matrices always use the float64 LU, because it is faster than the
     /// refinement at that size. The limit is 256 rows with cuSOLVER and 128 rows
-    /// with ROCm.
+    /// with ROCm. The stopping test with cuSOLVER accepts a backward error of
+    /// sqrt(n) * eps. The test with ROCm is stricter, see dense_lu_refine.cuh.
     /// References: J. Langou et al., "Exploiting the performance of 32 bit floating
     /// point arithmetic in obtaining 64 bit accuracy", SC 2006; N. J. Higham,
     /// "Accuracy and Stability of Numerical Algorithms", 2nd ed., SIAM 2002, ch. 12.

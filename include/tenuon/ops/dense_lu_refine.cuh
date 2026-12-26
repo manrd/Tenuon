@@ -4,8 +4,18 @@
 // Iterative refinement for a dense float64 system with a float32 LU factorization on the GPU.
 //
 // One iteration computes the residual r = b - op(A) x in float64, solves op(A) d = r with the
-// float32 factors and adds d to x. The stopping test for every right-hand side c is
-//     max_i |r(i, c)| <= sqrt(n) * eps * ||op(A)||_inf * max_i |x(i, c)|.
+// float32 factors and adds d to x. For each right-hand side c, the backward error is
+//     e(c) = max_i |r(i, c)| / (||op(A)||_inf * max_i |x(i, c)|).
+// The refinement of a right-hand side is complete if the last correction was small,
+//     max_i |d(i, c)| <= sqrt(eps) * max_i |x(i, c)|,
+// and if one of these conditions is true:
+//   - e(c) <= eps / 2. The rounding of the exact solution to float64 can cause this error.
+//   - e(c) <= sqrt(n) * eps, and the last iteration did not divide the residual by two or
+//     more. Then x has the best accuracy that float64 residuals permit.
+// The limit sqrt(n) * eps alone is a usual test, but it stops too early: one more iteration
+// often makes the error of x smaller by some powers of ten. The test of the correction finds
+// matrices that are nearly singular in float32. Their residual can be small although x has no
+// correct digit, but the corrections do not become smaller.
 // The GPU does the test. A state word on the device stops the kernels of later iterations, so
 // the host can start the usual number of iterations at once and waits for the GPU one time.
 //
@@ -14,8 +24,11 @@
 //     obtaining 64 bit accuracy", SC 2006.
 //   - N. J. Higham, "Accuracy and Stability of Numerical Algorithms", 2nd ed., SIAM, 2002,
 //     chapter 12 (iterative refinement).
+//   - J. Demmel et al., "Error bounds from extra-precise iterative refinement", ACM
+//     Transactions on Mathematical Software 32(2), 2006 (tests of the corrections).
 
 #include <cstddef>
+#include <limits>
 
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/gpu_compat.hpp"
@@ -37,10 +50,18 @@ inline constexpr int kLuRefineStatus = 0;  // outcome of the last test
 inline constexpr int kLuRefineBlocks = 1;  // blocks that added their maxima
 inline constexpr int kLuRefineNorm = 2;    // ||A||_inf, then ||A^T||_inf
 inline constexpr int kLuRefineMaxima = 4;  // max |r| and max |x| for each right-hand side
+// After these 2 * nrhs words, the state has two more words for each right-hand side:
+//   - max |r| of the last iteration, or zero for a right-hand side that passed the test (nrhs
+//     words),
+//   - max |d| of the last correction (nrhs words).
 
 [[nodiscard]] constexpr std::size_t lu_refine_state_words(int nrhs) noexcept {
-    return static_cast<std::size_t>(kLuRefineMaxima) + 2U * static_cast<std::size_t>(nrhs);
+    return static_cast<std::size_t>(kLuRefineMaxima) + 4U * static_cast<std::size_t>(nrhs);
 }
+
+/// Limits of the stopping test, see the top of this file.
+inline constexpr double kLuRefineGoal = 0.5 * std::numeric_limits<double>::epsilon();
+inline constexpr double kLuRefineStep = 0x1p-26;
 
 }  // namespace tenuon::ops::detail
 
@@ -102,19 +123,46 @@ __global__ void __launch_bounds__(kLuThreads) lu_refine_begin_kernel(
     }
 }
 
+/// Larger one of `largest` and the bit pattern of |v|. The order of the bit patterns is the
+/// order of the magnitudes, and a value that is not a number is the largest.
+__device__ TENUON_FORCEINLINE int lu_larger_bits(int largest, float v) noexcept {
+    return max(largest, __float_as_int(fabsf(v)));
+}
+
+/// Write the size of the correction of right-hand side blockIdx.x to the state. `own` is the
+/// largest bit pattern of the calling thread. `shared` is zero at the start.
+__device__ TENUON_FORCEINLINE void lu_refine_store_step(
+    LuRefineWord* TENUON_RESTRICT state, int* shared, int own) noexcept {
+    (void)atomicMax(shared, own);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        state[kLuRefineMaxima + 3 * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x)] =
+            static_cast<LuRefineWord>(__double_as_longlong(static_cast<double>(__int_as_float(*shared))));
+    }
+}
+
 /// Last step for the solvers that work in place: x = low, or x += low for a correction.
 template <typename Low>
 __global__ void __launch_bounds__(kLuThreads) lu_refine_add_kernel(
     int n, const Low* TENUON_RESTRICT low, double* TENUON_RESTRICT x, long long ldx,
-    const LuRefineWord* TENUON_RESTRICT state, bool first) {
+    LuRefineWord* TENUON_RESTRICT state, bool first) {
     if (!first && state[kLuRefineStatus] != static_cast<LuRefineWord>(kLuRefineContinue)) {
         return;
     }
+    __shared__ int largest;
+    if (threadIdx.x == 0) {
+        largest = 0;
+    }
+    __syncthreads();
     const int c = static_cast<int>(blockIdx.x);
+    int own = 0;
     for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
-        const double d = static_cast<double>(low[i + static_cast<long long>(c) * n]);
+        const Low v = low[i + static_cast<long long>(c) * n];
+        own = lu_larger_bits(own, v);
+        const double d = static_cast<double>(v);
         x[i + c * ldx] = first ? d : (x[i + c * ldx] + d);
     }
+    lu_refine_store_step(state, &largest, own);
 }
 
 /// First step with the factors of lu_factorize_blocked: saved = b, b = op(A) \ float(b) for
@@ -145,11 +193,15 @@ template <bool TRANS, typename Low>
 __global__ void __launch_bounds__(kLuThreads) lu_refine_correct_kernel(
     int n, const Low* TENUON_RESTRICT lu, long long ldl, const int* TENUON_RESTRICT perm,
     const Low* TENUON_RESTRICT r, double* TENUON_RESTRICT x, long long ldx,
-    const LuRefineWord* TENUON_RESTRICT state) {
+    LuRefineWord* TENUON_RESTRICT state) {
     if (state[kLuRefineStatus] != static_cast<LuRefineWord>(kLuRefineContinue)) {
         return;
     }
     __shared__ Low d[kLuMaxRows<Low>];
+    __shared__ int largest;
+    if (threadIdx.x == 0) {
+        largest = 0;
+    }
     const int c = static_cast<int>(blockIdx.x);
     const Low* const rc = r + static_cast<long long>(c) * n;
     double* const xc = x + c * ldx;
@@ -157,9 +209,13 @@ __global__ void __launch_bounds__(kLuThreads) lu_refine_correct_kernel(
         d[i] = rc[lu_source_row<TRANS>(perm, i)];
     }
     lu_solve_sweeps<TRANS, Low>(lu, ldl, n, d);
+    int own = 0;
     for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
-        xc[lu_target_row<TRANS>(perm, i)] += static_cast<double>(d[i]);
+        const Low v = d[i];
+        own = lu_larger_bits(own, v);
+        xc[lu_target_row<TRANS>(perm, i)] += static_cast<double>(v);
     }
+    lu_refine_store_step(state, &largest, own);
 }
 
 /// Copy the n x cols matrix src, one column for each block.
@@ -219,13 +275,14 @@ __device__ TENUON_FORCEINLINE void lu_residual_sums(
 /// Residual and stopping test. One block handles kLuGroup rows. Its groups of threads handle
 /// different columns k, and the block adds their sums in the order of the groups, so the
 /// result does not depend on the timing. The block that finishes last does the test for all
-/// right-hand sides. `low` receives float(r). host_result receives the outcome and the
-/// number of the iteration when the refinement stops.
+/// right-hand sides. `low` receives float(r). `limit` is the largest backward error of a
+/// result. host_result receives the outcome and the number of the iteration when the refinement
+/// stops.
 template <bool TRANS, typename Low>
 __global__ void __launch_bounds__(kLuThreads) lu_residual_kernel(
     int n, int nrhs, const double* TENUON_RESTRICT a, long long lda, const double* TENUON_RESTRICT b,
     const double* TENUON_RESTRICT x, long long ldx, Low* TENUON_RESTRICT low, LuRefineWord* TENUON_RESTRICT state,
-    bool with_norm, double scale, int iteration, int* TENUON_RESTRICT host_result) {
+    bool with_norm, double limit, int iteration, int* TENUON_RESTRICT host_result) {
     if (state[kLuRefineStatus] != static_cast<LuRefineWord>(kLuRefineContinue)) {
         return;
     }
@@ -324,13 +381,22 @@ __global__ void __launch_bounds__(kLuThreads) lu_residual_kernel(
     const double a_norm = __longlong_as_double(static_cast<long long>(state[kLuRefineNorm + (TRANS ? 1 : 0)]));
     for (int c = t; c < nrhs; c += kLuThreads) {
         LuRefineWord* const maxima = state + kLuRefineMaxima + 2 * c;
+        LuRefineWord* const last = state + kLuRefineMaxima + 2 * nrhs + c;
+        const double dmax =
+            __longlong_as_double(static_cast<long long>(state[kLuRefineMaxima + 3 * nrhs + c]));
         const double rmax = __longlong_as_double(static_cast<long long>(maxima[0]));
         const double xmax = __longlong_as_double(static_cast<long long>(maxima[1]));
+        const double before = __longlong_as_double(static_cast<long long>(*last));
+        const double scale = a_norm * xmax;
+        const bool settled = rmax <= limit * scale && rmax > 0.5 * before;
+        const bool complete =
+            iteration > 0 && dmax <= kLuRefineStep * xmax && (rmax <= kLuRefineGoal * scale || settled);
+        *last = complete ? 0U : maxima[0];
         maxima[0] = 0U;
         maxima[1] = 0U;
         if (!isfinite(rmax) || !isfinite(xmax) || !isfinite(a_norm)) {
             (void)atomicOr(&outcome, 2);
-        } else if (rmax > scale * a_norm * xmax) {
+        } else if (!complete) {
             (void)atomicOr(&outcome, 1);
         }
     }
@@ -368,15 +434,15 @@ inline void lu_copy(
 /// low = float(b - op(A) x) and the stopping test, see lu_residual_kernel.
 inline void lu_refine_residual(
     int n, int nrhs, const double* a, long long lda, const double* b, const double* x, long long ldx, float* low,
-    LuRefineWord* state, bool with_norm, double scale, int iteration, int* host_result, bool trans,
+    LuRefineWord* state, bool with_norm, double limit, int iteration, int* host_result, bool trans,
     const tenuon::core::Stream& stream) {
     const auto blocks = static_cast<unsigned int>((n + kLuGroup - 1) / kLuGroup);
     if (trans) {
         lu_residual_kernel<true, float><<<blocks, kLuThreads, 0, stream.native_handle()>>>(
-            n, nrhs, a, lda, b, x, ldx, low, state, with_norm, scale, iteration, host_result);
+            n, nrhs, a, lda, b, x, ldx, low, state, with_norm, limit, iteration, host_result);
     } else {
         lu_residual_kernel<false, float><<<blocks, kLuThreads, 0, stream.native_handle()>>>(
-            n, nrhs, a, lda, b, x, ldx, low, state, with_norm, scale, iteration, host_result);
+            n, nrhs, a, lda, b, x, ldx, low, state, with_norm, limit, iteration, host_result);
     }
     TENUON_GPU_CHECK(cudaGetLastError());
 }

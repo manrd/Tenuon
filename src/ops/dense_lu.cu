@@ -927,6 +927,9 @@ using tenuon::core::Stream;
 constexpr int kMaxRefineIterations = 10;
 constexpr Index kMixedMinRows = 128;
 
+// Random matrices of this size usually need three iterations.
+constexpr Index kManyIterationsRows = 256;
+
 // Words of the pinned host memory of one solver: the status code of the factorization, the
 // outcome of the refinement and its number of iterations.
 constexpr int kHostRefine = 1;
@@ -1367,7 +1370,7 @@ void DenseLU<Real>::solve_mixed(
         const bool blocked = uses_blocked_kernels<float>(n, ld);
         const auto* const perm = reinterpret_cast<const int*>(dev_workspace_.data());
         const bool with_norm = !norm_known_[trans ? 1 : 0];
-        const double scale = std::sqrt(static_cast<double>(n)) * std::numeric_limits<double>::epsilon();
+        const double limit = std::sqrt(static_cast<double>(n)) * std::numeric_limits<double>::epsilon();
 
         // x = op(LU32) \ float(b) or x += op(LU32) \ float(r).
         const auto solve_step = [&](bool first) {
@@ -1408,7 +1411,7 @@ void DenseLU<Real>::solve_mixed(
         const auto residual_step = [&](int iteration) {
             detail::lu_refine_residual(
                 n, nrhs, lu_view_.ptr, lu_view_.ld, saved, rhs.ptr, rhs.ld, low, state, with_norm && iteration == 0,
-                scale, iteration, host_info_ + kHostRefine, trans, stream);
+                limit, iteration, host_info_ + kHostRefine, trans, stream);
         };
 
         volatile int* const outcome = host_info_ + kHostRefine;
@@ -1416,10 +1419,10 @@ void DenseLU<Real>::solve_mixed(
         solve_step(true);
         residual_step(0);
         norm_known_[trans ? 1 : 0] = true;
-        // Two iterations are usual. The kernels of an unnecessary iteration return at once,
-        // but the library functions always do all their work.
+        // Two or three iterations are usual. The kernels of an unnecessary iteration return at
+        // once, but the library functions always do all their work.
         int iteration = 0;
-        int next_wait = blocked ? 2 : 1;
+        int next_wait = blocked ? ((n < kManyIterationsRows) ? 2 : 3) : 1;
         for (;;) {
             while (iteration < next_wait) {
                 solve_step(false);

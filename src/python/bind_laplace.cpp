@@ -284,7 +284,11 @@ void bind_laplace(nb::module_& m) {
         "When ``mixed_precision=True`` with ``dtype='float64'``, matrices with ``N >= 256``\n"
         "(cuSOLVER) or ``N >= 128`` (ROCm) are factorized using a float32 copy without\n"
         "overwriting the input matrix. The input matrix must stay unchanged until the last\n"
-        "``solve()`` call. Smaller matrices use the direct float64 LU factorization.")
+        "``solve()`` call. Smaller matrices use the direct float64 LU factorization.\n\n"
+        "On ROCm, the refinement of the solution stops when the corrections are small and the\n"
+        "backward error is at most ``eps / 2`` or does not decrease any more. If it does not\n"
+        "converge in 10 iterations, the solver uses a float64 LU of the input matrix, and\n"
+        "``refinement_fallback`` is True.")
         .def(nb::init<const std::string&, bool>(), nb::arg("dtype") = "float64",
              nb::kw_only(), nb::arg("mixed_precision") = false)
         .def("factorize", &PyDenseLU::factorize,

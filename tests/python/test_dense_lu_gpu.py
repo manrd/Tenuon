@@ -258,6 +258,58 @@ def test_mixed_precision_accuracy(n, trans):
         assert _backward_error(op_a, x, b) <= np.sqrt(n) + 1.0
 
 
+@pytest.mark.parametrize("trans", [False, True])
+@pytest.mark.parametrize("kind", ["one large", "geometric", "scaled rows", "nearly singular"])
+def test_mixed_precision_runs_to_the_attainable_accuracy(kind, trans):
+    """The refinement must not stop at the first acceptable residual.
+
+    Matrices with one large singular value have a small residual long before the error of the
+    solution is small. The limit sqrt(n) eps alone accepted errors that were some hundred times
+    larger than the errors of the float64 LU. The float32 factors have no correct information
+    about a nearly singular matrix or about columns with very different scales. Then the solver
+    must use the float64 LU, also if the residual is small.
+    """
+    n = 320
+    rng = np.random.default_rng(11)
+    q1 = np.linalg.qr(rng.standard_normal((n, n)))[0]
+    q2 = np.linalg.qr(rng.standard_normal((n, n)))[0]
+    if kind == "one large":
+        s = np.full(n, 1.0e-6)
+        s[0] = 1.0
+        a = (q1 * s) @ q2
+    elif kind == "geometric":
+        a = (q1 * np.logspace(0.0, -5.0, n)) @ q2
+    elif kind == "scaled rows":
+        a = rng.standard_normal((n, n)) * 10.0 ** rng.uniform(-6.0, 6.0, n)[:, None]
+    else:
+        a = rng.standard_normal((n, n))
+        a[-1] = a[:-1].mean(axis=0) + 1.0e-13 * rng.standard_normal(n)
+    op_a = a.T if trans else a
+    x_true = rng.standard_normal((n, 4))
+    b = op_a @ x_true
+    results = {}
+    fallback = {}
+    for mixed in (True, False):
+        lu = ops.DenseLU("float64", mixed_precision=mixed)
+        ag, bg = _colmajor(a, "float64"), _colmajor(b, "float64")
+        lu.factorize(ag)
+        lu.solve(bg, trans=trans)
+        results[mixed] = bg.cpu().numpy()
+        fallback[mixed] = lu.refinement_fallback
+    assert not fallback[False]
+    difference = np.abs(results[True] - results[False]).max() / np.abs(x_true).max()
+    # The cuSOLVER path accepts the first residual below sqrt(n) eps |A| |x|.
+    rocm = tenuon.rocm_compiled()
+    if kind == "nearly singular" or (kind == "scaled rows" and trans):
+        if rocm:
+            assert fallback[True]
+            assert difference == 0.0
+        return
+    assert not fallback[True]
+    assert _backward_error(op_a, results[True], b) <= (1.0 if rocm else np.sqrt(n) + 1.0)
+    assert difference <= (2.0e-10 if rocm else 1.0e-7)
+
+
 def test_mixed_precision_repeated_solves():
     """One factorization solves for A and for its transpose, with more columns in a later call."""
     n = 320
