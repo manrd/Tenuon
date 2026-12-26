@@ -23,6 +23,17 @@
 //   - root and quotient: below 2 u for every operand in their range. The root mean square
 //     is about u / 8.
 //
+// A second set of forms (SplitVector, RatioDigits, ScalarSum) is for sums of many terms with
+// one factor each. It forms the middle products in float32, because a float32 multiply-add
+// takes a quarter of the time of an integer one. These products are 2^-29 of the result, so
+// their rounding errors are near u:
+//   - dot and norm_sq: root mean square u / 2, below 6 u.
+//   - negative_ratio: root mean square 0.7 u, below 10 u.
+//   - ScalarSum: a term adds an error below one unit, which is at most u times the largest
+//     weight. An addition in float64 has the same limit.
+// The errors of the terms have random signs, so the relative error of a sum of n terms
+// decreases with sqrt(n). The tests measure all these errors.
+//
 // The functions also compile for the host, so host tests can measure their accuracy.
 //
 // References:
@@ -52,14 +63,33 @@ using U64 = std::uint64_t;
 // Instructions
 // ---------------------------------------------------------------------------
 
+/// Keep a 64-bit value as one term. Without this step the optimizer reorders a chain of
+/// multiply-adds, and each chain then needs one more 64-bit addition.
+template <typename T>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE T keep_term(T a) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __asm__("" : "+v"(a));
+#endif
+    return a;
+}
+
 /// a b + c with a 64-bit sum. One GPU instruction.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE I64 mad(I32 a, I32 b, I64 c) noexcept {
-    return c + static_cast<I64>(a) * static_cast<I64>(b);
+    return keep_term(c + static_cast<I64>(a) * static_cast<I64>(b));
 }
 
 /// a b + c with a 64-bit sum. One GPU instruction.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE U64 mad(U32 a, U32 b, U64 c) noexcept {
-    return c + static_cast<U64>(a) * static_cast<U64>(b);
+    return keep_term(c + static_cast<U64>(a) * static_cast<U64>(b));
+}
+
+/// Constant factor of a multiply-add. The optimizer does not see the value, so it does not
+/// replace the multiply-add by a shift and an addition.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE U32 plain_factor(U32 a) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __asm__("" : "+s"(a));
+#endif
+    return a;
 }
 
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE U32 high(U64 a) noexcept {
@@ -85,6 +115,10 @@ using U64 = std::uint64_t;
 
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE U32 min_u(U32 a, U32 b) noexcept {
     return a < b ? a : b;
+}
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE U32 max_u(U32 a, U32 b) noexcept {
+    return a > b ? a : b;
 }
 
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE U64 double_bits(double x) noexcept {
@@ -134,6 +168,12 @@ using U64 = std::uint64_t;
     const U32 b = a ^ (0U - (a >> 31));
     return b == 0U ? 0xffffffffU : static_cast<U32>(std::countl_zero(b));
 #endif
+}
+
+/// Number of leading bits of a 64-bit value that are equal to the sign bit, at most 32 when
+/// the high word is a copy of the sign.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE U32 sign_run64(I64 a) noexcept {
+    return min_u(sign_run(high(static_cast<U64>(a))), 32U);
 }
 
 /// Low word of the 64-bit value (h : l) shifted right by s, 0 <= s < 32.
@@ -195,6 +235,21 @@ using U64 = std::uint64_t;
 /// 1.5 2^23 moves the integer part into the last bits of the float32 number.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE I32 nearest_small(float a) noexcept {
     return float_bits(a + 0x1.8p23f) - 0x4b400000;
+}
+
+/// Nearest integer of a float32 number with |a| < 2^31.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE I32 nearest(float a) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    I32 r = 0;
+    __asm__("v_cvt_nearest_i32_f32 %0, %1" : "=v"(r) : "v"(a));
+    return r;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    I32 r = 0;
+    __asm__("v_cvt_rpi_i32_f32 %0, %1" : "=v"(r) : "v"(a));
+    return r;
+#else
+    return static_cast<I32>(std::floor(static_cast<double>(a) + 0.5));
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -352,7 +407,7 @@ struct Scalar {
     // give it without an error. The rest of the root is p / (2 n).
     const I32 p = static_cast<I32>((l << 2) - static_cast<U32>(n) * static_cast<U32>(n));
     const I32 f = static_cast<I32>(static_cast<float>(p) * s * 0.125f);
-    return mad(static_cast<U32>(n), 0x80000000U, static_cast<U64>(static_cast<I64>(f)));
+    return mad(static_cast<U32>(n), plain_factor(0x80000000U), static_cast<U64>(static_cast<I64>(f)));
 }
 
 /// Quotient u / v = k 2^(-31 - j) with k in about [2^60, 2^61).
@@ -383,8 +438,117 @@ struct Quotient {
     const U64 t = mad(nq, vl, u << (j & 63));
     const I32 rh = static_cast<I32>(high(t) + nq * vh - vl);
     const I32 f = static_cast<I32>(static_cast<float>(rh) * x * 0x1p31f);
-    return {static_cast<I64>(mad(q, 0x80000000U, static_cast<U64>(static_cast<I64>(f)))), j};
+    return {static_cast<I64>(mad(q, plain_factor(0x80000000U), static_cast<U64>(static_cast<I64>(f)))), j};
 }
+
+/// Digits of a quotient, value = q 2^-28 + f 2^-56 with |q| < 2^30 and |f| < 2^29.
+struct RatioDigits {
+    I32 q, f;
+};
+
+/// -u / v for |u / v| < 3.9 and 2^56 <= v < 2^62. The absolute error is below 2^-49.8, and its
+/// root mean square is about 2^-53.6.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE RatioDigits negative_ratio(I64 u, U64 v) noexcept {
+    // v 2^-32 = a + b 2^-25, where a is the float32 number nearest to the high word, and
+    // u 2^-32 = c + d 2^-25. The pair quotient has an error of about 2^-40.
+    const U32 vh = high(v);
+    const U32 vl = low(v);
+    const U32 uh = high(static_cast<U64>(u));
+    const U32 ul = low(static_cast<U64>(u));
+    const float a = static_cast<float>(static_cast<I32>(vh));
+    const float b = static_cast<float>(static_cast<I32>(funnel(vh - static_cast<U32>(static_cast<I32>(a)), vl, 7)));
+    const float c = static_cast<float>(static_cast<I32>(uh & 0xffffff80U));
+    const float d = static_cast<float>(funnel(uh, ul, 7));
+    const float x = reciprocal_estimate(a);
+    const float g = -c * x;
+    const float r = ::fmaf(::fmaf(g, b, d), 0x1p-25f, ::fmaf(g, a, c));
+    const float w = x * 0x1p28f;
+    const I32 q = nearest(g * 0x1p28f) + (float_bits(::fmaf(-r, w, 0x1.8p23f)) - 0x4b400000);
+    // q is an integer next to -2^28 u / v. The remainder 2^28 u + q v is below 1.1 v, so its
+    // value modulo 2^64 is exact.
+    const I64 t = mad(q, digit_low(static_cast<I64>(v)), static_cast<I64>(static_cast<U64>(u) << 28));
+    const U32 rh = high(static_cast<U64>(t)) + static_cast<U32>(q) * static_cast<U32>(digit_high(static_cast<I64>(v)));
+    return {q, static_cast<I32>(-static_cast<float>(static_cast<I32>(rh)) * w)};
+}
+
+// ---------------------------------------------------------------------------
+// Products with float32 middle terms
+// ---------------------------------------------------------------------------
+
+/// Signed digits of three components and their float32 values. The low digits have a factor
+/// that the function split gives them.
+struct SplitVector {
+    I32 xh, yh, zh;
+    float xf, yf, zf, xl, yl, zl;
+};
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE SplitVector split(const Triple& a) noexcept {
+    const I32 xh = digit_high(a.x);
+    const I32 yh = digit_high(a.y);
+    const I32 zh = digit_high(a.z);
+    return {xh, yh, zh, static_cast<float>(xh), static_cast<float>(yh), static_cast<float>(zh),
+            static_cast<float>(digit_low(a.x)), static_cast<float>(digit_low(a.y)),
+            static_cast<float>(digit_low(a.z))};
+}
+
+/// Digits for the second operand of dot. The factor 2^-32 of the middle products is in the
+/// float32 values.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE SplitVector split_scaled(const Digits& a) noexcept {
+    return {a.xh, a.yh, a.zh, static_cast<float>(a.xh) * 0x1p-32f, static_cast<float>(a.yh) * 0x1p-32f,
+            static_cast<float>(a.zh) * 0x1p-32f, static_cast<float>(a.xl) * 0x1p-32f,
+            static_cast<float>(a.yl) * 0x1p-32f, static_cast<float>(a.zl) * 0x1p-32f};
+}
+
+/// a . a / 2^64. The middle products have an error of about 2^-25 of their value, which is
+/// 2^-54 of the result (root mean square).
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE I64 norm_sq(const SplitVector& a) noexcept {
+    const float m = ::fmaf(a.xf, a.xl, ::fmaf(a.yf, a.yl, a.zf * a.zl)) * 0x1p-31f;
+    return mad(a.xh, a.xh, mad(a.yh, a.yh, mad(a.zh, a.zh, static_cast<I64>(static_cast<I32>(m)))));
+}
+
+/// a . b / 2^64 with b from split_scaled.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE I64 dot(const SplitVector& a, const SplitVector& b) noexcept {
+    const float m = ::fmaf(a.xf, b.xl, ::fmaf(a.xl, b.xf, ::fmaf(a.yf, b.yl,
+                    ::fmaf(a.yl, b.yf, ::fmaf(a.zf, b.zl, a.zl * b.zf)))));
+    return mad(a.xh, b.xh, mad(a.yh, b.yh, mad(a.zh, b.zh, static_cast<I64>(static_cast<I32>(m)))));
+}
+
+/// Sum of scalar terms w k with a running exponent. The products of the high digits and the
+/// middle products have separate sums, so a term needs no 64-bit addition. The value of the
+/// sum is (hi + mid 2^-28) 2^e. A term adds at most 2^56 to hi and 2^58.2 to mid: call carry()
+/// after at most 24 terms, and empty the sum after at most 120 terms.
+struct ScalarSum {
+    I64 hi, mid;
+    I32 e;
+
+    [[nodiscard]] static TENUON_HD TENUON_FORCEINLINE ScalarSum zero() noexcept {
+        return {0, 0, -(1 << 22)};
+    }
+
+    /// Add w (q 2^-28 + f 2^-56) 2^ew with |w| < 2^55. The unit of the sum follows the largest
+    /// ew, so a weight must have a magnitude of at least 2^54, or it is zero with a small ew.
+    TENUON_HD TENUON_FORCEINLINE void add(I64 w, I32 ew, const RatioDigits& k) noexcept {
+        // n + 1 is the shift of w. The last bit of the shifted weight rounds it.
+        I32 n = e - ew - 1;
+        if (__builtin_expect(n < 0, 0)) {
+            const I32 up = 1 - n;
+            hi = shift_right(hi, up);
+            mid = shift_right(mid, up);
+            e += up;
+            n = 1;
+        }
+        const U64 s = static_cast<U64>(shift_right(w, n));
+        const I32 wh = static_cast<I32>(funnel(high(s), low(s), 29));
+        const I32 wl = static_cast<I32>(((low(s) & 0x1fffffffU) + 1U) >> 1);
+        hi = mad(wh, k.q, hi);
+        mid = mad(wl, k.q, mad(wh, k.f, mid));
+    }
+
+    TENUON_HD TENUON_FORCEINLINE void carry() noexcept {
+        hi += mid >> 28;
+        mid = static_cast<I64>(low(static_cast<U64>(mid)) & 0xfffffffU);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Sums of vectors
@@ -470,6 +634,17 @@ struct Factor {
     const U32 h = high(q) + (static_cast<U32>(ex - 1) << 20);
     const U32 g = (h | (static_cast<U32>(sign) & 0x80000000U)) ^ s.sign;
     return double_from_bits(p == 0U ? U64{0} : (static_cast<U64>(g) << 32) | low(q));
+}
+
+/// The float64 number next to the value of a sum times 2^e s.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double to_double(const ScalarSum& a, I32 e, const Factor& s) noexcept {
+    // Move the sum so that its magnitude is in [2^58, 2^62) or its last bit is the last bit
+    // of the middle sum.
+    const I64 h = a.hi + (a.mid >> 28);
+    const U32 l = low(static_cast<U64>(a.mid)) & 0xfffffffU;
+    const I32 up = min_i(static_cast<I32>(min_u(sign_run64(h), 31U)) - 3, 28);
+    const I32 n = max_i(up, 0);
+    return to_double(shift_left(h, n) + static_cast<I64>(static_cast<U64>(l) << n >> 28), a.e + e - n, s);
 }
 
 }  // namespace tenuon::ops::fixed

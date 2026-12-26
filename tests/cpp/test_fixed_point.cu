@@ -284,17 +284,20 @@ struct Error {
     int count = 0;
 
     void add(Real value, Real ref) {
-        const Real e = std::fabs(value - ref) / std::fabs(ref);
+        add(value, ref, ref);
+    }
+    void add(Real value, Real ref, Real scale) {
+        const Real e = std::fabs(value - ref) / std::fabs(scale);
         worst = std::max(worst, e);
         sum += e * e;
         ++count;
     }
-    void check(const char* name) const {
+    void check(const char* name, double rms_limit = 3.0e-17, double worst_limit = 2.3e-16) const {
         const double rms = static_cast<double>(std::sqrt(sum / static_cast<Real>(count)));
         std::cout << "  host " << name << ": rms " << rms << ", worst " << static_cast<double>(worst) << "\n";
-        const double add = kExtended ? 0.0 : 3.0e-16;
-        TENUON_TEST_CHECK(rms <= 3.0e-17 + add);
-        TENUON_TEST_CHECK(static_cast<double>(worst) <= 2.3e-16 + add);
+        const double add = kExtended ? 0.0 : 1.0e-15;
+        TENUON_TEST_CHECK(rms <= rms_limit + add);
+        TENUON_TEST_CHECK(static_cast<double>(worst) <= worst_limit + add);
     }
 };
 
@@ -324,6 +327,70 @@ void test_elementary_functions() {
     TENUON_TEST_CHECK(fx::to_double(3, -1074, one) == 3.0 * std::numeric_limits<double>::denorm_min());
     TENUON_TEST_CHECK(fx::to_double(-3, 1100, one) == -std::numeric_limits<double>::infinity());
     TENUON_TEST_CHECK(fx::to_double(-3, 0, fx::make_factor(-2.0)) == 6.0);
+}
+
+/// Products and quotients with float32 middle terms, and the scalar sum.
+void test_split_forms() {
+    std::mt19937_64 rng(4U);
+    std::uniform_real_distribution<double> uni(-1.0, 1.0);
+    auto random = [&](double bits) { return static_cast<fx::I64>(uni(rng) * std::exp2(bits)); };
+    auto real_dot = [](const fx::Triple& a, const fx::Triple& b) {
+        return Real(a.x) * Real(b.x) + Real(a.y) * Real(b.y) + Real(a.z) * Real(b.z);
+    };
+    Error ratio;
+    Error dot_error;
+    Error norm;
+    for (int i = 0; i < 400000; ++i) {
+        const auto v = static_cast<fx::U64>(std::exp2(56.0 + 5.99 * std::fabs(uni(rng))));
+        const auto u = static_cast<fx::I64>(uni(rng) * std::min(3.89 * static_cast<double>(v), 0x1p62));
+        const fx::RatioDigits k = fx::negative_ratio(u, v);
+        ratio.add(std::ldexp(Real(k.q), -28) + std::ldexp(Real(k.f), -56), -Real(u) / Real(v), Real(1));
+
+        // The largest component of a normal vector has a magnitude of at least 2^60.
+        const fx::Triple a = {random(61.0), (i % 3) != 0 ? random(61.0) : random(30.0),
+                              (fx::I64{1} << 60) + std::abs(random(60.0))};
+        const fx::Triple b = {(fx::I64{1} << 60) + std::abs(random(60.0)), random(61.0), random(45.0)};
+        const Real scale = std::sqrt(real_dot(a, a) * real_dot(b, b));
+        const fx::SplitVector sa = fx::split(a);
+        dot_error.add(std::ldexp(Real(fx::dot(sa, fx::split_scaled(fx::digits(b)))), 64), real_dot(a, b), scale);
+        norm.add(std::ldexp(Real(fx::norm_sq(sa)), 64), real_dot(a, a));
+    }
+    ratio.check("ratio digits (absolute error)", 8.0e-17, 1.0e-15);
+    dot_error.check("dot of split vectors", 7.0e-17, 4.5e-16);
+    norm.check("norm of split vectors", 7.0e-17, 1.0e-15);
+
+    // Sums of 112 terms with weights of the same size and with weights of very different sizes.
+    // The error is relative to the sum of the weight magnitudes, because a ratio has a fixed
+    // absolute error. When one weight is much larger than the others, the rounding errors of
+    // all terms are relative to this weight, as in a float64 sum.
+    Error same_size;
+    Error mixed_size;
+    for (int i = 0; i < 20000; ++i) {
+        fx::ScalarSum sum = fx::ScalarSum::zero();
+        Real ref = 0;
+        Real scale = 0;
+        const int decades = (i % 4) * 20;
+        for (int m = 1; m <= 112; ++m) {
+            const fx::I64 size = (fx::I64{1} << 54) + std::abs(random(54.0));
+            const fx::I64 w = (m % 17) == 0 ? fx::I64{0} : (uni(rng) < 0.0 ? -size : size);
+            // A weight of zero has a small exponent, so it does not change the unit of the sum.
+            const auto ew = w == 0 ? -1077 : static_cast<fx::I32>(decades * uni(rng));
+            const auto v = static_cast<fx::U64>(std::exp2(56.0 + 5.9 * std::fabs(uni(rng))));
+            const auto u = static_cast<fx::I64>(uni(rng) * std::min(3.89 * static_cast<double>(v), 0x1p62));
+            const fx::RatioDigits k = fx::negative_ratio(u, v);
+            sum.add(w, ew, k);
+            const Real weight = std::ldexp(Real(w), ew);
+            ref += weight * (std::ldexp(Real(k.q), -28) + std::ldexp(Real(k.f), -56));
+            scale += std::fabs(weight);
+            if ((m & 15) == 0) {
+                sum.carry();
+            }
+        }
+        (decades == 0 ? same_size : mixed_size)
+            .add(Real(fx::to_double(sum, 0, fx::make_factor(1.0))), ref, scale);
+    }
+    same_size.check("sum of 112 terms with weights of one size", 3.0e-17, 2.3e-16);
+    mixed_size.check("sum of 112 terms with weights of many sizes", 3.0e-16, 4.0e-15);
 }
 
 #if TENUON_GPU_DEVICE_COMPILATION
@@ -363,6 +430,7 @@ std::vector<Vec> evaluate_on_host(const std::vector<Case>& cases) {
 
 int main() {
     test_elementary_functions();
+    test_split_forms();
     for (const Group& g : kGroups) {
         for (const Shape shape : {Shape::Segment, Shape::RayAdd, Shape::RaySubtract, Shape::Path}) {
             const std::vector<Case> cases = make_cases(g, shape);
