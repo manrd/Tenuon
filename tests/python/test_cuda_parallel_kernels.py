@@ -1,11 +1,11 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Parity tests for the CUDA pair-parallel and source-split kernels.
+"""Parity tests for the pair-parallel and source-split kernels of the GPU backends.
 
-The CUDA backend gives one thread to one (target, source) pair for tensor and
-matrix outputs, and one warp to one target for reductions. These tests compare
-every such path with the CPU float64 reference, check that repeated calls are
-bitwise identical, and cover the edge cases of the column scatter and the
-stream-ordered memory pool.
+The GPU backends (CUDA and ROCm) give one thread to one (target, source) pair
+for tensor and matrix outputs, and one warp to one target for reductions. These
+tests compare every such path with the CPU float64 reference, check that
+repeated calls are bitwise identical, and cover the edge cases of the column
+scatter and the stream-ordered memory pool.
 """
 
 from __future__ import annotations
@@ -17,8 +17,9 @@ import tenuon
 from tenuon import ops
 
 torch = pytest.importorskip("torch")
-if not tenuon.cuda_compiled() or not torch.cuda.is_available():  # pragma: no cover - depends on the host
-    pytest.skip("CUDA backend or device is not available", allow_module_level=True)
+GPU_COMPILED = tenuon.cuda_compiled() or tenuon.rocm_compiled()
+if not GPU_COMPILED or not torch.cuda.is_available():  # pragma: no cover - depends on the host
+    pytest.skip("GPU backend (CUDA or ROCm) or device is not available", allow_module_level=True)
 
 TOL = {"float64": 1.0e-12, "float32": 1.0e-5}
 
@@ -669,11 +670,6 @@ def test_line_singularity_split_parity(dtype, nt, ns):
 @pytest.mark.parametrize("m,n_cols", [(1, 1), (33, 3), (200, 8)])
 @pytest.mark.parametrize("ff_order", ["quadrupole", "monopole"])
 def test_laplace_double_pair_matvec_and_selective_matrices_cuda(m, n_cols, ff_order):
-    import tenuon
-
-    if not tenuon.cuda_compiled():
-        pytest.skip("CUDA backend is not compiled")
-
     corners, targets = _polygons(m, 51 + m)
     corners_b = corners.copy()
     corners_b[:, :, 0] += 2.2
