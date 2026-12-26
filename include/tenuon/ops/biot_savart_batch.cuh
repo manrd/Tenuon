@@ -580,7 +580,15 @@ __global__ void biot_savart_2d_proj_batch_kernel(
 }
 
 }  // namespace detail
+#endif
 
+}  // namespace tenuon::ops
+
+#include "tenuon/ops/biot_savart_batch_rocm.cuh"
+
+namespace tenuon::ops {
+
+#if TENUON_GPU_DEVICE_COMPILATION
 template <typename Real>
 void biot_savart_open_polyline_eval_batch_cuda(
     tenuon::core::Index n_batch,
@@ -605,6 +613,17 @@ void biot_savart_open_polyline_eval_batch_cuda(
     if (sources.size > 0 && include_rays && ray_dir == nullptr) {
         throw std::invalid_argument("ray_dir must be provided when include_rays is true");
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (reg == Regularization::FiniteScully && sources.size > 0 && tenuon::core::current_device_is_rdna()) {
+            detail::launch_batch_path_sums<Real>(
+                {targets, nullptr, sources, ray_dir, strength, out, n_batch, 0, ray_dir_per_source, include_segments,
+                 include_rays},
+                stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     const unsigned int gx = static_cast<unsigned int>((targets.size + kBlock - 1) / kBlock);
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
@@ -666,6 +685,17 @@ void biot_savart_open_polyline_matrix_batch_cuda(
     if (sources.size > 0 && include_rays && ray_dir == nullptr) {
         throw std::invalid_argument("ray_dir must be provided when include_rays is true");
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (!scatter && reg == Regularization::FiniteScully && tenuon::core::current_device_is_rdna()) {
+            detail::launch_batch_path_entries<Real>(
+                {{targets.targets, targets.size}, targets.normals, sources, ray_dir, nullptr, out, n_batch, 0,
+                 ray_dir_per_source, include_segments, include_rays},
+                stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     if (!scatter) {
         const unsigned int gx = static_cast<unsigned int>(detail::open_polyline_flat_grid(
@@ -753,6 +783,17 @@ void biot_savart_open_polyline_tensor_batch_cuda(
     if (include_rays && ray_dir == nullptr) {
         throw std::invalid_argument("ray_dir must be provided when include_rays is true");
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (reg == Regularization::FiniteScully && tenuon::core::current_device_is_rdna()) {
+            detail::launch_batch_path_entries<Real>(
+                {targets, nullptr, sources, ray_dir, nullptr, out, n_batch, 0, ray_dir_per_source, include_segments,
+                 include_rays},
+                stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     const unsigned int gx = static_cast<unsigned int>(detail::open_polyline_flat_grid(
         static_cast<std::int64_t>(targets.size) * sources.size, kBlock));
@@ -795,6 +836,14 @@ void biot_savart_2d_proj_batch_cuda(
     if (n_batch <= 0 || targets.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (sources.size > 0 && tenuon::core::current_device_is_rdna()) {
+            detail::launch_batch_line_sums<Real>({targets, sources, strength_batch, axis_batch, out, n_batch, 0}, stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     const unsigned int gx = static_cast<unsigned int>((targets.size + kBlock - 1) / kBlock);
     for (tenuon::core::Index k_base = 0; k_base < n_batch; k_base += detail::kMaxBatchZ) {

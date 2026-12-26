@@ -22,12 +22,12 @@
 // vjp_finish_kernel adds the partial sums with one lane for each output value. Small problems
 // have many target slices, so one lane for all components of a source took most of the time.
 
-#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
 #include "tenuon/ops/biot_savart_fixed.cuh"
 #include "tenuon/ops/biot_savart_vjp_forms.hpp"
+#include "tenuon/ops/partial_sums.cuh"
 
 #if TENUON_ROCM_DEVICE_COMPILATION
 
@@ -690,27 +690,6 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
 #endif
 }
 
-/// Sum of n numbers with a fixed distance in memory, in ascending order. The loads of eight
-/// numbers overlap.
-template <typename Real>
-__device__ TENUON_FORCEINLINE Real strided_sum(const Real* first, std::size_t distance, tenuon::core::Index n) noexcept {
-    constexpr int kAhead = 8;
-    Real total = Real(0);
-    #pragma unroll 1
-    for (tenuon::core::Index b = 0; b < n; b += kAhead) {
-        Real v[kAhead];
-        TENUON_UNROLL
-        for (int k = 0; k < kAhead; ++k) {
-            v[k] = first[static_cast<std::size_t>(b + k < n ? b + k : n - 1) * distance];
-        }
-        TENUON_UNROLL
-        for (int k = 0; k < kAhead; ++k) {
-            total += (b + k < n) ? v[k] : Real(0);
-        }
-    }
-    return total;
-}
-
 /// Arguments of vjp_finish_kernel.
 template <typename Real>
 struct VjpFinishArgs {
@@ -771,35 +750,6 @@ __global__ void vjp_finish_kernel([[maybe_unused]] VjpFinishArgs<Real> by_value)
 #endif
 }
 
-/// Slices of the targets for a gradient kernel.
-struct VjpSlices {
-    std::int64_t size;
-    std::int64_t count;
-};
-
-/// Slices that end first when n_units compute units share the n_tiles * count equal blocks.
-/// setup is the time of an empty block and finish the time of one more partial sum. The unit
-/// of both is the time of one target. The number of blocks stays below eight for each unit, so
-/// the memory for the partial sums does not grow with the number of pairs.
-[[nodiscard]] inline VjpSlices balanced_slices(
-    std::int64_t nt, std::int64_t n_tiles, std::int64_t n_units, double setup, double finish) noexcept {
-    const std::int64_t most = std::clamp<std::int64_t>(8 * n_units / n_tiles, 1, std::min<std::int64_t>(nt, 65535));
-    VjpSlices best{nt, 1};
-    double best_time = 0.0;
-    for (std::int64_t n = 1; n <= most; ++n) {
-        const std::int64_t size = (nt + n - 1) / n;
-        const std::int64_t count = (nt + size - 1) / size;
-        const std::int64_t rounds = (n_tiles * count + n_units - 1) / n_units;
-        const double time = static_cast<double>(rounds) * (static_cast<double>(size) + setup) +
-                            static_cast<double>(count) * finish;
-        if (n == 1 || time < best_time) {
-            best = {size, count};
-            best_time = time;
-        }
-    }
-    return best;
-}
-
 /// Launch of the path gradient on an RDNA GPU.
 template <typename Real>
 void launch_vjp_compact(
@@ -815,7 +765,7 @@ void launch_vjp_compact(
     const tenuon::core::Index ns = sources.size;
     const std::int64_t n_tiles = (static_cast<std::int64_t>(ns) + kVjpBlock - 1) / kVjpBlock;
     constexpr bool kDouble = sizeof(Real) == sizeof(double);
-    const VjpSlices slices = balanced_slices(nt, n_tiles, tenuon::core::current_device_sm_count(),
+    const RowSlices slices = balanced_slices(nt, n_tiles, tenuon::core::current_device_sm_count(),
                                              kDouble ? 0.5 : 8.0, kDouble ? 0.02 : 0.2);
     tenuon::core::ScratchArena arena(stream.backend());
     auto tgt_part = arena.allocate<Real>(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(nt) * 7U, stream);

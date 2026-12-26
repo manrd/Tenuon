@@ -411,12 +411,12 @@ void launch_proj2d_vjp_ring(
     const std::int64_t groups = (static_cast<std::int64_t>(nt) + kRingLanes - 1) / kRingLanes;
     const std::int64_t units = tenuon::core::current_device_sm_count();
     std::int64_t tile = 0;
-    VjpSlices slices{groups, 1};
+    RowSlices slices{groups, 1};
     double best = 0.0;
     for (std::int64_t t = kRingBlock; t <= kRingMaxTile; t *= 2) {
         const std::int64_t n_tiles = (static_cast<std::int64_t>(ns) + t - 1) / t;
         const double rings = static_cast<double>(t / kRingBlock) + (kDouble ? 0.1 : 1.0);
-        const VjpSlices s = balanced_slices(groups, n_tiles, units, (kDouble ? 0.3 : 3.0) / rings, 0.0);
+        const RowSlices s = balanced_slices(groups, n_tiles, units, (kDouble ? 0.3 : 3.0) / rings, 0.0);
         const std::int64_t rounds = (n_tiles * s.count + units - 1) / units;
         const double time = static_cast<double>(rounds) * (static_cast<double>(s.size) * rings + (kDouble ? 0.3 : 3.0));
         if (tile == 0 || time <= best) {
