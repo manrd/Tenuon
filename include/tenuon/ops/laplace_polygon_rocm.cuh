@@ -32,6 +32,23 @@ template <int kWhat>
 inline constexpr bool kFixedPotentials =
     kFixedPanels && (kWhat & (kPanelSingleGrad | kPanelDoubleGrad)) == 0;
 
+/// Move a value that all threads share to a vector register. This has an effect only on the devices
+/// without fixed-point panels. They have 64 threads in each wave, so each mask needs two scalar
+/// registers, and the scalar registers are not sufficient for all shared values.
+template <typename T>
+__device__ __forceinline__ void use_vector_register([[maybe_unused]] T& x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (!kFixedPanels) {
+        asm("" : "+v"(x));
+    }
+#endif
+}
+
+template <typename... T>
+__device__ __forceinline__ void use_vector_registers(T&... x) noexcept {
+    (use_vector_register(x), ...);
+}
+
 /// Options of the polygon evaluation.
 struct PanelOptions {
     double far_field_ratio;
@@ -366,6 +383,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
     const tenuon::core::Index left = targets.size - first;
     const int count = (left < group) ? static_cast<int>(left) : group;
     const int scale = load_panel_targets<kWhat, BLOCK_SIZE>(targets, first, count, sh_target);
+    use_vector_registers(opt.far_field_ratio, opt.reg_radius, out.phi_d, out.row_step, out.col_step);
 
     for (tenuon::core::Index col = 0; col < n_cols; col += kCols) {
         const int cols = (n_cols - col < kCols) ? static_cast<int>(n_cols - col) : kCols;

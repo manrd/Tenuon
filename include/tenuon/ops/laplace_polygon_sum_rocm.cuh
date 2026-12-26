@@ -29,7 +29,14 @@ struct PanelSumSource {
     FixedFarSource far;
 };
 
-/// Prepared polygons and partial sums in one allocation.
+/// Arguments of the sum that the kernel seldom reads. In memory they do not use scalar registers.
+struct PanelSumSetup {
+    PanelSets sets;
+    PanelOptions opt;
+    tenuon::core::Vec3<double> origin;  // Origin of the fixed-point coordinates.
+};
+
+/// Arguments, prepared polygons and partial sums in one allocation.
 struct PanelSumStorage {
     static constexpr int kMaxCols = 8;
 
@@ -38,8 +45,11 @@ struct PanelSumStorage {
     std::int64_t n_t;
     int parts;
 
+    [[nodiscard]] TENUON_HD PanelSumSetup* setup() const noexcept {
+        return reinterpret_cast<PanelSumSetup*>(base);
+    }
     [[nodiscard]] TENUON_HD PanelSumSource* sources() const noexcept {
-        return reinterpret_cast<PanelSumSource*>(base);
+        return reinterpret_cast<PanelSumSource*>(setup() + 1);
     }
     [[nodiscard]] TENUON_HD FixedPanel* near_panels() const noexcept {
         return reinterpret_cast<FixedPanel*>(sources() + n_sources);
@@ -48,21 +58,22 @@ struct PanelSumStorage {
         return {reinterpret_cast<double*>(near_panels() + n_sources), n_t, parts};
     }
     [[nodiscard]] std::size_t bytes() const noexcept {
-        return static_cast<std::size_t>(n_sources) * (sizeof(PanelSumSource) + sizeof(FixedPanel)) +
+        return sizeof(PanelSumSetup) +
+               static_cast<std::size_t>(n_sources) * (sizeof(PanelSumSource) + sizeof(FixedPanel)) +
                partial().bytes();
     }
 };
 
-/// Origin of the fixed-point coordinates: the center of the first polygon.
-[[nodiscard]] __device__ __forceinline__ tenuon::core::Vec3<double> panel_sum_origin(const PanelSets& sets) noexcept {
-    return usable_origin(sets.elems[0][0].far_center);
-}
-
-/// Set up the polygons of all sets, and set the counters to zero.
+/// Set up the polygons of all sets, and set the counters to zero. The origin of the fixed-point
+/// coordinates is the center of the first polygon.
 template <int BLOCK_SIZE>
 __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_source_kernel(
     PanelSets sets, tenuon::core::Index n_polys, PanelOptions opt, PanelSumStorage store) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + threadIdx.x;
+    const tenuon::core::Vec3<double> origin = usable_origin(sets.elems[0][0].far_center);
+    if (i == 0) {
+        *store.setup() = {sets, opt, origin};
+    }
     if (i < store.n_sources) {
         int s = 0;
         std::int64_t j = i;
@@ -73,7 +84,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_source_kernel(
         const Polygon3DElement<double>& elem = sets.elems[s][j];
         PanelSumSource source;
         source.range = make_panel_range(elem, opt.far_field_ratio);
-        make_fixed_far_source(elem, opt.far_mode == FarFieldMode::Quadrupole, panel_sum_origin(sets), source.far);
+        make_fixed_far_source(elem, opt.far_mode == FarFieldMode::Quadrupole, origin, source.far);
         store.sources()[i] = source;
         FixedPanel near;
         if (!make_fixed_panel(elem, opt.spread, near)) {
@@ -95,9 +106,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_source_kernel(
 template <int kSum, bool kMatrix, int kSets, typename OutReal>
 __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
     tenuon::core::ConstVec3AoS<double> targets,
-    PanelSets sets,
     tenuon::core::Index n_polys,
-    PanelOptions opt,
     const double* TENUON_RESTRICT density,
     int n_cols,
     int part_size,
@@ -120,7 +129,8 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
     const float zf = static_cast<float>(xp.z);
     // Common scale of the targets of the block. All threads get the same value, so it can be in a
     // scalar register.
-    const V3 origin = panel_sum_origin(sets);
+    const PanelSumSetup& setup = *store.setup();
+    const V3 origin = setup.origin;
     sh_size[lane] = active ? relative_size(xp, origin) : 0.0F;
     __syncthreads();
     float size = 0.0F;
@@ -133,6 +143,15 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
     const int scale = __builtin_amdgcn_readfirstlane(fixed_scale(size));
     const FixedPoint target = fixed_point(xp, origin, scale);
 
+    // The values for use_vector_register are in scalar registers on the devices with fixed-point panels.
+    double weight[kSets];
+    TENUON_UNROLL
+    for (int s = 0; s < kSets; ++s) {
+        weight[s] = setup.sets.weight[s];
+        use_vector_register(weight[s]);
+    }
+    use_vector_registers(density, out.phi_d, out.row_step, out.col_step, out_sum);
+    use_vector_registers(store.base, store.n_sources, store.n_t, store.parts);
     double acc[kCols] = {};
     const auto add = [&](std::int64_t j, double phi) {
         const double* const row = density + j * n_cols;
@@ -169,7 +188,9 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
             bool hit = false;
             TENUON_UNROLL
             for (int s = 0; s < kSets; ++s) {
-                const PanelSumSource& source = store.sources()[s * static_cast<std::int64_t>(n_polys) + j];
+                const PanelSumSource* address = store.sources() + (s * static_cast<std::int64_t>(n_polys) + j);
+                use_vector_register(address);
+                const PanelSumSource& source = *address;
                 const int field = select_panel_field(source.range, xf, yf, zf);
                 near[s] |= (field == 0) ? bit : 0U;
                 bool ok = false;
@@ -179,7 +200,7 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
                     PanelValues v;
                     ok = eval_fixed_far_panel<kWhat>(panel, target, v) & ok;
                     if (ok) {
-                        phi += weighted(i, sets.weight[s], v);
+                        phi += weighted(i, weight[s], v);
                     }
                 }
                 hit = hit | ok;
@@ -197,7 +218,7 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
                 const std::int64_t j = start + i;
                 PanelValues v;
                 if (eval_fixed_panel<kWhat>(store.near_panels()[s * static_cast<std::int64_t>(n_polys) + j], xp, v)) {
-                    add(j, weighted(i, sets.weight[s], v));
+                    add(j, weighted(i, weight[s], v));
                 } else {
                     rest[s] |= 1U << i;
                 }
@@ -206,8 +227,8 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
                 const int i = __ffs(static_cast<int>(rest[s])) - 1;
                 rest[s] &= rest[s] - 1U;
                 PanelValues v;
-                eval_panel_reference<kWhat>(sets.elems[s][start + i], xp, opt, v);
-                add(start + i, weighted(i, sets.weight[s], v));
+                eval_panel_reference<kWhat>(setup.sets.elems[s][start + i], xp, setup.opt, v);
+                add(start + i, weighted(i, weight[s], v));
             }
         };
         finish_set(0);
@@ -284,11 +305,11 @@ void launch_panel_part_sum(
     if (sets.count == 1) {
         laplace_polygon_part_sum_kernel<kSum, kMatrix, 1, OutReal>
             <<<grid, kPartBlock, 0, stream.native_handle()>>>(
-                targets, sets, n_polys, opt, density, cols, size, store, matrix, out_sum);
+                targets, n_polys, density, cols, size, store, matrix, out_sum);
     } else {
         laplace_polygon_part_sum_kernel<kSum, kMatrix, 2, OutReal>
             <<<grid, kPartBlock, 0, stream.native_handle()>>>(
-                targets, sets, n_polys, opt, density, cols, size, store, matrix, out_sum);
+                targets, n_polys, density, cols, size, store, matrix, out_sum);
     }
     TENUON_GPU_CHECK(cudaGetLastError());
 }
