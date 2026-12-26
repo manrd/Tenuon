@@ -95,48 +95,60 @@ class _FakeTime:
         self.now += seconds
 
 
+class _FakeSide:
+    """The competitors of one process, given as {name: call time in ms}."""
+
+    def __init__(self, bench, cpu, **ms):
+        self.names, self.ms, self.clock, self.comps = list(ms), ms, rocm.Clock(lambda: None), {}
+        for name in ms:
+            self.comps[name] = adapters.Comp(name, "source", lambda name=name: self._call(bench, name), cpu=cpu)
+
+    def _call(self, bench, name):
+        bench.log.append(name)
+        bench.time.now += self.ms[name] * 1.0e-3
+
+    def steady(self, names):
+        return [self.clock.steady(self.comps[n], self.ms[n]) for n in names]
+
+
 @pytest.fixture
 def bench(monkeypatch):
-    fake, log = _FakeTime(), []
+    fake = _FakeTime()
     monkeypatch.setattr(rocm, "time", fake)
-
-    def comp(name, ms, cpu=False):
-        def call():
-            log.append(name)
-            fake.now += ms * 1.0e-3
-
-        return adapters.Comp(name, "source", call, cpu=cpu)
-
-    return SimpleNamespace(time=fake, log=log, comp=comp, clock=rocm.Clock(lambda: None))
+    return SimpleNamespace(time=fake, log=[])
 
 
 def test_each_timed_call_follows_untimed_calls_of_the_same_competitor(bench):
-    ms = {"cpu": 1.0, "other": 0.2, "tenuon": 0.1}
-    comps = [bench.comp("cpu", 1.0, cpu=True), bench.comp("other", 0.2), bench.comp("tenuon", 0.1)]
-    samples = rocm.steady_rounds(bench.clock, comps, ms, dict.fromkeys(ms, 4), warmup=1, rounds=4)
+    sides = [_FakeSide(bench, True, cpu_a=1.0, cpu_b=2.0), _FakeSide(bench, False, other=0.2, tenuon=0.1)]
+    ms = sides[0].ms | sides[1].ms
+    samples = rocm.steady_rounds(sides, dict.fromkeys(ms, 4), warmup=1, rounds=4)
     for name, values in samples.items():
         assert values == pytest.approx([ms[name]] * 4)
     runs = [(name, len(list(group))) for name, group in itertools.groupby(bench.log)]
     # The order changes from round to round, so the last competitor of a round starts the next one.
-    assert [name for name, _ in runs[:5]] == ["tenuon", "other", "cpu", "other", "tenuon"]
-    assert all(count > 5 for _, count in runs)
-    # Only a competitor that follows a CPU competitor waits.
-    after_cpu = sum(a == "cpu" for (a, _), _ in itertools.pairwise(runs))
-    assert bench.time.waits == [rocm.IDLE_S] * after_cpu
+    assert [name for name, _ in runs[:7]] == ["tenuon", "other", "cpu_b", "cpu_a", "cpu_b", "other", "tenuon"]
+    assert all(count > rocm.RAMP_CALLS[0] for _, count in runs)
+    # One wait follows each timed call of a CPU competitor.
+    assert bench.time.waits == [rocm.IDLE_S] * (5 * 2)
 
 
-def test_a_long_call_needs_no_untimed_call(bench):
-    slow = bench.comp("slow", 250.0)
-    assert bench.clock.steady(slow, 250.0) == pytest.approx(250.0)
-    assert bench.log == ["slow"]
+@pytest.mark.parametrize(("ms", "calls"), [(0.1, 11), (2.0, 6), (8.0, 4), (20.0, 2), (250.0, 1)])
+def test_number_of_untimed_calls(bench, ms, calls):
+    assert _FakeSide(bench, False, one=ms).steady(["one"]) == pytest.approx([ms])
+    assert bench.log == ["one"] * calls
 
 
 def test_a_slow_competitor_gets_few_rounds_and_no_warm_up(bench):
-    comps = [bench.comp("slow", 900.0), bench.comp("tenuon", 1.0)]
     counts = {"slow": 3, "tenuon": 15}
-    samples = rocm.steady_rounds(bench.clock, comps, {"slow": 900.0, "tenuon": 1.0}, counts, warmup=3, rounds=15)
+    samples = rocm.steady_rounds([_FakeSide(bench, False, slow=900.0, tenuon=1.0)], counts, warmup=3, rounds=15)
     assert {name: len(values) for name, values in samples.items()} == counts
     assert bench.log.count("slow") == 3
+
+
+def test_spread_is_relative_to_the_median():
+    assert rocm.spread([2.0]) == 0.0
+    assert rocm.spread([1.0, 2.0, 3.0]) == 1.0
+    assert rocm.spread([10.0] * 14 + [1000.0]) == 0.0
 
 
 @pytest.mark.parametrize(("warm", "expected"), [
@@ -289,6 +301,55 @@ def test_the_server_modules_do_not_import_tenuon():
     # The server forks one process per row. A loaded backend would not survive the fork.
     code = "import sys, _ventorum_gate_rocm; sys.exit('tenuon' in sys.modules or 'torch' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], cwd=_BENCH, check=False).returncode == 0
+
+
+_SIDE_SCRIPT = """
+import json, sys
+import _ventorum_gate_rocm as rocm
+if __name__ == "__main__":
+    cfg = json.loads(sys.argv[1])
+    side = rocm.Child(cfg, ["cpu", "biot_savart_2d_proj", 64, "float32"])
+    side.first = side.answer()
+    side.pause()
+    side.resume()
+    out = {"first": side.first, "names": side.names, "steady": side.steady(side.names * 2)}
+    side.close()
+    out["exit"] = side.process.exitcode
+    bad = rocm.Child(cfg, ["cpu", "no such operator", 64, "float32"])
+    try:
+        bad.answer()
+    except RuntimeError as exc:
+        out["error"] = str(exc)
+    bad.close()
+    print(json.dumps(out))
+"""
+
+
+def test_a_side_of_a_row_runs_in_its_own_process(tmp_path):
+    pytest.importorskip("torch")
+    cfg = json.dumps({"folder": str(tmp_path), "ventorum": "", "seed": 1})
+    done = subprocess.run([sys.executable, "-c", _SIDE_SCRIPT, cfg], cwd=_BENCH, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+    out = json.loads(done.stdout)
+    assert out["names"] == ["tenuon_cpu"] and out["exit"] == 0 and out["first"]["notes"] == []
+    first = out["first"]["competitors"]["tenuon_cpu"]
+    assert first["cold"] > 0.0 and first["warm"] > 0.0 and first["max_rel_err"] < 1.0e-5
+    assert len(out["steady"]) == 2 and min(out["steady"]) > 0.0
+    # A failed child gives an error in the server, and the log keeps the reason.
+    assert out["error"] == "a child process failed"
+    assert "no such operator" in (tmp_path / "log.txt").read_text(encoding="utf-8")
+
+
+def test_the_main_process_starts_again_without_a_device_context(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rocm, "os", SimpleNamespace(name="posix", environ={"A": "1"}, execve=lambda *a: calls.append(a)))
+    rocm.leave_device("rocm")
+    rocm.os.environ["TENUON_GPU_PRELOAD"] = "0"
+    rocm.leave_device("auto")
+    rocm.leave_device("rocm")
+    assert len(calls) == 2
+    for _program, argv, env in calls:
+        assert argv[-2:] == ["--backend", "rocm"] and env == {"A": "1", "TENUON_GPU_PRELOAD": "0"}
 
 
 def test_a_snapshot_without_cython_sources_is_not_built(tmp_path):

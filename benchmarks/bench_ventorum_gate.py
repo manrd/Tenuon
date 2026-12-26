@@ -2005,7 +2005,10 @@ def main(argv: list[str] | None = None) -> int:
     args.rounds = rounds
     args.warmup = warmup
     if _resolve_backend(args.backend) == "rocm":
-        return importlib.import_module("_ventorum_gate_rocm").run(args, sys.modules[__name__])
+        rocm = importlib.import_module("_ventorum_gate_rocm")
+        if argv is None:
+            rocm.leave_device(args.backend)
+        return rocm.run(args, sys.modules[__name__])
 
     ctx = _make_ctx(args, "float64")
     if ctx.torch is None:

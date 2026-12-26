@@ -2,10 +2,10 @@
 """ROCm rows of bench_ventorum_gate.py: operator table, measurement and run loop.
 
 A row server imports PyTorch, Numba and the consumer snapshot. It does not import
-Tenuon and does not use the device. It forks one fresh child process per row, so the
-cold regime starts from a new Tenuon import and a new HIP context, and a row costs a
-fraction of a second plus its measurement. A platform without ``os.fork`` gets one new
-interpreter per row.
+Tenuon and does not use the device. It forks two fresh child processes per row: one for
+the CPU competitors and one for the device competitors. So the cold regime starts from a
+new Tenuon import and a new HIP context, and no device context disturbs the CPU
+competitors. A platform without ``os.fork`` gets new interpreters.
 
 Each finished row is a JSON file in the folder ``<matrix>.rows``. A run with
 ``--resume`` skips these rows, so a run can stop and continue.
@@ -17,6 +17,7 @@ import argparse
 import importlib
 import json
 import math
+import multiprocessing
 import os
 import signal
 import statistics
@@ -36,13 +37,16 @@ from _ventorum_gate_adapters import Comp
 
 #: Exit code of a run that stopped at its time budget with rows left.
 EXIT_PARTIAL = 75
+#: Name of the measured backend.
+LABEL = "tenuon_rocm"
 #: Error value of an output that is not finite (JSON has no NaN).
 NOT_FINITE = 1.0e300
 
 # Measurement method. The report describes these values.
-IDLE_S = 0.030  # wait after a CPU competitor: its worker threads stop to spin
+IDLE_S = 0.010  # wait after a CPU competitor: its worker threads stop to spin
+BLOCK_MS = 5  # spin time of the LLVM OpenMP threads after a call (their default is 200 ms)
 RAMP_S = 0.010  # duration of the untimed calls before a timed call
-RAMP_CALLS = 10  # largest number of the untimed calls before a timed call
+RAMP_CALLS = (3, 10)  # smallest and largest number of the untimed calls, one for a call above RAMP_S
 LONG_S = 0.100  # a call of this duration needs no untimed call before it
 SLOW_FACTOR = 2.5  # ratio of two times that no noise can change
 SLOW_MS = 5.0  # a competitor with a shorter call always gets all rounds
@@ -510,11 +514,9 @@ class Clock:
     def __init__(self, sync: Callable[[], Any], idle_s: float = IDLE_S) -> None:
         self.sync = sync
         self.idle_s = idle_s
-        self.last: Comp | None = None
 
     def time(self, comp: Comp) -> tuple[float, Any]:
         """Return the wall time of one call in milliseconds and its output."""
-        self.last = comp
         if comp.cpu:
             t0 = time.perf_counter()
             out = comp.fn()
@@ -525,21 +527,110 @@ class Clock:
         self.sync()
         return (time.perf_counter() - t0) * 1.0e3, out
 
-    def isolate(self, comp: Comp) -> None:
-        """Wait until the worker threads of another CPU competitor stop to spin."""
-        if self.last is not None and self.last is not comp and self.last.cpu:
+    def rest(self, comp: Comp) -> None:
+        """Wait after a CPU competitor until its worker threads stop to spin."""
+        if comp.cpu:
             time.sleep(self.idle_s)
 
     def steady(self, comp: Comp, expected_ms: float) -> float:
         """Return the time of one call that directly follows untimed calls of the same competitor."""
-        self.isolate(comp)
         if expected_ms < LONG_S * 1.0e3:
+            least, most = RAMP_CALLS if expected_ms < RAMP_S * 1.0e3 else (1, 1)
             stop = time.perf_counter() + RAMP_S
-            for _ in range(RAMP_CALLS):
+            for count in range(1, most + 1):
                 self.time(comp)
-                if time.perf_counter() >= stop:
+                if count >= least and time.perf_counter() >= stop:
                     break
-        return self.time(comp)[0]
+        ms = self.time(comp)[0]
+        self.rest(comp)
+        return ms
+
+
+class Side:
+    """The competitors of one row that share a process: the CPU side or the device side.
+
+    The ROCm runtime can keep threads that wait in a busy loop. They take CPU cores from
+    the CPU competitors, so the process of the CPU side has no device context.
+    """
+
+    def __init__(self, cfg: dict[str, Any], snapshot: adapters.Snapshot | None, cpu: bool, name: str, size: int,
+                 dtype: str) -> None:
+        if cpu:
+            os.environ["TENUON_GPU_PRELOAD"] = "0"
+        import tenuon
+        import torch
+
+        gate = importlib.import_module("bench_ventorum_gate")
+        ops, gate.SEED = tenuon.ops, int(cfg["seed"])
+        op = OPS[name]
+        self.torch, self.cpu, self.solve = torch, cpu, op.solve
+        self.notes: list[str] = []
+        self.warm: dict[str, float] = {}
+        row, exact = _row_inputs(op, gate, size, dtype)
+        pick = op.pick or (lambda out: out)
+        self.reference = lambda: pick(op.bind(ops, exact, "float64")())
+        self.exact_run = dtype == "float64"
+        self.ref: Any = None
+        self.comps: list[Comp] = []
+        own: list[Comp] = []
+        if cpu:
+            if snapshot is not None and cfg.get("consumer_threads"):
+                adapters.set_threads(int(cfg["consumer_threads"]))
+            self.comps.append(Comp("tenuon_cpu", "Tenuon CPU backend", op.bind(ops, row, dtype), cpu=True, post=pick))
+        else:
+            if "rocm" not in tenuon.available_backends():
+                raise RuntimeError("the Tenuon package has no usable ROCm backend")
+            suite = importlib.import_module("bench_gpu_suite")
+            x = _upload(torch, op, row)
+            self.comps += _clean_torch(op, suite, torch, x, dtype)
+            own = [Comp(LABEL, "Tenuon ROCm backend", op.bind(ops, x, dtype), post=pick)]
+            if op.solve:
+                a64, b64 = (torch.from_numpy(exact[k]).to("cuda") for k in ("a", "b"))
+                self.system = (a64.mT if op.solve == "T" else a64, b64)
+        if snapshot is not None:
+            pack = adapters.Row(snapshot.mods, None if cpu else torch, exact, dtype, size)
+            try:
+                self.comps += [c for c in adapters.BUILDERS[op.family](pack, **op.options) if c.cpu == cpu]
+            except Exception as exc:  # noqa: BLE001 - the row keeps its other competitors
+                self.notes.append(f"consumer competitors not built: {_short(exc)}")
+        self.comps += own
+        self.clock = Clock(torch.cuda.synchronize)
+
+    def _error(self, comp: Comp, out: Any) -> float:
+        value = comp.post(out) if comp.post is not None else out
+        if self.solve:
+            return backward_error(self.torch, *self.system, value)
+        if self.ref is None:
+            # The reference is the Tenuon CPU result in float64.
+            self.ref = value if comp.name == "tenuon_cpu" and self.exact_run else self.reference()
+            time.sleep(IDLE_S)
+        return max_rel_err(self.torch, value, self.ref, "cpu" if self.cpu else "cuda")
+
+    def first_calls(self) -> dict[str, Any]:
+        """Return the cold time, the warm time and the error of each competitor."""
+        done: dict[str, Any] = {}
+        for comp in list(self.comps):
+            try:
+                cold, out = self.clock.time(comp)
+                out = None
+                warm, out = self.clock.time(comp)
+                done[comp.name] = {"cold": cold, "warm": warm, "max_rel_err": self._error(comp, out), "source": comp.source}
+                self.warm[comp.name] = warm
+            except Exception as exc:  # noqa: BLE001 - a competitor may not fit this device
+                if comp.name == LABEL:
+                    raise
+                self.notes.append(f"{comp.name} dropped: {_short(exc)}")
+                self.comps.remove(comp)
+            out = None
+            self.clock.rest(comp)
+            if not self.cpu and self.torch.cuda.memory_reserved() > RESERVE_LIMIT:
+                self.torch.cuda.empty_cache()
+        return {"competitors": done, "notes": self.notes}
+
+    def steady(self, names: list[str]) -> list[float]:
+        """Return one steady time of each named competitor, in the given order."""
+        comps = {c.name: c for c in self.comps}
+        return [self.clock.steady(comps[n], self.warm[n]) for n in names]
 
 
 def round_plan(warm_ms: dict[str, float], main: str, rounds: int) -> dict[str, int]:
@@ -557,19 +648,37 @@ def round_plan(warm_ms: dict[str, float], main: str, rounds: int) -> dict[str, i
     }
 
 
-def steady_rounds(clock: Clock, comps: list[Comp], expected: dict[str, float], counts: dict[str, int], warmup: int,
-                  rounds: int) -> dict[str, list[float]]:
-    """Alternate the competitors round by round and return the samples of each one."""
-    samples: dict[str, list[float]] = {c.name: [] for c in comps}
+def steady_rounds(sides: list[Any], counts: dict[str, int], warmup: int, rounds: int) -> dict[str, list[float]]:
+    """Alternate the competitors round by round and return the samples of each one.
+
+    Each side has the attribute ``names`` and the method ``steady(names)``. The order of
+    the competitors changes from round to round. A competitor with fewer rounds has no
+    warm-up round, and its rounds have equal distances.
+    """
+    samples: dict[str, list[float]] = {name: [] for name in counts}
+
+    def due(name: str, r: int) -> bool:
+        n = counts[name]
+        return n >= rounds or (r >= 0 and r % (rounds // n) == 0 and len(samples[name]) < n)
+
     for r in range(-warmup, rounds):
-        for comp in comps if r % 2 == 0 else reversed(comps):
-            n = counts[comp.name]
-            if n < rounds and (r < 0 or r % max(1, rounds // n) != 0 or len(samples[comp.name]) >= n):
-                continue
-            ms = clock.steady(comp, expected[comp.name])
+        step = 1 if r % 2 == 0 else -1
+        for side in sides[::step]:
+            names = [n for n in side.names[::step] if due(n, r)]
+            times = side.steady(names) if names else []
             if r >= 0:
-                samples[comp.name].append(ms)
+                for name, ms in zip(names, times, strict=True):
+                    samples[name].append(ms)
     return samples
+
+
+def spread(values: list[float]) -> float:
+    """Return the range of the middle half of the samples (of all, if there are few) relative to the median."""
+    if len(values) < 4:
+        low, high = min(values), max(values)
+    else:
+        low, _, high = statistics.quantiles(values, n=4)
+    return (high - low) / statistics.median(values)
 
 
 def _row_inputs(op: Op, gate: Any, size: int, dtype: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -646,89 +755,32 @@ def _short(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {text}"[:200]
 
 
-def measure_row(cfg: dict[str, Any], snapshot: adapters.Snapshot | None, name: str, size: int, dtype: str) -> dict[str, Any]:
-    """Measure the three regimes of one row in this fresh process."""
+def measure_row(cfg: dict[str, Any], name: str, size: int, dtype: str) -> dict[str, Any]:
+    """Measure the three regimes of one row in two fresh processes.
+
+    The CPU side makes its first calls before the device side starts. In the steady rounds
+    each process is paused while the other one runs.
+    """
     started = time.perf_counter()
-    import tenuon
-    import torch
-
-    gate = importlib.import_module("bench_ventorum_gate")
-    suite = importlib.import_module("bench_gpu_suite")
-    ops, gate.SEED = tenuon.ops, int(cfg["seed"])
-    if "rocm" not in tenuon.available_backends():
-        raise RuntimeError("the Tenuon package has no usable ROCm backend")
-    op, notes = OPS[name], []
-    if snapshot is not None and cfg.get("consumer_threads"):
-        adapters.set_threads(int(cfg["consumer_threads"]))
-    row, exact = _row_inputs(op, gate, size, dtype)
-    x = _upload(torch, op, row)
-    pick = op.pick or (lambda out: out)
-
-    comps: list[Comp] = []
-    if not op.solve:
-        comps.append(Comp("tenuon_cpu", "Tenuon CPU backend", op.bind(ops, row, dtype), cpu=True, post=pick))
-    comps += _clean_torch(op, suite, torch, x, dtype)
-    if snapshot is not None:
-        pack = adapters.Row(snapshot.mods, torch, exact, dtype, size)
-        try:
-            comps += adapters.BUILDERS[op.family](pack, **op.options)
-        except Exception as exc:  # noqa: BLE001 - the row keeps its other competitors
-            notes.append(f"consumer competitors not built: {_short(exc)}")
-    label = "tenuon_rocm"
-    comps.append(Comp(label, "Tenuon ROCm backend", op.bind(ops, x, dtype), post=pick))
-
-    if op.solve:
-        a64 = torch.from_numpy(exact["a"]).to("cuda")
-        a64, b64 = (a64.mT if op.solve == "T" else a64), torch.from_numpy(exact["b"]).to("cuda")
-    ref: Any = None
-
-    def error(comp: Comp, out: Any) -> float:
-        nonlocal ref
-        value = comp.post(out) if comp.post is not None else out
-        if op.solve:
-            return backward_error(torch, a64, b64, value)
-        if ref is None:
-            # The reference is the Tenuon CPU result in float64. The first competitor is
-            # Tenuon on the CPU, so its cold time is a real first call.
-            reuse = comp.name == "tenuon_cpu" and dtype == "float64"
-            ref = value if reuse else pick(op.bind(ops, exact, "float64")())
-        return max_rel_err(torch, value, ref)
-
-    clock = Clock(torch.cuda.synchronize)
-    times: dict[str, dict[str, float]] = {}
-    errors: dict[str, float] = {}
-    for comp in list(comps):
-        try:
-            clock.isolate(comp)
-            cold, out = clock.time(comp)
-            out = None
-            warm, out = clock.time(comp)
-            errors[comp.name] = error(comp, out)
-            out = None
-            times[comp.name] = {"cold": cold, "warm": warm}
-        except Exception as exc:  # noqa: BLE001 - a competitor may not fit this device
-            if comp.name == label:
-                raise
-            notes.append(f"{comp.name} dropped: {_short(exc)}")
-            comps.remove(comp)
-            errors.pop(comp.name, None)
-        if torch.cuda.memory_reserved() > RESERVE_LIMIT:
-            torch.cuda.empty_cache()
-
-    warm_ms = {name: t["warm"] for name, t in times.items()}
-    counts = round_plan(warm_ms, label, int(cfg["rounds"]))
-    samples = steady_rounds(clock, comps, warm_ms, counts, int(cfg["warmup"]), int(cfg["rounds"]))
+    sides: list[Child] = []
+    try:
+        for kind in ("device",) if OPS[name].solve else ("cpu", "device"):
+            sides.append(Child(cfg, [kind, name, size, dtype]))
+            sides[-1].first = sides[-1].answer()
+        for side in sides:
+            side.pauses = [other for other in sides if other is not side]
+        first = {key: entry for side in sides for key, entry in side.first["competitors"].items()}
+        rounds = int(cfg["rounds"])
+        counts = round_plan({key: entry["warm"] for key, entry in first.items()}, LABEL, rounds)
+        samples = steady_rounds(sides, counts, int(cfg["warmup"]), rounds)
+    finally:
+        for side in sides:
+            side.close()
     for key, values in samples.items():
-        times[key]["steady"] = statistics.median(values)
-
-    def entry(comp: Comp) -> dict[str, Any]:
-        return {**times[comp.name], "max_rel_err": errors[comp.name], "source": comp.source,
-                "rounds": len(samples[comp.name])}
-
+        first[key] |= {"steady": statistics.median(values), "rounds": len(values), "spread": spread(values)}
     return {
-        "operator": name, "size": size, "dtype": dtype, "tenuon": entry(comps[-1]),
-        "comparators": {c.name: entry(c) for c in comps[:-1]}, "notes": notes,
-        "seconds": time.perf_counter() - started,
+        "operator": name, "size": size, "dtype": dtype, "tenuon": first.pop(LABEL), "comparators": first,
+        "notes": [note for side in sides for note in side.first["notes"]], "seconds": time.perf_counter() - started,
     }
 
 
@@ -873,67 +925,128 @@ def _write(path: Path, data: Any) -> None:
     part.replace(path)
 
 
-def _task(cfg: dict[str, Any], snapshot: adapters.Snapshot | None, task: list[Any]) -> None:
-    """Run one task of the server and write its result file (in a child process)."""
-    folder = Path(cfg["folder"])
-    if task[0] == "prime":
-        _write(folder / f"prime__{task[1]}.json", _prime(cfg, snapshot, task[1]))
-    elif task[0] == "environment":
-        _write(folder / "environment.json", _environment(cfg, snapshot))
-    else:
-        name, size, dtype = task[1], int(task[2]), task[3]
-        _write(row_file(folder, name, size, dtype), measure_row(cfg, snapshot, name, size, dtype))
+_FORK = hasattr(os, "fork")
+_CONTEXT = multiprocessing.get_context("fork" if _FORK else "spawn")
+#: The consumer kernels of the server. A forked child gets them without a new import.
+_SNAPSHOT: list[adapters.Snapshot] = []
 
 
-def _start(cfg: dict[str, Any], snapshot: adapters.Snapshot | None, task: list[Any]) -> Any:
-    """Start one child for a task: a fork, or a new interpreter where the platform has no fork."""
-    log = Path(cfg["folder"]) / "log.txt"
-    if not hasattr(os, "fork"):
-        cmd = [sys.executable, str(Path(__file__).resolve()), "--config", str(Path(cfg["folder"]) / "config.json"),
-               "--task", json.dumps(task)]
-        with log.open("ab") as sink:
-            return subprocess.Popen(cmd, stdout=sink, stderr=sink)
-    sys.stdout.flush()
-    sys.stderr.flush()
-    pid = os.fork()
-    if pid:
-        return pid
+def _consumer(cfg: dict[str, Any]) -> adapters.Snapshot | None:
+    if not cfg.get("ventorum"):
+        return None
+    if not _SNAPSHOT:
+        _SNAPSHOT.append(adapters.load(cfg["ventorum"], cfg.get("cython_dir")))
+    return _SNAPSHOT[0]
+
+
+def _end_with_parent() -> None:
+    """Ask Linux to end this process with its parent. This includes a paused process."""
+    if sys.platform == "linux":
+        import ctypes
+
+        ctypes.CDLL(None).prctl(1, int(signal.SIGKILL))  # 1 is PR_SET_PDEATHSIG
+
+
+def _child(cfg: dict[str, Any], task: list[Any], conn: Any) -> None:
+    """Run one task of the server in a child process and send its results."""
     code = 1
     try:
-        sink = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        _end_with_parent()
+        sink = os.open(Path(cfg["folder"]) / "log.txt", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         os.dup2(sink, 1)
         os.dup2(sink, 2)
-        _task(cfg, snapshot, task)
+        kind, *rest = task
+        snapshot = _consumer(cfg)
+        if kind == "prime":
+            conn.send(_prime(cfg, snapshot, *rest))
+        elif kind == "environment":
+            conn.send(_environment(cfg, snapshot))
+        else:
+            side = Side(cfg, snapshot, kind == "cpu", *rest)
+            conn.send(side.first_calls())
+            while (names := conn.recv()) is not None:
+                conn.send(side.steady(names))
         code = 0
-    except BaseException:  # noqa: BLE001 - the child must end here
+    except BaseException:  # noqa: BLE001 - the log keeps the reason, and the child must end here
         print("task", task, flush=True)
         traceback.print_exc()
         sys.stderr.flush()
     finally:
-        # The normal exit handlers belong to the server process.
+        conn.close()
+        # The exit handlers belong to the server process.
         os._exit(code)
 
 
-def _finish(child: Any, timeout: float) -> int:
-    """Wait for one child and return its exit code (-1 after a timeout)."""
-    if not isinstance(child, int):
+class Child:
+    """One child process of the server: a side of a row, or a single task."""
+
+    def __init__(self, cfg: dict[str, Any], task: list[Any]) -> None:
+        self.pauses: list[Child] = []
+        self.first: dict[str, Any] = {}
+        self.conn, far = _CONTEXT.Pipe()
+        self.process = _CONTEXT.Process(target=_child, args=(cfg, task, far), daemon=True)
+        self.process.start()
+        far.close()
+
+    @property
+    def names(self) -> list[str]:
+        """Return the names of the competitors that gave a result."""
+        return list(self.first["competitors"])
+
+    def answer(self) -> Any:
+        """Return the next result of the process."""
+        if not self.conn.poll(ROW_TIMEOUT_S):
+            raise RuntimeError("a child process gave no answer in time")
         try:
-            return child.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
-            return -1
-    stop, pause = time.monotonic() + timeout, 0.002
-    while True:
-        done, status = os.waitpid(child, os.WNOHANG)
-        if done:
-            return os.waitstatus_to_exitcode(status)
-        if time.monotonic() > stop:
-            os.kill(child, signal.SIGKILL)
-            os.waitpid(child, 0)
-            return -1
-        time.sleep(pause)
-        pause = min(0.05, 1.3 * pause)
+            return self.conn.recv()
+        except EOFError:
+            raise RuntimeError("a child process failed") from None
+
+    def steady(self, names: list[str]) -> list[float]:
+        """Return one steady time of each named competitor, while the other side is paused."""
+        for other in self.pauses:
+            other.pause()
+        try:
+            self.conn.send(names)
+            return self.answer()
+        finally:
+            for other in self.pauses:
+                other.resume()
+
+    def pause(self) -> None:
+        """Stop all threads of the process, where the platform can do this."""
+        if hasattr(signal, "SIGSTOP"):
+            os.kill(self.process.pid, signal.SIGSTOP)
+            os.waitid(os.P_PID, self.process.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+
+    def resume(self) -> None:
+        """Continue a paused process."""
+        if hasattr(signal, "SIGCONT"):
+            os.kill(self.process.pid, signal.SIGCONT)
+
+    def close(self) -> None:
+        """End the process."""
+        try:
+            self.conn.send(None)
+        except OSError:
+            pass
+        self.conn.close()
+        self.process.join(10.0)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join()
+
+
+def _single(cfg: dict[str, Any], tasks: list[list[Any]]) -> list[Any]:
+    """Run single tasks at the same time and return their results (None for a failed task)."""
+    children, results = [Child(cfg, task) for task in tasks], []
+    for child in children:
+        try:
+            results.append(child.answer())
+        except RuntimeError:
+            results.append(None)
+        child.close()
+    return results
 
 
 class Turns:
@@ -968,42 +1081,46 @@ class Turns:
 def serve(cfg: dict[str, Any], todo: list[tuple[str, int, str]]) -> int:
     """Run the rows of *todo* and return 0, 1 for failed rows, or EXIT_PARTIAL."""
     started, folder = time.monotonic(), Path(cfg["folder"])
-    snapshot = adapters.load(cfg["ventorum"], cfg.get("cython_dir")) if cfg.get("ventorum") else None
-    if snapshot is not None and hasattr(os, "fork"):
+    if _FORK and _consumer(cfg) is not None:
         import torch  # noqa: F401 - the children get the loaded library
-    failed = 0
-    if snapshot is not None:
+    if cfg.get("ventorum"):
         fresh = [n for n in dict.fromkeys(r[0] for r in todo) if not (folder / f"prime__{n}.json").exists()]
         jobs = max(1, min(6, (os.cpu_count() or 2) // 2))
         for i in range(0, len(fresh), jobs):
-            running = [(n, _start(cfg, snapshot, ["prime", n])) for n in fresh[i:i + jobs]]
-            for name, child in running:
-                if _finish(child, ROW_TIMEOUT_S):
+            part = fresh[i:i + jobs]
+            for name, done in zip(part, _single(cfg, [["prime", n] for n in part]), strict=True):
+                if done is None:
                     print(f"warning: the CPU kernels of {name} did not compile, see the log", flush=True)
-                    _write(folder / f"prime__{name}.json", {"operator": name, "compiled": []})
+                _write(folder / f"prime__{name}.json", done or {"operator": name, "compiled": []})
     if cfg.get("prime_only"):
         return 0
-    turns = Turns(cfg.get("gpu_lock"), float(cfg["turn_s"]))
+    turns, failed = Turns(cfg.get("gpu_lock"), float(cfg["turn_s"])), 0
     try:
         if not (folder / "environment.json").exists():
             turns.hold()
-            if _finish(_start(cfg, snapshot, ["environment"]), ROW_TIMEOUT_S):
+            record = _single(cfg, [["environment"]])[0]
+            if record is None:
                 print("error: the environment record failed, see the log", flush=True)
                 return 1
+            _write(folder / "environment.json", record)
         for index, (name, size, dtype) in enumerate(todo):
             if cfg.get("budget_s") and time.monotonic() - started > float(cfg["budget_s"]):
                 print(f"time budget reached: {len(todo) - index} rows left", flush=True)
                 return EXIT_PARTIAL
+            row = None
             for _attempt in range(2):
                 turns.hold()
-                code = _finish(_start(cfg, snapshot, ["row", name, size, dtype]), ROW_TIMEOUT_S)
-                if code == 0:
+                try:
+                    row = measure_row(cfg, name, size, dtype)
                     break
-            if code:
+                except (RuntimeError, OSError) as exc:
+                    reason = _short(exc)
+            if row is None:
                 failed += 1
-                print(f"error: {name} n={size} {dtype} failed with exit code {code}, see the log", flush=True)
+                print(f"error: {name} n={size} {dtype} failed ({reason}), see the log", flush=True)
                 continue
-            print(_line(json.loads(row_file(folder, name, size, dtype).read_text(encoding="utf-8"))), flush=True)
+            _write(row_file(folder, name, size, dtype), row)
+            print(_line(row), flush=True)
     finally:
         turns.release()
     return 1 if failed else 0
@@ -1102,19 +1219,26 @@ def method_lines(config: dict[str, Any], cpu_threads: dict[str, int] | None = No
     count = {"tenuon_cpu": "all", "consumer": "all", **(cpu_threads or {})}
     choice = "the count of the option `--consumer-threads`" if config.get("consumer_threads") else "their default"
     return [
-        "- One fresh process measures each row. The cold time is the first call in this process. The",
-        "  warm time is the second call, directly after the first call.",
+        "- Two fresh processes measure each row. One holds the CPU competitors and the other one holds the",
+        "  device competitors. The cold time is the first call of a competitor in its process. The warm time",
+        "  is the second call, directly after the first call. The calls of Tenuon come last.",
+        "- The ROCm runtime can keep threads that wait in a busy loop and take CPU cores (for example in WSL).",
+        "  So the process of the CPU competitors and the main process have no device context. In the steady",
+        "  rounds each process is paused while the other one runs.",
         "- The time of a device competitor is the wall time between two device synchronizations. It holds",
         "  the hand-over of the arrays and the allocation of the output. The inputs are on the device.",
-        "- The cold and the warm calls of the competitors run before the calls of Tenuon.",
         f"- The steady time is the median of {config['rounds']} rounds after {config['warmup']} warm-up rounds."
         " The rounds alternate the competitors and change their order.",
         "- The GPU goes to a power-saving state after about 1 ms without work. The next kernel then waits",
-        "  about 0.5 ms. The worker threads of a CPU competitor continue to spin for some milliseconds.",
-        f"  For equal conditions, a wait of {IDLE_S * 1e3:.0f} ms follows each CPU competitor, and each timed steady call"
-        " of every",
-        f"  competitor directly follows untimed calls of the same competitor (at most {RAMP_CALLS} calls or"
-        f" {RAMP_S * 1e3:.0f} ms).",
+        "  about 0.5 ms. So each timed steady call of every competitor directly follows untimed calls of the",
+        f"  same competitor: {RAMP_CALLS[0]} to {RAMP_CALLS[1]} calls, until {RAMP_S * 1e3:.0f} ms pass. A competitor makes"
+        f" one untimed call if a call needs more than {RAMP_S * 1e3:.0f} ms,",
+        f"  and none if it needs more than {LONG_S * 1e3:.0f} ms.",
+        "- The worker threads of a CPU competitor continue to spin for some milliseconds. So a wait of"
+        f" {IDLE_S * 1e3:.0f} ms follows",
+        f"  each CPU competitor. The LLVM OpenMP threads of the Tenuon CPU backend get a spin time of {BLOCK_MS} ms",
+        "  (`KMP_BLOCKTIME`). This is longer than each gap between two consecutive calls, so it does not change",
+        "  their speed.",
         "- Tenuon and all contenders get all rounds. A competitor with a warm time above"
         f" {SLOW_MS:.0f} ms is not a contender",
         f"  when it is more than {SLOW_FACTOR} times slower than the best competitor, or when the best competitor is more",
@@ -1154,6 +1278,18 @@ def _collect(folder: Path, rows: list[tuple[str, int, str]]) -> list[dict[str, A
     return [json.loads(f.read_text(encoding="utf-8")) for f in files if f.exists()]
 
 
+def leave_device(backend: str) -> None:
+    """Start the gate script again without a device context, where it can have one (POSIX).
+
+    The script only waits for the row server. The runtime threads of a device context would
+    take CPU cores from the CPU competitors during this time.
+    """
+    if os.name == "posix" and (backend != "rocm" or os.environ.get("TENUON_GPU_PRELOAD") != "0"):
+        sys.stdout.flush()
+        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:], "--backend", "rocm"],
+                  {**os.environ, "TENUON_GPU_PRELOAD": "0"})
+
+
 def run(args: argparse.Namespace, gate: Any) -> int:
     """Run the ROCm gate: start the row server, then write the matrix and the report."""
     out_json = Path(args.out_json).resolve()
@@ -1185,6 +1321,7 @@ def run(args: argparse.Namespace, gate: Any) -> int:
     # The caches of Numba and Python stay outside the snapshot, which is read-only.
     env.setdefault("NUMBA_CACHE_DIR", str(cache / "numba"))
     env["PYTHONPYCACHEPREFIX"] = str(cache / "pyc")
+    env.setdefault("KMP_BLOCKTIME", str(BLOCK_MS))
     here = Path(__file__).resolve()
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(here.parent), env.get("PYTHONPATH", "")) if p)
     code = 0
@@ -1224,17 +1361,12 @@ def run(args: argparse.Namespace, gate: Any) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the row server, or one task where the platform has no fork."""
+    """Run the row server."""
     ap = argparse.ArgumentParser(description="Row server of bench_ventorum_gate.py (internal).")
     ap.add_argument("--config", required=True, help="Configuration file of the run.")
-    ap.add_argument("--task", default=None, help="One task as JSON.")
-    args = ap.parse_args(argv)
-    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    if args.task is None:
-        return serve(cfg, [(r[0], int(r[1]), r[2]) for r in cfg["todo"]])
-    snapshot = adapters.load(cfg["ventorum"], cfg.get("cython_dir")) if cfg.get("ventorum") else None
-    _task(cfg, snapshot, json.loads(args.task))
-    return 0
+    cfg = json.loads(Path(ap.parse_args(argv).config).read_text(encoding="utf-8"))
+    _end_with_parent()
+    return serve(cfg, [(r[0], int(r[1]), r[2]) for r in cfg["todo"]])
 
 
 if __name__ == "__main__":
