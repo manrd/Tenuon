@@ -112,8 +112,11 @@ private:
     mutable tenuon::core::DeviceBuffer<std::uint8_t> work_lu64_{tenuon::core::Backend::Cpu};
     mutable std::vector<std::uint8_t> host_lu64_{};
 #elif defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
-    rocblas_handle handle_ = nullptr;
+    // Only systems above the size limit of dense_lu_blocked.cuh create the library handle.
+    mutable rocblas_handle handle_ = nullptr;
     void* params_ = nullptr;
+    // Pinned host memory. The GPU writes the status code to it, so no copy is necessary.
+    int* host_info_ = nullptr;
     tenuon::core::DeviceBuffer<rocblas_int> ipiv_{tenuon::core::Backend::Cpu};
 #else
     void* handle_ = nullptr;

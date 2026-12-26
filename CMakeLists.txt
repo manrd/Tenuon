@@ -455,6 +455,7 @@ if(TENUON_BUILD_TESTS)
     tenuon_add_cpp_test(test_fixed_point tests/cpp/test_fixed_point.cu)
     tenuon_add_cpp_test(test_polygon_forms tests/cpp/test_polygon_forms.cu)
     tenuon_add_cpp_test(test_segment_forms tests/cpp/test_segment_forms.cu)
+    tenuon_add_cpp_test(test_dense_lu tests/cpp/test_dense_lu.cu)
 
     # The host-only object links first on purpose (ODR regression for dispatch templates).
     tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/test_dispatch_odr.cu")

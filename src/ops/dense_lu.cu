@@ -8,6 +8,13 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
+    #include <mutex>
+    #include <vector>
+
+    #include "tenuon/ops/dense_lu_blocked.cuh"
+#endif
+
 namespace tenuon::ops {
 
 #if defined(TENUON_ENABLE_CUSOLVER) && (TENUON_ENABLE_CUSOLVER != 0)
@@ -907,6 +914,11 @@ void dense_lu_batch_solve(
 
 namespace {
 
+using tenuon::core::Backend;
+using tenuon::core::DeviceBuffer;
+using tenuon::core::Index;
+using tenuon::core::Stream;
+
 inline void check_rocblas(rocblas_status status, const char* call) {
     if (status != rocblas_status_success) {
         throw std::runtime_error(
@@ -915,15 +927,146 @@ inline void check_rocblas(rocblas_status status, const char* call) {
     }
 }
 
+/// Library handle for the stream. The first call creates the handle.
+inline rocblas_handle library_handle(rocblas_handle& handle, const Stream& stream) {
+    if (handle == nullptr) {
+        check_rocblas(rocblas_create_handle(&handle), "rocblas_create_handle");
+    }
+    check_rocblas(rocblas_set_stream(handle, stream.native_handle()), "rocblas_set_stream");
+    return handle;
+}
+
+// Status words in pinned host memory. An allocation needs much more time than a short
+// kernel, so released words stay in a list for the next object.
+struct HostInfoCache {
+    std::mutex mutex;
+    std::vector<int*> free_words;
+};
+
+HostInfoCache& host_info_cache() {
+    // The cache has no destructor call at exit, because the runtime can stop before it.
+    static HostInfoCache* const cache = new HostInfoCache();
+    return *cache;
+}
+
+int* acquire_host_info() {
+    HostInfoCache& cache = host_info_cache();
+    {
+        const std::lock_guard<std::mutex> lock(cache.mutex);
+        if (!cache.free_words.empty()) {
+            int* const word = cache.free_words.back();
+            cache.free_words.pop_back();
+            return word;
+        }
+    }
+    void* word = nullptr;
+    TENUON_GPU_CHECK(hipHostMalloc(&word, tenuon::core::kAlignmentBytes, hipHostMallocDefault));
+    return static_cast<int*>(word);
+}
+
+/// Release a status word. The GPU can still write to a word that no caller waited for, so
+/// only the runtime can free such a word.
+void release_host_info(int* word, bool gpu_is_done) noexcept {
+    if (word == nullptr) {
+        return;
+    }
+    if (gpu_is_done) {
+        try {
+            HostInfoCache& cache = host_info_cache();
+            const std::lock_guard<std::mutex> lock(cache.mutex);
+            cache.free_words.push_back(word);
+            return;
+        } catch (...) {
+            // Free the word below.
+        }
+    }
+    (void)hipHostFree(word);
+}
+
+/// Wait on the host for the work of the default stream if `stream` depends on it. The
+/// kernels of a blocking stream wait for the default stream on the GPU, and that wait
+/// between two queues can need more time than a small factorization. The callers wait for
+/// the result of the factorization in all cases.
+void finish_default_stream(const Stream& stream) {
+    unsigned int flags = hipStreamNonBlocking;
+    TENUON_GPU_CHECK(hipStreamGetFlags(stream.native_handle(), &flags));
+    if ((flags & hipStreamNonBlocking) == 0U && hipStreamQuery(nullptr) == hipErrorNotReady) {
+        TENUON_GPU_CHECK(hipStreamSynchronize(nullptr));
+    }
+}
+
+/// True if the kernels of dense_lu_blocked.cuh support the size of the matrix.
+template <typename Real>
+bool uses_blocked_kernels(Index n, Index ld) noexcept {
+    return n <= detail::kLuMaxRows<Real> && ld <= detail::kLuMaxStride;
+}
+
+/// LU factorization of the n x n matrix a in place. ipiv receives the one-based row
+/// interchanges. `work` keeps the data that solve_factored needs. The GPU writes the status
+/// code to host_info.
+template <typename Real>
+void factorize_in_place(
+    rocblas_handle& handle, Real* a, Index ld, Index n, DeviceBuffer<rocblas_int>& ipiv,
+    DeviceBuffer<std::uint8_t>& work, int* host_info, const Stream& stream) {
+    ipiv.resize(static_cast<std::size_t>(n), stream);
+    if (uses_blocked_kernels<Real>(n, ld)) {
+        work.resize(detail::lu_workspace_ints(n) * sizeof(int), stream);
+        detail::lu_factorize_blocked<Real>(
+            a, ld, n, ipiv.data(), reinterpret_cast<int*>(work.data()), host_info, stream);
+        return;
+    }
+    const rocblas_handle h = library_handle(handle, stream);
+    work.resize(sizeof(rocblas_int), stream);
+    auto* const info = reinterpret_cast<rocblas_int*>(work.data());
+    if constexpr (std::is_same_v<Real, float>) {
+        check_rocblas(rocsolver_sgetrf(h, n, n, a, ld, ipiv.data(), info), "rocsolver_sgetrf");
+    } else {
+        check_rocblas(rocsolver_dgetrf(h, n, n, a, ld, ipiv.data(), info), "rocsolver_dgetrf");
+    }
+    TENUON_GPU_CHECK(
+        hipMemcpyAsync(host_info, info, sizeof(int), hipMemcpyDeviceToHost, stream.native_handle()));
+}
+
+/// Solve op(A) X = B in place with the result of factorize_in_place.
+template <typename Real>
+void solve_factored(
+    rocblas_handle& handle, Real* a, Index ld, Index n, const DeviceBuffer<rocblas_int>& ipiv,
+    const DeviceBuffer<std::uint8_t>& work, Real* b, Index ldb, Index nrhs, bool trans, const Stream& stream) {
+    if (uses_blocked_kernels<Real>(n, ld) && !trans) {
+        detail::lu_solve_blocked<Real>(
+            a, ld, n, reinterpret_cast<const int*>(work.data()), b, ldb, nrhs, stream);
+        return;
+    }
+    const rocblas_handle h = library_handle(handle, stream);
+    const rocblas_operation op = trans ? rocblas_operation_transpose : rocblas_operation_none;
+    if constexpr (std::is_same_v<Real, float>) {
+        check_rocblas(rocsolver_sgetrs(h, op, n, nrhs, a, ld, ipiv.data(), b, ldb), "rocsolver_sgetrs");
+    } else {
+        check_rocblas(rocsolver_dgetrs(h, op, n, nrhs, a, ld, ipiv.data(), b, ldb), "rocsolver_dgetrs");
+    }
+}
+
+/// Throw the exceptions of DenseLU::factorize for a status code.
+void check_factorization_info(int info, bool check_singular) {
+    if (info < 0) {
+        throw std::invalid_argument(
+            "DenseLU::factorize invalid rocSOLVER parameter at index " + std::to_string(-info));
+    }
+    if (info > 0 && check_singular) {
+        throw std::runtime_error(
+            "DenseLU::factorize singular matrix: zero pivot U(" + std::to_string(info) + "," +
+            std::to_string(info) + ")");
+    }
+}
+
 }  // namespace
 
 template <typename Real>
 DenseLU<Real>::DenseLU()
-    : ipiv_(tenuon::core::Backend::Rocm),
-      dev_workspace_(tenuon::core::Backend::Rocm),
-      dev_info_(tenuon::core::Backend::Rocm) {
-    check_rocblas(rocblas_create_handle(&handle_), "rocblas_create_handle");
-}
+    : host_info_(acquire_host_info()),
+      ipiv_(Backend::Rocm),
+      dev_workspace_(Backend::Rocm),
+      dev_info_(Backend::Rocm) {}
 
 template <typename Real>
 DenseLU<Real>::~DenseLU() noexcept {
@@ -934,6 +1077,7 @@ template <typename Real>
 DenseLU<Real>::DenseLU(DenseLU&& other) noexcept
     : handle_(std::exchange(other.handle_, nullptr)),
       params_(std::exchange(other.params_, nullptr)),
+      host_info_(std::exchange(other.host_info_, nullptr)),
       ipiv_(std::move(other.ipiv_)),
       lu_view_(other.lu_view_),
       dev_workspace_(std::move(other.dev_workspace_)),
@@ -941,6 +1085,10 @@ DenseLU<Real>::DenseLU(DenseLU&& other) noexcept
       host_workspace_(std::move(other.host_workspace_)),
       n_(std::exchange(other.n_, 0)),
       factorized_(std::exchange(other.factorized_, false)),
+      mixed_requested_(other.mixed_requested_),
+      mixed_active_(std::exchange(other.mixed_active_, false)),
+      fallback_active_(std::exchange(other.fallback_active_, false)),
+      last_iters_(std::exchange(other.last_iters_, 0)),
       last_info_(std::exchange(other.last_info_, 0)),
       info_synced_(std::exchange(other.info_synced_, true)) {}
 
@@ -950,6 +1098,7 @@ DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
         release();
         handle_ = std::exchange(other.handle_, nullptr);
         params_ = std::exchange(other.params_, nullptr);
+        host_info_ = std::exchange(other.host_info_, nullptr);
         ipiv_ = std::move(other.ipiv_);
         lu_view_ = other.lu_view_;
         dev_workspace_ = std::move(other.dev_workspace_);
@@ -957,6 +1106,10 @@ DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
         host_workspace_ = std::move(other.host_workspace_);
         n_ = std::exchange(other.n_, 0);
         factorized_ = std::exchange(other.factorized_, false);
+        mixed_requested_ = other.mixed_requested_;
+        mixed_active_ = std::exchange(other.mixed_active_, false);
+        fallback_active_ = std::exchange(other.fallback_active_, false);
+        last_iters_ = std::exchange(other.last_iters_, 0);
         last_info_ = std::exchange(other.last_info_, 0);
         info_synced_ = std::exchange(other.info_synced_, true);
     }
@@ -969,6 +1122,7 @@ void DenseLU<Real>::release() noexcept {
         (void)rocblas_destroy_handle(handle_);
         handle_ = nullptr;
     }
+    release_host_info(std::exchange(host_info_, nullptr), info_synced_);
 }
 
 template <typename Real>
@@ -984,44 +1138,30 @@ void DenseLU<Real>::factorize(
     if (matrix.rows != matrix.cols || matrix.rows <= 0) {
         throw std::invalid_argument("DenseLU::factorize requires a non-empty square matrix");
     }
+    if (matrix.ld < matrix.rows) {
+        throw std::invalid_argument("DenseLU::factorize requires a leading dimension of at least the row count");
+    }
     factorized_ = false;
+    mixed_active_ = false;
+    fallback_active_ = false;
+    last_iters_ = 0;
     last_info_ = 0;
-    info_synced_ = true;
-    check_rocblas(rocblas_set_stream(handle_, stream.native_handle()), "rocblas_set_stream");
-
-    const rocblas_int n = static_cast<rocblas_int>(matrix.rows);
-    const rocblas_int lda = static_cast<rocblas_int>(matrix.ld);
-    ipiv_.resize(static_cast<std::size_t>(n), stream);
-    dev_info_.resize(1U, stream);
-
-    if constexpr (std::is_same_v<Real, float>) {
-        check_rocblas(
-            rocsolver_sgetrf(handle_, n, n, matrix.ptr, lda, ipiv_.data(), dev_info_.data()),
-            "rocsolver_sgetrf");
-    } else {
-        check_rocblas(
-            rocsolver_dgetrf(handle_, n, n, matrix.ptr, lda, ipiv_.data(), dev_info_.data()),
-            "rocsolver_dgetrf");
+    if (host_info_ == nullptr) {
+        host_info_ = acquire_host_info();  // The object was moved from.
     }
 
     if (sync_info) {
-        int host_info = 0;
-        dev_info_.copy_to_host(&host_info, 1U, stream);
+        finish_default_stream(stream);
+    }
+    // The GPU writes to the status word until a caller waits for the stream.
+    info_synced_ = false;
+    factorize_in_place<Real>(
+        handle_, matrix.ptr, matrix.ld, matrix.rows, ipiv_, dev_workspace_, host_info_, stream);
+    if (sync_info) {
         stream.synchronize();
-        last_info_ = host_info;
+        last_info_ = *host_info_;
         info_synced_ = true;
-        if (host_info < 0) {
-            throw std::invalid_argument(
-                "DenseLU::factorize invalid rocSOLVER parameter at index " + std::to_string(-host_info));
-        }
-        if (host_info > 0 && check_singular) {
-            throw std::runtime_error(
-                "DenseLU::factorize singular matrix: zero pivot U(" +
-                std::to_string(host_info) + "," + std::to_string(host_info) + ")");
-        }
-    } else {
-        last_info_ = 0;
-        info_synced_ = false;
+        check_factorization_info(last_info_, check_singular);
     }
 
     lu_view_ = matrix;
@@ -1032,13 +1172,11 @@ void DenseLU<Real>::factorize(
 template <typename Real>
 int DenseLU<Real>::sync_info(const tenuon::core::Stream& stream) const {
     tenuon::core::require_rocm_stream(stream, "DenseLU::sync_info");
-    if (info_synced_ || dev_info_.size() == 0U) {
+    if (info_synced_) {
         return last_info_;
     }
-    int host_info = 0;
-    dev_info_.copy_to_host(&host_info, 1U, stream);
     stream.synchronize();
-    last_info_ = host_info;
+    last_info_ = *host_info_;
     info_synced_ = true;
     return last_info_;
 }
@@ -1056,49 +1194,12 @@ void DenseLU<Real>::solve(
     if (rhs.rows != n_ || rhs.cols <= 0) {
         throw std::invalid_argument("DenseLU::solve rhs row count does not match factorized matrix");
     }
-    check_rocblas(rocblas_set_stream(handle_, stream.native_handle()), "rocblas_set_stream");
-
-    const rocblas_operation op = trans ? rocblas_operation_transpose : rocblas_operation_none;
-    const rocblas_int n = static_cast<rocblas_int>(n_);
-    const rocblas_int nrhs = static_cast<rocblas_int>(rhs.cols);
-    const rocblas_int lda = static_cast<rocblas_int>(lu_view_.ld);
-    const rocblas_int ldb = static_cast<rocblas_int>(rhs.ld);
-
-    if constexpr (std::is_same_v<Real, float>) {
-        check_rocblas(
-            rocsolver_sgetrs(
-                handle_, op, n, nrhs,
-                lu_view_.ptr, lda, ipiv_.data(), rhs.ptr, ldb),
-            "rocsolver_sgetrs");
-    } else {
-        check_rocblas(
-            rocsolver_dgetrs(
-                handle_, op, n, nrhs,
-                lu_view_.ptr, lda, ipiv_.data(), rhs.ptr, ldb),
-            "rocsolver_dgetrs");
+    if (rhs.ld < rhs.rows) {
+        throw std::invalid_argument("DenseLU::solve requires a leading dimension of at least the row count");
     }
+    solve_factored<Real>(
+        handle_, lu_view_.ptr, lu_view_.ld, n_, ipiv_, dev_workspace_, rhs.ptr, rhs.ld, rhs.cols, trans, stream);
 }
-
-namespace {
-
-struct RocblasBatchContext {
-    rocblas_handle handle = nullptr;
-
-    RocblasBatchContext() {
-        check_rocblas(rocblas_create_handle(&handle), "rocblas_create_handle");
-    }
-
-    ~RocblasBatchContext() noexcept {
-        if (handle != nullptr) {
-            (void)rocblas_destroy_handle(handle);
-        }
-    }
-
-    RocblasBatchContext(const RocblasBatchContext&) = delete;
-    RocblasBatchContext& operator=(const RocblasBatchContext&) = delete;
-};
-
-}  // namespace
 
 template <typename Real>
 void dense_lu_batch_solve(
@@ -1121,35 +1222,29 @@ void dense_lu_batch_solve(
         throw std::invalid_argument("dense_lu_batch_solve received a null device pointer");
     }
 
-    RocblasBatchContext ctx;
-    check_rocblas(rocblas_set_stream(ctx.handle, stream.native_handle()), "rocblas_set_stream");
-
+    struct BatchHandle {
+        rocblas_handle handle = nullptr;
+        ~BatchHandle() noexcept {
+            if (handle != nullptr) {
+                (void)rocblas_destroy_handle(handle);
+            }
+        }
+    } context;
+    const rocblas_handle h = library_handle(context.handle, stream);
     const rocblas_operation op = trans ? rocblas_operation_transpose : rocblas_operation_none;
-    const rocblas_int n_r = static_cast<rocblas_int>(n);
-    const rocblas_int nrhs_r = static_cast<rocblas_int>(nrhs);
     const std::size_t mat_stride = static_cast<std::size_t>(n) * static_cast<std::size_t>(n);
     const std::size_t rhs_stride = static_cast<std::size_t>(n) * static_cast<std::size_t>(nrhs);
+    DeviceBuffer<rocblas_int> ipiv(static_cast<std::size_t>(n), stream, Backend::Rocm);
 
-    tenuon::core::DeviceBuffer<rocblas_int> ipiv(
-        static_cast<std::size_t>(n), stream, tenuon::core::Backend::Rocm);
-
-    for (tenuon::core::Index k = 0; k < batch; ++k) {
+    for (Index k = 0; k < batch; ++k) {
         Real* a_k = matrices + static_cast<std::size_t>(k) * mat_stride;
         Real* b_k = rhs + static_cast<std::size_t>(k) * rhs_stride;
         if constexpr (std::is_same_v<Real, float>) {
-            check_rocblas(
-                rocsolver_sgetrf(ctx.handle, n_r, n_r, a_k, n_r, ipiv.data(), dev_info_out + k),
-                "rocsolver_sgetrf");
-            check_rocblas(
-                rocsolver_sgetrs(ctx.handle, op, n_r, nrhs_r, a_k, n_r, ipiv.data(), b_k, n_r),
-                "rocsolver_sgetrs");
+            check_rocblas(rocsolver_sgetrf(h, n, n, a_k, n, ipiv.data(), dev_info_out + k), "rocsolver_sgetrf");
+            check_rocblas(rocsolver_sgetrs(h, op, n, nrhs, a_k, n, ipiv.data(), b_k, n), "rocsolver_sgetrs");
         } else {
-            check_rocblas(
-                rocsolver_dgetrf(ctx.handle, n_r, n_r, a_k, n_r, ipiv.data(), dev_info_out + k),
-                "rocsolver_dgetrf");
-            check_rocblas(
-                rocsolver_dgetrs(ctx.handle, op, n_r, nrhs_r, a_k, n_r, ipiv.data(), b_k, n_r),
-                "rocsolver_dgetrs");
+            check_rocblas(rocsolver_dgetrf(h, n, n, a_k, n, ipiv.data(), dev_info_out + k), "rocsolver_dgetrf");
+            check_rocblas(rocsolver_dgetrs(h, op, n, nrhs, a_k, n, ipiv.data(), b_k, n), "rocsolver_dgetrs");
         }
     }
 
