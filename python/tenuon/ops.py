@@ -116,6 +116,7 @@ __all__ = [
     "block3_schur_reduce",
     "block3_schur_rhs_reduce",
     "block3_schur_rhs_reduce_into",
+    "dense_lu_batch_solve",
     "fused_update_vec3",
     "laplace_2d_segment_stream_const",
     "laplace_2d_segment_stream_linear",
@@ -2542,24 +2543,38 @@ def biot_savart_2d_proj_vjp(
 
 
 def _alloc_typed_like(ref, shape: tuple[int, ...], kind: str):
-    """Allocate a C-contiguous bool or int64 array on the same device as *ref*."""
+    """Allocate a C-contiguous bool, int32, or int64 array on the same device as *ref*."""
+    if kind == "bool":
+        np_dt = np.bool_
+    elif kind == "int32":
+        np_dt = np.int32
+    else:
+        np_dt = np.int64
     if type(ref) is np.ndarray:
-        return np.empty(shape, dtype=np.bool_ if kind == "bool" else np.int64, order="C")
+        return np.empty(shape, dtype=np_dt, order="C")
     if isinstance(ref, np.ndarray):
-        dt = np.bool_ if kind == "bool" else np.int64
-        return np.empty(shape, dtype=dt, order="C")
+        return np.empty(shape, dtype=np_dt, order="C")
     if hasattr(ref, "new_empty"):
         import torch
 
-        dt = torch.bool if kind == "bool" else torch.int64
-        return ref.new_empty(shape, dtype=dt)
+        if kind == "bool":
+            t_dt = torch.bool
+        elif kind == "int32":
+            t_dt = torch.int32
+        else:
+            t_dt = torch.int64
+        return ref.new_empty(shape, dtype=t_dt)
     if hasattr(ref, "__cuda_array_interface__"):
         import cupy as cp
 
-        dt = cp.bool_ if kind == "bool" else cp.int64
-        return cp.empty(shape, dtype=dt, order="C")
-    dt = np.bool_ if kind == "bool" else np.int64
-    return np.empty(shape, dtype=dt, order="C")
+        if kind == "bool":
+            cp_dt = cp.bool_
+        elif kind == "int32":
+            cp_dt = cp.int32
+        else:
+            cp_dt = cp.int64
+        return cp.empty(shape, dtype=cp_dt, order="C")
+    return np.empty(shape, dtype=np_dt, order="C")
 
 
 def _ensure_int64_contig(arr):
@@ -3361,3 +3376,52 @@ def laplace_line_singularity_eval(
         _coerce_num_threads(num_threads),
     )
     return out
+
+
+def dense_lu_batch_solve(
+    matrices,
+    rhs,
+    *,
+    trans: bool = False,
+    info_out=None,
+    stream=None,
+):
+    """Factorize and solve a batch of dense linear systems on GPU in place.
+
+    Solves ``op(matrices[k]) @ X[k] = rhs[k]`` for each slice ``k`` without
+    host synchronization. Both *matrices* and *rhs* are overwritten in place.
+
+    Parameters
+    ----------
+    matrices : array_like
+        3D GPU array of shape ``(K, N, N)`` (float32 or float64). Each slice
+        must have ColMajor layout with batch stride ``N * N`` and slice strides
+        ``(1, N)``.
+    rhs : array_like
+        3D GPU array of shape ``(K, N, M)`` matching *matrices* dtype and
+        backend. Each slice must have ColMajor layout with batch stride
+        ``N * M`` and slice strides ``(1, N)``.
+    trans : bool, default=False
+        When False solve ``A * X = B``; when True solve ``A.T * X = B``.
+    info_out : array_like or None, optional
+        Preallocated 1D contiguous ``int32`` GPU array of shape ``(K,)`` to
+        receive per-slice factorization status codes. Allocated when None.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+
+    Returns
+    -------
+    tuple of array_like
+        ``(rhs, info_out)``, where *rhs* holds the solved right-hand sides in
+        place and *info_out* holds per-slice factorization status codes.
+    """
+    if info_out is None:
+        info_out = _alloc_typed_like(matrices, (int(matrices.shape[0]),), "int32")
+    _tenuon.dense_lu_batch_solve_into(
+        matrices,
+        rhs,
+        info_out,
+        _coerce_stream(stream),
+        bool(trans),
+    )
+    return rhs, info_out

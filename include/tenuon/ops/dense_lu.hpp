@@ -39,13 +39,31 @@ public:
     DenseLU& operator=(DenseLU&& other) noexcept;
 
     /// Factorize an n x n ColMajor matrix in place on the given GPU stream.
-    void factorize(tenuon::core::MatrixView<Real> matrix, const tenuon::core::Stream& stream);
+    /// When check_singular and sync_info are both true, throws std::runtime_error
+    /// on a zero pivot. When sync_info is false, returns without synchronizing the
+    /// stream; call sync_info(stream) later to populate last_info() and is_singular().
+    void factorize(
+        tenuon::core::MatrixView<Real> matrix,
+        const tenuon::core::Stream& stream,
+        bool check_singular = true,
+        bool sync_info = true);
 
-    /// Solve A * X = B in place (overwriting rhs, shape n x nrhs, ColMajor) on stream.
-    void solve(tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream) const;
+    /// Solve op(A) * X = B in place (overwriting rhs, shape n x nrhs, ColMajor) on stream.
+    /// Uses op(A) = A when trans is false, and op(A) = A^T when trans is true.
+    void solve(
+        tenuon::core::MatrixView<Real> rhs,
+        const tenuon::core::Stream& stream,
+        bool trans = false) const;
 
     [[nodiscard]] tenuon::core::Index size() const noexcept { return n_; }
     [[nodiscard]] bool is_factorized() const noexcept { return factorized_; }
+    /// Factorization status code from the last synchronized factorize() or sync_info() call.
+    [[nodiscard]] int last_info() const noexcept { return last_info_; }
+    /// True when the factorization info has been synchronized and reports a zero pivot.
+    [[nodiscard]] bool is_singular() const noexcept { return info_synced_ && last_info_ > 0; }
+    /// Copy factorization status from device, synchronize stream, update last_info()
+    /// and is_singular(), and return the status code. Does not throw on singular pivots.
+    int sync_info(const tenuon::core::Stream& stream) const;
 
     /// Select the mixed-precision mode for the next factorize() call.
     /// The mode has an effect only for Real = double on the cuSOLVER backend.
@@ -70,9 +88,16 @@ private:
     void release() noexcept;
 
 #if defined(TENUON_ENABLE_CUSOLVER) && (TENUON_ENABLE_CUSOLVER != 0)
-    void factorize_mixed(tenuon::core::MatrixView<Real> matrix, const tenuon::core::Stream& stream);
-    void factorize_fallback(const tenuon::core::Stream& stream) const;
-    void solve_mixed(tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream) const;
+    void factorize_mixed(
+        tenuon::core::MatrixView<Real> matrix,
+        const tenuon::core::Stream& stream,
+        bool check_singular,
+        bool sync_info);
+    void factorize_fallback(const tenuon::core::Stream& stream, bool check_singular = true) const;
+    void solve_mixed(
+        tenuon::core::MatrixView<Real> rhs,
+        const tenuon::core::Stream& stream,
+        bool trans = false) const;
     cusolverDnHandle_t handle_ = nullptr;
     cusolverDnParams_t params_ = nullptr;
     tenuon::core::DeviceBuffer<std::int64_t> ipiv_{tenuon::core::Backend::Cpu};
@@ -105,6 +130,24 @@ private:
     bool mixed_active_ = false;
     mutable bool fallback_active_ = false;
     mutable int last_iters_ = 0;
+    mutable int last_info_ = 0;
+    mutable bool info_synced_ = true;
 };
+
+/// Factorize and solve a batch of dense n x n systems on GPU without host sync.
+/// Each slice of matrices has ColMajor layout with shape (n, n) and batch stride n * n.
+/// Each slice of rhs has ColMajor layout with shape (n, nrhs) and batch stride n * nrhs.
+/// Both matrices and rhs are overwritten in place. Per-slice factorization status codes
+/// are written to dev_info_out (length batch, device memory).
+template <typename Real>
+void dense_lu_batch_solve(
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    tenuon::core::Index nrhs,
+    Real* matrices,
+    Real* rhs,
+    int* dev_info_out,
+    const tenuon::core::Stream& stream,
+    bool trans = false);
 
 }  // namespace tenuon::ops

@@ -89,12 +89,45 @@ __global__ void convert_and_row_partial_kernel(
     partial[k * n + i] = sum;
 }
 
-/// Finish the infinity norm: sum the chunk partials of every row in chunk
-/// order, then take the maximum over rows. One block, deterministic.
+/// Accumulate partial absolute column sums per row chunk.
+/// partial[k * n + j] holds the sum of |A(i, j)| over the rows of chunk k.
 template <int BLOCK>
-__global__ void __launch_bounds__(BLOCK) finish_inf_norm_kernel(
-    std::int64_t n, const double* __restrict__ partial, int n_chunks, double* __restrict__ norm) {
+__global__ void __launch_bounds__(BLOCK) col_partial_kernel(
+    std::int64_t n, const double* __restrict__ a, std::int64_t lda,
+    double* __restrict__ partial, int chunk_rows) {
     __shared__ double sh[BLOCK];
+    const std::int64_t j = static_cast<std::int64_t>(blockIdx.x);
+    const std::int64_t k = static_cast<std::int64_t>(blockIdx.y);
+    const std::int64_t i0 = k * chunk_rows;
+    const std::int64_t i1 = (i0 + chunk_rows < n) ? (i0 + chunk_rows) : n;
+    double sum = 0.0;
+    for (std::int64_t i = i0 + threadIdx.x; i < i1; i += BLOCK) {
+        sum += fabs(a[i + j * lda]);
+    }
+    sh[threadIdx.x] = sum;
+    __syncthreads();
+    for (int off = BLOCK / 2; off > 0; off >>= 1) {
+        if (static_cast<int>(threadIdx.x) < off) {
+            sh[threadIdx.x] += sh[threadIdx.x + off];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        partial[k * n + j] = sh[0];
+    }
+}
+
+/// Finish the infinity norm (block 0) and 1-norm (block 1) by summing chunk
+/// partials in chunk order and taking the maximum. Deterministic.
+template <int BLOCK>
+__global__ void __launch_bounds__(BLOCK) finish_norms_kernel(
+    std::int64_t n,
+    const double* __restrict__ row_partial,
+    const double* __restrict__ col_partial,
+    int n_chunks,
+    double* __restrict__ norms) {
+    __shared__ double sh[BLOCK];
+    const double* partial = (blockIdx.x == 0U) ? row_partial : col_partial;
     double best = 0.0;
     for (std::int64_t i = threadIdx.x; i < n; i += BLOCK) {
         double s = 0.0;
@@ -114,7 +147,7 @@ __global__ void __launch_bounds__(BLOCK) finish_inf_norm_kernel(
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        norm[0] = sh[0];
+        norms[blockIdx.x] = sh[0];
     }
 }
 
@@ -224,6 +257,54 @@ __global__ void __launch_bounds__(kResidualRows) residual_partial_kernel(
     }
 }
 
+/// Transpose residual partial sums for (A^T x)(i, c) = sum_k A(k, i) * x(k, c).
+/// Each block handles one output row i and one chunk of k, so threads read
+/// consecutive rows of column i of A and columns of x (coalesced).
+__global__ void __launch_bounds__(kResidualRows) residual_partial_trans_kernel(
+    std::int64_t n, std::int64_t m, const double* __restrict__ a, std::int64_t lda,
+    const double* __restrict__ x, std::int64_t ldx, double* __restrict__ part) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x);
+    const std::int64_t kc = static_cast<std::int64_t>(blockIdx.y);
+    const std::int64_t k0 = kc * kResidualChunk;
+    const std::int64_t k1 = (k0 + kResidualChunk < n) ? (k0 + kResidualChunk) : n;
+    __shared__ double sh[kResidualRows];
+    for (std::int64_t c0 = 0; c0 < m; c0 += kResidualRhs) {
+        const std::int64_t cb = (m - c0 < kResidualRhs) ? (m - c0) : kResidualRhs;
+        double acc[kResidualRhs];
+#pragma unroll
+        for (int c = 0; c < kResidualRhs; ++c) {
+            acc[c] = 0.0;
+        }
+        for (std::int64_t k = k0 + threadIdx.x; k < k1; k += kResidualRows) {
+            const double av = a[k + i * lda];
+#pragma unroll
+            for (int c = 0; c < kResidualRhs; ++c) {
+                if (c < cb) {
+                    acc[c] += av * x[k + (c0 + c) * ldx];
+                }
+            }
+        }
+        // Unroll so acc[] stays in registers with zero local-memory spills.
+#pragma unroll
+        for (int c = 0; c < kResidualRhs; ++c) {
+            if (c < cb) {
+                sh[threadIdx.x] = acc[c];
+                __syncthreads();
+                for (int off = kResidualRows / 2; off > 0; off >>= 1) {
+                    if (static_cast<int>(threadIdx.x) < off) {
+                        sh[threadIdx.x] += sh[threadIdx.x + off];
+                    }
+                    __syncthreads();
+                }
+                if (threadIdx.x == 0) {
+                    part[(kc * m + c0 + c) * n + i] = sh[0];
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
 __global__ void residual_finish_kernel(
     std::int64_t n, std::int64_t m, std::int64_t n_chunks, const double* __restrict__ part,
     const double* __restrict__ b, double* __restrict__ r) {
@@ -292,7 +373,9 @@ DenseLU<Real>::DenseLU(DenseLU&& other) noexcept
       mixed_requested_(other.mixed_requested_),
       mixed_active_(std::exchange(other.mixed_active_, false)),
       fallback_active_(std::exchange(other.fallback_active_, false)),
-      last_iters_(std::exchange(other.last_iters_, 0)) {}
+      last_iters_(std::exchange(other.last_iters_, 0)),
+      last_info_(std::exchange(other.last_info_, 0)),
+      info_synced_(std::exchange(other.info_synced_, true)) {}
 
 template <typename Real>
 DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
@@ -320,6 +403,8 @@ DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
         mixed_active_ = std::exchange(other.mixed_active_, false);
         fallback_active_ = std::exchange(other.fallback_active_, false);
         last_iters_ = std::exchange(other.last_iters_, 0);
+        last_info_ = std::exchange(other.last_info_, 0);
+        info_synced_ = std::exchange(other.info_synced_, true);
     }
     return *this;
 }
@@ -338,7 +423,10 @@ void DenseLU<Real>::release() noexcept {
 
 template <typename Real>
 void DenseLU<Real>::factorize(
-    tenuon::core::MatrixView<Real> matrix, const tenuon::core::Stream& stream) {
+    tenuon::core::MatrixView<Real> matrix,
+    const tenuon::core::Stream& stream,
+    bool check_singular,
+    bool sync_info) {
     tenuon::core::require_cuda_stream(stream, "DenseLU::factorize");
     if (matrix.layout != tenuon::core::Layout::ColMajor) {
         throw std::invalid_argument("DenseLU::factorize requires a ColMajor matrix");
@@ -350,9 +438,11 @@ void DenseLU<Real>::factorize(
     mixed_active_ = false;
     fallback_active_ = false;
     last_iters_ = 0;
+    last_info_ = 0;
+    info_synced_ = true;
     if constexpr (std::is_same_v<Real, double>) {
         if (mixed_requested_ && matrix.rows >= kMixedMinSize) {
-            factorize_mixed(matrix, stream);
+            factorize_mixed(matrix, stream, check_singular, sync_info);
             return;
         }
     }
@@ -372,7 +462,8 @@ void DenseLU<Real>::factorize(
 
     ipiv_.resize(static_cast<std::size_t>(n), stream);
     dev_workspace_.resize(d_bytes, stream);
-    dev_info_.resize(1U, stream);
+    // Slot 0 stores getrf info; slot 1 stores getrs info so solve() cannot clobber getrf info.
+    dev_info_.resize(2U, stream);
     host_workspace_.resize(h_bytes);
 
     check_cusolver(
@@ -383,17 +474,24 @@ void DenseLU<Real>::factorize(
             dev_info_.data()),
         "cusolverDnXgetrf");
 
-    int host_info = 0;
-    dev_info_.copy_to_host(&host_info, 1U, stream);
-    stream.synchronize();
-    if (host_info < 0) {
-        throw std::invalid_argument(
-            "DenseLU::factorize invalid cuSOLVER parameter at index " + std::to_string(-host_info));
-    }
-    if (host_info > 0) {
-        throw std::runtime_error(
-            "DenseLU::factorize singular matrix: zero pivot U(" +
-            std::to_string(host_info) + "," + std::to_string(host_info) + ")");
+    if (sync_info) {
+        int host_info = 0;
+        dev_info_.copy_to_host(&host_info, 1U, stream);
+        stream.synchronize();
+        last_info_ = host_info;
+        info_synced_ = true;
+        if (host_info < 0) {
+            throw std::invalid_argument(
+                "DenseLU::factorize invalid cuSOLVER parameter at index " + std::to_string(-host_info));
+        }
+        if (host_info > 0 && check_singular) {
+            throw std::runtime_error(
+                "DenseLU::factorize singular matrix: zero pivot U(" +
+                std::to_string(host_info) + "," + std::to_string(host_info) + ")");
+        }
+    } else {
+        last_info_ = 0;
+        info_synced_ = false;
     }
 
     lu_view_ = matrix;
@@ -402,8 +500,30 @@ void DenseLU<Real>::factorize(
 }
 
 template <typename Real>
+int DenseLU<Real>::sync_info(const tenuon::core::Stream& stream) const {
+    tenuon::core::require_cuda_stream(stream, "DenseLU::sync_info");
+    if (info_synced_ || dev_info_.size() == 0U) {
+        return last_info_;
+    }
+    int host_info = 0;
+    dev_info_.copy_to_host(&host_info, 1U, stream);
+    stream.synchronize();
+    last_info_ = host_info;
+    info_synced_ = true;
+    if constexpr (std::is_same_v<Real, double>) {
+        if (mixed_active_ && !fallback_active_ && host_info > 0) {
+            factorize_fallback(stream, /*check_singular=*/false);
+        }
+    }
+    return last_info_;
+}
+
+template <typename Real>
 void DenseLU<Real>::factorize_mixed(
-    tenuon::core::MatrixView<Real> matrix, const tenuon::core::Stream& stream) {
+    tenuon::core::MatrixView<Real> matrix,
+    const tenuon::core::Stream& stream,
+    bool check_singular,
+    bool sync_info) {
     if constexpr (std::is_same_v<Real, double>) {
         check_cusolver(cusolverDnSetStream(handle_, stream.native_handle()), "cusolverDnSetStream");
         const std::int64_t n = static_cast<std::int64_t>(matrix.rows);
@@ -414,19 +534,27 @@ void DenseLU<Real>::factorize_mixed(
                 ? (n + kNormChunkColumns - 1) / kNormChunkColumns
                 : kMaxNormChunks);
         const int chunk_cols = static_cast<int>((n + n_chunks - 1) / n_chunks);
+        const std::size_t partial_elems = static_cast<std::size_t>(n_chunks) * static_cast<std::size_t>(n);
 
         low_.resize(nn, stream);
-        work_.reserve(static_cast<std::size_t>(n_chunks) * static_cast<std::size_t>(n), stream);
-        norms_.resize(1U, stream);
+        work_.reserve(2U * partial_elems, stream);
+        norms_.resize(2U, stream);
         flag_.resize(1U, stream);
 
-        // float32 copy of A and the infinity norm of A (for the stopping test).
-        const dim3 grid(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(n_chunks));
-        convert_and_row_partial_kernel<<<grid, 256, 0, stream.native_handle()>>>(
-            n, matrix.ptr, lda, low_.data(), work_.data(), chunk_cols);
+        double* row_partial = work_.data();
+        double* col_partial = work_.data() + partial_elems;
+
+        // float32 copy of A plus ||A||_inf (norms_[0]) and ||A||_1 (norms_[1]).
+        const dim3 row_grid(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(n_chunks));
+        convert_and_row_partial_kernel<<<row_grid, 256, 0, stream.native_handle()>>>(
+            n, matrix.ptr, lda, low_.data(), row_partial, chunk_cols);
         TENUON_GPU_CHECK(cudaGetLastError());
-        finish_inf_norm_kernel<1024><<<1, 1024, 0, stream.native_handle()>>>(
-            n, work_.data(), n_chunks, norms_.data());
+        const dim3 col_grid(static_cast<unsigned>(n), static_cast<unsigned>(n_chunks));
+        col_partial_kernel<256><<<col_grid, 256, 0, stream.native_handle()>>>(
+            n, matrix.ptr, lda, col_partial, chunk_cols);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        finish_norms_kernel<1024><<<2, 1024, 0, stream.native_handle()>>>(
+            n, row_partial, col_partial, n_chunks, norms_.data());
         TENUON_GPU_CHECK(cudaGetLastError());
 
         std::size_t d_bytes = 0U;
@@ -437,7 +565,7 @@ void DenseLU<Real>::factorize_mixed(
             "cusolverDnXgetrf_bufferSize");
         ipiv_.resize(static_cast<std::size_t>(n), stream);
         dev_workspace_.resize(d_bytes, stream);
-        dev_info_.resize(1U, stream);
+        dev_info_.resize(2U, stream);
         host_workspace_.resize(h_bytes);
         check_cusolver(
             cusolverDnXgetrf(
@@ -446,31 +574,45 @@ void DenseLU<Real>::factorize_mixed(
                 h_bytes > 0U ? host_workspace_.data() : nullptr, h_bytes,
                 dev_info_.data()),
             "cusolverDnXgetrf");
+
+        lu_view_ = matrix;
+        n_ = matrix.rows;
+        mixed_active_ = true;
+
+        if (!sync_info) {
+            last_info_ = 0;
+            info_synced_ = false;
+            factorized_ = true;
+            return;
+        }
+
         int host_info = 0;
         dev_info_.copy_to_host(&host_info, 1U, stream);
         stream.synchronize();
+        last_info_ = host_info;
+        info_synced_ = true;
         if (host_info < 0) {
             throw std::invalid_argument(
                 "DenseLU::factorize invalid cuSOLVER parameter at index " + std::to_string(-host_info));
         }
-        lu_view_ = matrix;
-        n_ = matrix.rows;
-        mixed_active_ = true;
         if (host_info > 0) {
             // The float32 factor is singular (or the float32 copy overflowed).
-            // Use the float64 LU instead. It throws when A is singular.
-            factorize_fallback(stream);
+            // Use the float64 LU instead. It throws when A is singular and check_singular is true.
+            factorize_fallback(stream, check_singular);
         }
         factorized_ = true;
     } else {
         (void)matrix;
         (void)stream;
+        (void)check_singular;
+        (void)sync_info;
     }
 }
 
 template <typename Real>
-void DenseLU<Real>::factorize_fallback(const tenuon::core::Stream& stream) const {
+void DenseLU<Real>::factorize_fallback(const tenuon::core::Stream& stream, bool check_singular) const {
     if constexpr (std::is_same_v<Real, double>) {
+        check_cusolver(cusolverDnSetStream(handle_, stream.native_handle()), "cusolverDnSetStream");
         const std::int64_t n = static_cast<std::int64_t>(n_);
         const auto nn = static_cast<std::size_t>(n) * static_cast<std::size_t>(n);
         lu64_.resize(nn, stream);
@@ -494,10 +636,15 @@ void DenseLU<Real>::factorize_fallback(const tenuon::core::Stream& stream) const
                 const_cast<int*>(dev_info_.data())),
             "cusolverDnXgetrf");
         int host_info = 0;
-        TENUON_GPU_CHECK(cudaMemcpyAsync(
-            &host_info, dev_info_.data(), sizeof(int), cudaMemcpyDeviceToHost, stream.native_handle()));
+        dev_info_.copy_to_host(&host_info, 1U, stream);
         stream.synchronize();
-        if (host_info > 0) {
+        last_info_ = host_info;
+        info_synced_ = true;
+        if (host_info < 0) {
+            throw std::invalid_argument(
+                "DenseLU::factorize invalid cuSOLVER parameter at index " + std::to_string(-host_info));
+        }
+        if (host_info > 0 && check_singular) {
             throw std::runtime_error(
                 "DenseLU::factorize singular matrix: zero pivot U(" +
                 std::to_string(host_info) + "," + std::to_string(host_info) + ")");
@@ -505,26 +652,32 @@ void DenseLU<Real>::factorize_fallback(const tenuon::core::Stream& stream) const
         fallback_active_ = true;
     } else {
         (void)stream;
+        (void)check_singular;
     }
 }
 
 template <typename Real>
 void DenseLU<Real>::solve_mixed(
-    tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream) const {
+    tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream, bool trans) const {
     if constexpr (std::is_same_v<Real, double>) {
+        if (!info_synced_) {
+            (void)sync_info(stream);
+        }
         const std::int64_t n = static_cast<std::int64_t>(n_);
         const std::int64_t m = static_cast<std::int64_t>(rhs.cols);
         const std::int64_t ldx = static_cast<std::int64_t>(rhs.ld);
         const std::int64_t lda = static_cast<std::int64_t>(lu_view_.ld);
         const auto nm = static_cast<std::size_t>(n) * static_cast<std::size_t>(m);
         const cudaStream_t s = stream.native_handle();
+        const cublasOperation_t op = trans ? CUBLAS_OP_T : CUBLAS_OP_N;
+        int* solve_info = const_cast<int*>(dev_info_.data() + 1);
 
         if (fallback_active_) {
             last_iters_ = 0;
             check_cusolver(
                 cusolverDnXgetrs(
-                    handle_, params_, CUBLAS_OP_N, n, m, CUDA_R_64F, lu64_.data(), n,
-                    ipiv64_.data(), CUDA_R_64F, rhs.ptr, ldx, const_cast<int*>(dev_info_.data())),
+                    handle_, params_, op, n, m, CUDA_R_64F, lu64_.data(), n,
+                    ipiv64_.data(), CUDA_R_64F, rhs.ptr, ldx, solve_info),
                 "cusolverDnXgetrs");
             return;
         }
@@ -537,19 +690,22 @@ void DenseLU<Real>::solve_mixed(
         double* b_copy = work_.data();
         double* r = work_.data() + nm;
         double* part = work_.data() + 2U * nm;
-        const dim3 res_grid(static_cast<unsigned>((n + kResidualRows - 1) / kResidualRows),
-                            static_cast<unsigned>(n_chunks));
+        const dim3 res_grid = trans
+            ? dim3(static_cast<unsigned>(n), static_cast<unsigned>(n_chunks))
+            : dim3(static_cast<unsigned>((n + kResidualRows - 1) / kResidualRows),
+                   static_cast<unsigned>(n_chunks));
+        const double* norm_ptr = norms_.data() + (trans ? 1 : 0);
         const int grid = elementwise_grid(n * m);
 
         convert_matrix_kernel<double, double><<<grid, 256, 0, s>>>(n, m, rhs.ptr, ldx, b_copy, n);
         TENUON_GPU_CHECK(cudaGetLastError());
-        // x0 = LU32 \ float(b).
+        // x0 = op(LU32) \ float(b).
         convert_matrix_kernel<double, float><<<grid, 256, 0, s>>>(n, m, rhs.ptr, ldx, low_rhs_.data(), n);
         TENUON_GPU_CHECK(cudaGetLastError());
         check_cusolver(
             cusolverDnXgetrs(
-                handle_, params_, CUBLAS_OP_N, n, m, CUDA_R_32F, low_.data(), n,
-                ipiv_.data(), CUDA_R_32F, low_rhs_.data(), n, const_cast<int*>(dev_info_.data())),
+                handle_, params_, op, n, m, CUDA_R_32F, low_.data(), n,
+                ipiv_.data(), CUDA_R_32F, low_rhs_.data(), n, solve_info),
             "cusolverDnXgetrs");
         convert_matrix_kernel<float, double><<<grid, 256, 0, s>>>(n, m, low_rhs_.data(), n, rhs.ptr, ldx);
         TENUON_GPU_CHECK(cudaGetLastError());
@@ -559,14 +715,19 @@ void DenseLU<Real>::solve_mixed(
         bool converged = false;
         int iters = 0;
         for (int it = 0; it <= kMaxRefineIterations; ++it) {
-            // r = b - A x in float64.
-            residual_partial_kernel<<<res_grid, kResidualRows, 0, s>>>(
-                n, m, lu_view_.ptr, lda, rhs.ptr, ldx, part);
+            // r = b - op(A) x in float64.
+            if (trans) {
+                residual_partial_trans_kernel<<<res_grid, kResidualRows, 0, s>>>(
+                    n, m, lu_view_.ptr, lda, rhs.ptr, ldx, part);
+            } else {
+                residual_partial_kernel<<<res_grid, kResidualRows, 0, s>>>(
+                    n, m, lu_view_.ptr, lda, rhs.ptr, ldx, part);
+            }
             TENUON_GPU_CHECK(cudaGetLastError());
             residual_finish_kernel<<<grid, 256, 0, s>>>(n, m, n_chunks, part, b_copy, r);
             TENUON_GPU_CHECK(cudaGetLastError());
             refine_check_kernel<256><<<1, 256, 0, s>>>(
-                n, m, r, n, rhs.ptr, ldx, norms_.data(), scale, flag_.data());
+                n, m, r, n, rhs.ptr, ldx, norm_ptr, scale, flag_.data());
             TENUON_GPU_CHECK(cudaGetLastError());
             int host_flag = 0;
             TENUON_GPU_CHECK(cudaMemcpyAsync(&host_flag, flag_.data(), sizeof(int), cudaMemcpyDeviceToHost, s));
@@ -578,13 +739,13 @@ void DenseLU<Real>::solve_mixed(
             if (host_flag == 2 || it == kMaxRefineIterations) {
                 break;
             }
-            // x += double(LU32 \ float(r)).
+            // x += double(op(LU32) \ float(r)).
             convert_matrix_kernel<double, float><<<grid, 256, 0, s>>>(n, m, r, n, low_rhs_.data(), n);
             TENUON_GPU_CHECK(cudaGetLastError());
             check_cusolver(
                 cusolverDnXgetrs(
-                    handle_, params_, CUBLAS_OP_N, n, m, CUDA_R_32F, low_.data(), n,
-                    ipiv_.data(), CUDA_R_32F, low_rhs_.data(), n, const_cast<int*>(dev_info_.data())),
+                    handle_, params_, op, n, m, CUDA_R_32F, low_.data(), n,
+                    ipiv_.data(), CUDA_R_32F, low_rhs_.data(), n, solve_info),
                 "cusolverDnXgetrs");
             add_low_kernel<<<grid, 256, 0, s>>>(n, m, low_rhs_.data(), n, rhs.ptr, ldx);
             TENUON_GPU_CHECK(cudaGetLastError());
@@ -594,24 +755,25 @@ void DenseLU<Real>::solve_mixed(
         if (!converged) {
             // The refinement did not reach float64 accuracy: factorize A in
             // float64 and solve again from the saved right-hand side.
-            factorize_fallback(stream);
+            factorize_fallback(stream, /*check_singular=*/true);
             convert_matrix_kernel<double, double><<<grid, 256, 0, s>>>(n, m, b_copy, n, rhs.ptr, ldx);
             TENUON_GPU_CHECK(cudaGetLastError());
             check_cusolver(
                 cusolverDnXgetrs(
-                    handle_, params_, CUBLAS_OP_N, n, m, CUDA_R_64F, lu64_.data(), n,
-                    ipiv64_.data(), CUDA_R_64F, rhs.ptr, ldx, const_cast<int*>(dev_info_.data())),
+                    handle_, params_, op, n, m, CUDA_R_64F, lu64_.data(), n,
+                    ipiv64_.data(), CUDA_R_64F, rhs.ptr, ldx, solve_info),
                 "cusolverDnXgetrs");
         }
     } else {
         (void)rhs;
         (void)stream;
+        (void)trans;
     }
 }
 
 template <typename Real>
 void DenseLU<Real>::solve(
-    tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream) const {
+    tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream, bool trans) const {
     tenuon::core::require_cuda_stream(stream, "DenseLU::solve");
     if (!factorized_) {
         throw std::logic_error("DenseLU::solve called before factorize()");
@@ -625,20 +787,120 @@ void DenseLU<Real>::solve(
 
     check_cusolver(cusolverDnSetStream(handle_, stream.native_handle()), "cusolverDnSetStream");
     if (mixed_active_) {
-        solve_mixed(rhs, stream);
+        solve_mixed(rhs, stream, trans);
         return;
     }
     const cudaDataType dt = cuda_data_type<Real>();
+    const cublasOperation_t op = trans ? CUBLAS_OP_T : CUBLAS_OP_N;
     check_cusolver(
         cusolverDnXgetrs(
-            handle_, params_, CUBLAS_OP_N,
+            handle_, params_, op,
             static_cast<std::int64_t>(n_),
             static_cast<std::int64_t>(rhs.cols),
             dt, lu_view_.ptr, static_cast<std::int64_t>(lu_view_.ld),
             ipiv_.data(),
             dt, rhs.ptr, static_cast<std::int64_t>(rhs.ld),
-            const_cast<int*>(dev_info_.data())),
+            const_cast<int*>(dev_info_.data() + 1)),
         "cusolverDnXgetrs");
+}
+
+namespace {
+
+struct CusolverBatchContext {
+    cusolverDnHandle_t handle = nullptr;
+    cusolverDnParams_t params = nullptr;
+
+    CusolverBatchContext() {
+        check_cusolver(cusolverDnCreate(&handle), "cusolverDnCreate");
+        try {
+            check_cusolver(cusolverDnCreateParams(&params), "cusolverDnCreateParams");
+        } catch (...) {
+            (void)cusolverDnDestroy(handle);
+            handle = nullptr;
+            throw;
+        }
+    }
+
+    ~CusolverBatchContext() noexcept {
+        if (params != nullptr) {
+            (void)cusolverDnDestroyParams(params);
+        }
+        if (handle != nullptr) {
+            (void)cusolverDnDestroy(handle);
+        }
+    }
+
+    CusolverBatchContext(const CusolverBatchContext&) = delete;
+    CusolverBatchContext& operator=(const CusolverBatchContext&) = delete;
+};
+
+}  // namespace
+
+template <typename Real>
+void dense_lu_batch_solve(
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    tenuon::core::Index nrhs,
+    Real* matrices,
+    Real* rhs,
+    int* dev_info_out,
+    const tenuon::core::Stream& stream,
+    bool trans) {
+    tenuon::core::require_cuda_stream(stream, "dense_lu_batch_solve");
+    if (batch < 0 || n < 0 || nrhs < 0) {
+        throw std::invalid_argument("dense_lu_batch_solve dimensions must be non-negative");
+    }
+    if (batch == 0 || n == 0 || nrhs == 0) {
+        return;
+    }
+    if (matrices == nullptr || rhs == nullptr || dev_info_out == nullptr) {
+        throw std::invalid_argument("dense_lu_batch_solve received a null device pointer");
+    }
+
+    CusolverBatchContext ctx;
+    check_cusolver(cusolverDnSetStream(ctx.handle, stream.native_handle()), "cusolverDnSetStream");
+
+    const std::int64_t n64 = static_cast<std::int64_t>(n);
+    const std::int64_t nrhs64 = static_cast<std::int64_t>(nrhs);
+    const std::size_t mat_stride = static_cast<std::size_t>(n) * static_cast<std::size_t>(n);
+    const std::size_t rhs_stride = static_cast<std::size_t>(n) * static_cast<std::size_t>(nrhs);
+    const cudaDataType dt = cuda_data_type<Real>();
+    const cublasOperation_t op = trans ? CUBLAS_OP_T : CUBLAS_OP_N;
+
+    std::size_t d_bytes = 0U;
+    std::size_t h_bytes = 0U;
+    check_cusolver(
+        cusolverDnXgetrf_bufferSize(
+            ctx.handle, ctx.params, n64, n64, dt, matrices, n64, dt, &d_bytes, &h_bytes),
+        "cusolverDnXgetrf_bufferSize");
+
+    tenuon::core::DeviceBuffer<std::int64_t> ipiv(
+        static_cast<std::size_t>(n), stream, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<std::uint8_t> dev_workspace(
+        d_bytes, stream, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<int> dev_solve_info(
+        1U, stream, tenuon::core::Backend::Cuda);
+    std::vector<std::uint8_t> host_workspace(h_bytes);
+    void* host_ptr = h_bytes > 0U ? host_workspace.data() : nullptr;
+
+    for (tenuon::core::Index k = 0; k < batch; ++k) {
+        Real* a_k = matrices + static_cast<std::size_t>(k) * mat_stride;
+        Real* b_k = rhs + static_cast<std::size_t>(k) * rhs_stride;
+        check_cusolver(
+            cusolverDnXgetrf(
+                ctx.handle, ctx.params, n64, n64, dt, a_k, n64, ipiv.data(), dt,
+                dev_workspace.data(), d_bytes, host_ptr, h_bytes, dev_info_out + k),
+            "cusolverDnXgetrf");
+        check_cusolver(
+            cusolverDnXgetrs(
+                ctx.handle, ctx.params, op, n64, nrhs64, dt, a_k, n64,
+                ipiv.data(), dt, b_k, n64, dev_solve_info.data()),
+            "cusolverDnXgetrs");
+    }
+
+    dev_solve_info.clear_and_free(stream);
+    dev_workspace.clear_and_free(stream);
+    ipiv.clear_and_free(stream);
 }
 
 #elif defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
@@ -678,7 +940,9 @@ DenseLU<Real>::DenseLU(DenseLU&& other) noexcept
       dev_info_(std::move(other.dev_info_)),
       host_workspace_(std::move(other.host_workspace_)),
       n_(std::exchange(other.n_, 0)),
-      factorized_(std::exchange(other.factorized_, false)) {}
+      factorized_(std::exchange(other.factorized_, false)),
+      last_info_(std::exchange(other.last_info_, 0)),
+      info_synced_(std::exchange(other.info_synced_, true)) {}
 
 template <typename Real>
 DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
@@ -693,6 +957,8 @@ DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
         host_workspace_ = std::move(other.host_workspace_);
         n_ = std::exchange(other.n_, 0);
         factorized_ = std::exchange(other.factorized_, false);
+        last_info_ = std::exchange(other.last_info_, 0);
+        info_synced_ = std::exchange(other.info_synced_, true);
     }
     return *this;
 }
@@ -707,7 +973,10 @@ void DenseLU<Real>::release() noexcept {
 
 template <typename Real>
 void DenseLU<Real>::factorize(
-    tenuon::core::MatrixView<Real> matrix, const tenuon::core::Stream& stream) {
+    tenuon::core::MatrixView<Real> matrix,
+    const tenuon::core::Stream& stream,
+    bool check_singular,
+    bool sync_info) {
     tenuon::core::require_rocm_stream(stream, "DenseLU::factorize");
     if (matrix.layout != tenuon::core::Layout::ColMajor) {
         throw std::invalid_argument("DenseLU::factorize requires a ColMajor matrix");
@@ -716,6 +985,8 @@ void DenseLU<Real>::factorize(
         throw std::invalid_argument("DenseLU::factorize requires a non-empty square matrix");
     }
     factorized_ = false;
+    last_info_ = 0;
+    info_synced_ = true;
     check_rocblas(rocblas_set_stream(handle_, stream.native_handle()), "rocblas_set_stream");
 
     const rocblas_int n = static_cast<rocblas_int>(matrix.rows);
@@ -733,17 +1004,24 @@ void DenseLU<Real>::factorize(
             "rocsolver_dgetrf");
     }
 
-    int host_info = 0;
-    dev_info_.copy_to_host(&host_info, 1U, stream);
-    stream.synchronize();
-    if (host_info < 0) {
-        throw std::invalid_argument(
-            "DenseLU::factorize invalid rocSOLVER parameter at index " + std::to_string(-host_info));
-    }
-    if (host_info > 0) {
-        throw std::runtime_error(
-            "DenseLU::factorize singular matrix: zero pivot U(" +
-            std::to_string(host_info) + "," + std::to_string(host_info) + ")");
+    if (sync_info) {
+        int host_info = 0;
+        dev_info_.copy_to_host(&host_info, 1U, stream);
+        stream.synchronize();
+        last_info_ = host_info;
+        info_synced_ = true;
+        if (host_info < 0) {
+            throw std::invalid_argument(
+                "DenseLU::factorize invalid rocSOLVER parameter at index " + std::to_string(-host_info));
+        }
+        if (host_info > 0 && check_singular) {
+            throw std::runtime_error(
+                "DenseLU::factorize singular matrix: zero pivot U(" +
+                std::to_string(host_info) + "," + std::to_string(host_info) + ")");
+        }
+    } else {
+        last_info_ = 0;
+        info_synced_ = false;
     }
 
     lu_view_ = matrix;
@@ -752,8 +1030,22 @@ void DenseLU<Real>::factorize(
 }
 
 template <typename Real>
+int DenseLU<Real>::sync_info(const tenuon::core::Stream& stream) const {
+    tenuon::core::require_rocm_stream(stream, "DenseLU::sync_info");
+    if (info_synced_ || dev_info_.size() == 0U) {
+        return last_info_;
+    }
+    int host_info = 0;
+    dev_info_.copy_to_host(&host_info, 1U, stream);
+    stream.synchronize();
+    last_info_ = host_info;
+    info_synced_ = true;
+    return last_info_;
+}
+
+template <typename Real>
 void DenseLU<Real>::solve(
-    tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream) const {
+    tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream, bool trans) const {
     tenuon::core::require_rocm_stream(stream, "DenseLU::solve");
     if (!factorized_) {
         throw std::logic_error("DenseLU::solve called before factorize()");
@@ -766,6 +1058,7 @@ void DenseLU<Real>::solve(
     }
     check_rocblas(rocblas_set_stream(handle_, stream.native_handle()), "rocblas_set_stream");
 
+    const rocblas_operation op = trans ? rocblas_operation_transpose : rocblas_operation_none;
     const rocblas_int n = static_cast<rocblas_int>(n_);
     const rocblas_int nrhs = static_cast<rocblas_int>(rhs.cols);
     const rocblas_int lda = static_cast<rocblas_int>(lu_view_.ld);
@@ -774,16 +1067,93 @@ void DenseLU<Real>::solve(
     if constexpr (std::is_same_v<Real, float>) {
         check_rocblas(
             rocsolver_sgetrs(
-                handle_, rocblas_operation_none, n, nrhs,
+                handle_, op, n, nrhs,
                 lu_view_.ptr, lda, ipiv_.data(), rhs.ptr, ldb),
             "rocsolver_sgetrs");
     } else {
         check_rocblas(
             rocsolver_dgetrs(
-                handle_, rocblas_operation_none, n, nrhs,
+                handle_, op, n, nrhs,
                 lu_view_.ptr, lda, ipiv_.data(), rhs.ptr, ldb),
             "rocsolver_dgetrs");
     }
+}
+
+namespace {
+
+struct RocblasBatchContext {
+    rocblas_handle handle = nullptr;
+
+    RocblasBatchContext() {
+        check_rocblas(rocblas_create_handle(&handle), "rocblas_create_handle");
+    }
+
+    ~RocblasBatchContext() noexcept {
+        if (handle != nullptr) {
+            (void)rocblas_destroy_handle(handle);
+        }
+    }
+
+    RocblasBatchContext(const RocblasBatchContext&) = delete;
+    RocblasBatchContext& operator=(const RocblasBatchContext&) = delete;
+};
+
+}  // namespace
+
+template <typename Real>
+void dense_lu_batch_solve(
+    tenuon::core::Index batch,
+    tenuon::core::Index n,
+    tenuon::core::Index nrhs,
+    Real* matrices,
+    Real* rhs,
+    int* dev_info_out,
+    const tenuon::core::Stream& stream,
+    bool trans) {
+    tenuon::core::require_rocm_stream(stream, "dense_lu_batch_solve");
+    if (batch < 0 || n < 0 || nrhs < 0) {
+        throw std::invalid_argument("dense_lu_batch_solve dimensions must be non-negative");
+    }
+    if (batch == 0 || n == 0 || nrhs == 0) {
+        return;
+    }
+    if (matrices == nullptr || rhs == nullptr || dev_info_out == nullptr) {
+        throw std::invalid_argument("dense_lu_batch_solve received a null device pointer");
+    }
+
+    RocblasBatchContext ctx;
+    check_rocblas(rocblas_set_stream(ctx.handle, stream.native_handle()), "rocblas_set_stream");
+
+    const rocblas_operation op = trans ? rocblas_operation_transpose : rocblas_operation_none;
+    const rocblas_int n_r = static_cast<rocblas_int>(n);
+    const rocblas_int nrhs_r = static_cast<rocblas_int>(nrhs);
+    const std::size_t mat_stride = static_cast<std::size_t>(n) * static_cast<std::size_t>(n);
+    const std::size_t rhs_stride = static_cast<std::size_t>(n) * static_cast<std::size_t>(nrhs);
+
+    tenuon::core::DeviceBuffer<rocblas_int> ipiv(
+        static_cast<std::size_t>(n), stream, tenuon::core::Backend::Rocm);
+
+    for (tenuon::core::Index k = 0; k < batch; ++k) {
+        Real* a_k = matrices + static_cast<std::size_t>(k) * mat_stride;
+        Real* b_k = rhs + static_cast<std::size_t>(k) * rhs_stride;
+        if constexpr (std::is_same_v<Real, float>) {
+            check_rocblas(
+                rocsolver_sgetrf(ctx.handle, n_r, n_r, a_k, n_r, ipiv.data(), dev_info_out + k),
+                "rocsolver_sgetrf");
+            check_rocblas(
+                rocsolver_sgetrs(ctx.handle, op, n_r, nrhs_r, a_k, n_r, ipiv.data(), b_k, n_r),
+                "rocsolver_sgetrs");
+        } else {
+            check_rocblas(
+                rocsolver_dgetrf(ctx.handle, n_r, n_r, a_k, n_r, ipiv.data(), dev_info_out + k),
+                "rocsolver_dgetrf");
+            check_rocblas(
+                rocsolver_dgetrs(ctx.handle, op, n_r, nrhs_r, a_k, n_r, ipiv.data(), b_k, n_r),
+                "rocsolver_dgetrs");
+        }
+    }
+
+    ipiv.clear_and_free(stream);
 }
 
 #else
@@ -805,21 +1175,53 @@ void DenseLU<Real>::release() noexcept {}
 
 template <typename Real>
 void DenseLU<Real>::factorize(
-    tenuon::core::MatrixView<Real> /*matrix*/, const tenuon::core::Stream& /*stream*/) {
+    tenuon::core::MatrixView<Real> /*matrix*/,
+    const tenuon::core::Stream& /*stream*/,
+    bool /*check_singular*/,
+    bool /*sync_info*/) {
+    throw std::runtime_error(
+        "DenseLU requires TENUON_ENABLE_CUSOLVER=ON with CUDA or TENUON_ENABLE_ROCSOLVER=ON with ROCm");
+}
+
+template <typename Real>
+int DenseLU<Real>::sync_info(const tenuon::core::Stream& /*stream*/) const {
     throw std::runtime_error(
         "DenseLU requires TENUON_ENABLE_CUSOLVER=ON with CUDA or TENUON_ENABLE_ROCSOLVER=ON with ROCm");
 }
 
 template <typename Real>
 void DenseLU<Real>::solve(
-    tenuon::core::MatrixView<Real> /*rhs*/, const tenuon::core::Stream& /*stream*/) const {
+    tenuon::core::MatrixView<Real> /*rhs*/,
+    const tenuon::core::Stream& /*stream*/,
+    bool /*trans*/) const {
     throw std::runtime_error(
         "DenseLU requires TENUON_ENABLE_CUSOLVER=ON with CUDA or TENUON_ENABLE_ROCSOLVER=ON with ROCm");
+}
+
+template <typename Real>
+void dense_lu_batch_solve(
+    tenuon::core::Index /*batch*/,
+    tenuon::core::Index /*n*/,
+    tenuon::core::Index /*nrhs*/,
+    Real* /*matrices*/,
+    Real* /*rhs*/,
+    int* /*dev_info_out*/,
+    const tenuon::core::Stream& /*stream*/,
+    bool /*trans*/) {
+    throw std::runtime_error(
+        "dense_lu_batch_solve requires TENUON_ENABLE_CUSOLVER=ON with CUDA or TENUON_ENABLE_ROCSOLVER=ON with ROCm");
 }
 
 #endif
 
 template class DenseLU<float>;
 template class DenseLU<double>;
+
+template void dense_lu_batch_solve<float>(
+    tenuon::core::Index, tenuon::core::Index, tenuon::core::Index,
+    float*, float*, int*, const tenuon::core::Stream&, bool);
+template void dense_lu_batch_solve<double>(
+    tenuon::core::Index, tenuon::core::Index, tenuon::core::Index,
+    double*, double*, int*, const tenuon::core::Stream&, bool);
 
 }  // namespace tenuon::ops

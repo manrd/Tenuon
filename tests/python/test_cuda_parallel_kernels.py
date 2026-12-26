@@ -13,11 +13,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+import tenuon
 from tenuon import ops
 
 torch = pytest.importorskip("torch")
-if not torch.cuda.is_available():  # pragma: no cover - depends on the host
-    pytest.skip("CUDA device is not available", allow_module_level=True)
+if not tenuon.cuda_compiled() or not torch.cuda.is_available():  # pragma: no cover - depends on the host
+    pytest.skip("CUDA backend or device is not available", allow_module_level=True)
 
 TOL = {"float64": 1.0e-12, "float32": 1.0e-5}
 
@@ -309,6 +310,115 @@ def test_dense_lu_default_mode_unchanged():
     # The default mode factorizes in place, so the matrix now holds the LU factors.
     assert not np.array_equal(ag.cpu().numpy(), a)
     assert lu.last_refinement_iterations == 0
+    assert lu.last_info == 0
+    assert not lu.is_singular
+
+
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_dense_lu_transpose_solve_direct(dtype):
+    n = 64
+    rng = np.random.default_rng(17)
+    a = rng.standard_normal((n, n)) + 4.0 * np.eye(n)
+    b = rng.standard_normal((n, 3))
+    np_dt = np.float64 if dtype == "float64" else np.float32
+    a_dt = a.astype(np_dt)
+    b_dt = b.astype(np_dt)
+    ag = torch.from_numpy(np.asfortranarray(a_dt)).cuda().t().contiguous().t()
+    bg = torch.from_numpy(np.asfortranarray(b_dt)).cuda().t().contiguous().t()
+    lu = ops.DenseLU(dtype)
+    lu.factorize(ag)
+    lu.solve(bg, trans=True)
+    x = bg.cpu().numpy()
+    x_ref = np.linalg.solve(a_dt.T, b_dt)
+    tol = 1.0e-12 if dtype == "float64" else 1.0e-5
+    assert np.max(np.abs(x - x_ref)) / np.max(np.abs(x_ref)) <= tol
+
+
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+def test_dense_lu_transpose_solve_mixed_precision():
+    n = 300
+    rng = np.random.default_rng(19)
+    a = rng.standard_normal((n, n)) / np.sqrt(n) + 4.0 * np.eye(n)
+    b = rng.standard_normal((n, 4))
+    ag = torch.from_numpy(np.asfortranarray(a)).cuda().t().contiguous().t()
+    bg = torch.from_numpy(np.asfortranarray(b)).cuda().t().contiguous().t()
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    lu.factorize(ag)
+    lu.solve(bg, trans=True)
+    x = bg.cpu().numpy()
+    x_ref = np.linalg.solve(a.T, b)
+    assert np.array_equal(ag.cpu().numpy(), a)
+    assert np.max(np.abs(x - x_ref)) / np.max(np.abs(x_ref)) <= 1.0e-13
+    assert not lu.refinement_fallback
+    assert 1 <= lu.last_refinement_iterations <= 10
+
+
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+def test_dense_lu_non_throwing_and_async_info():
+    n = 32
+    rng = np.random.default_rng(23)
+    a_ok = rng.standard_normal((n, n)) + 5.0 * np.eye(n)
+    a_bad = a_ok.copy()
+    a_bad[:, 7] = a_bad[:, 2]
+
+    # Non-throwing check on singular matrix.
+    ag_bad = torch.from_numpy(np.asfortranarray(a_bad)).cuda().t().contiguous().t()
+    lu_bad = ops.DenseLU("float64")
+    lu_bad.factorize(ag_bad, check_singular=False)
+    assert lu_bad.is_singular
+    assert lu_bad.last_info > 0
+
+    # Deferred sync_info on nonsingular matrix.
+    ag_ok = torch.from_numpy(np.asfortranarray(a_ok)).cuda().t().contiguous().t()
+    lu_ok = ops.DenseLU("float64")
+    lu_ok.factorize(ag_ok, check_singular=False, sync_info=False)
+    assert lu_ok.sync_info() == 0
+    assert lu_ok.last_info == 0
+    assert not lu_ok.is_singular
+
+    # Deferred sync_info on singular matrix.
+    ag_bad2 = torch.from_numpy(np.asfortranarray(a_bad)).cuda().t().contiguous().t()
+    lu_bad2 = ops.DenseLU("float64")
+    lu_bad2.factorize(ag_bad2, check_singular=False, sync_info=False)
+    info = lu_bad2.sync_info()
+    assert info > 0
+    assert lu_bad2.last_info == info
+    assert lu_bad2.is_singular
+
+
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.parametrize("trans", [False, True])
+def test_dense_lu_batch_solve(trans):
+    batch, n, nrhs = 8, 64, 3
+    bad_idx = 5
+    rng = np.random.default_rng(31 + int(trans))
+    mats = np.empty((batch, n, n), dtype=np.float64)
+    rhs = np.empty((batch, n, nrhs), dtype=np.float64)
+    for k in range(batch):
+        a = rng.standard_normal((n, n)) + 5.0 * np.eye(n)
+        if k == bad_idx:
+            a[:, 10] = a[:, 3]
+        mats[k] = a
+        rhs[k] = rng.standard_normal((n, nrhs))
+
+    # Build (K, N, N) and (K, N, M) GPU tensors with ColMajor per slice.
+    mats_g = torch.from_numpy(np.ascontiguousarray(np.swapaxes(mats, 1, 2))).cuda().transpose(1, 2)
+    rhs_g = torch.from_numpy(np.ascontiguousarray(np.swapaxes(rhs, 1, 2))).cuda().transpose(1, 2)
+    x_g, info_g = ops.dense_lu_batch_solve(mats_g, rhs_g, trans=trans)
+    info = info_g.cpu().numpy()
+    x_all = x_g.cpu().numpy()
+
+    assert info.shape == (batch,)
+    assert info.dtype == np.int32
+    assert info[bad_idx] > 0
+    for k in range(batch):
+        if k == bad_idx:
+            continue
+        assert info[k] == 0
+        op_a = mats[k].T if trans else mats[k]
+        x_ref = np.linalg.solve(op_a, rhs[k])
+        assert np.max(np.abs(x_all[k] - x_ref)) / np.max(np.abs(x_ref)) <= 1.0e-12
 
 
 @pytest.mark.parametrize("m,n_cols", [(1, 1), (33, 6), (200, 9)])

@@ -50,7 +50,11 @@ struct PyDenseLU {
         }
     }
 
-    void factorize(const nb::ndarray<>& mat, const tenuon::core::Stream* stream_ptr) {
+    void factorize(
+        const nb::ndarray<>& mat,
+        const tenuon::core::Stream* stream_ptr,
+        bool check_singular = true,
+        bool sync_info = true) {
         const auto layout = require_2d_contiguous_layout(mat, "matrix");
         const auto rows = tenuon::core::checked_index(mat.shape(0), "matrix.rows");
         const auto cols = tenuon::core::checked_index(mat.shape(1), "matrix.cols");
@@ -71,7 +75,8 @@ struct PyDenseLU {
             auto view = tenuon::core::MatrixView<double>::make(
                 static_cast<double*>(mat.data()), rows, cols, eff_layout);
             nb::gil_scoped_release release;
-            std::get<tenuon::ops::DenseLU<double>>(solver).factorize(view, st);
+            std::get<tenuon::ops::DenseLU<double>>(solver).factorize(
+                view, st, check_singular, sync_info);
         } else {
             if (!is_float32(mat.dtype())) {
                 throw nb::value_error("DenseLU(float32) requires a float32 matrix");
@@ -79,11 +84,24 @@ struct PyDenseLU {
             auto view = tenuon::core::MatrixView<float>::make(
                 static_cast<float*>(mat.data()), rows, cols, eff_layout);
             nb::gil_scoped_release release;
-            std::get<tenuon::ops::DenseLU<float>>(solver).factorize(view, st);
+            std::get<tenuon::ops::DenseLU<float>>(solver).factorize(
+                view, st, check_singular, sync_info);
         }
     }
 
-    void solve(const nb::ndarray<>& rhs, const tenuon::core::Stream* stream_ptr) const {
+    int sync_info(const tenuon::core::Stream* stream_ptr) const {
+        const auto backend = tenuon::core::has_rocm_backend()
+            ? tenuon::core::Backend::Rocm
+            : tenuon::core::Backend::Cuda;
+        const auto& st = resolve_gpu_stream_for_py(stream_ptr, backend, "DenseLU.sync_info");
+        nb::gil_scoped_release release;
+        return std::visit([&st](const auto& s) { return s.sync_info(st); }, solver);
+    }
+
+    void solve(
+        const nb::ndarray<>& rhs,
+        const tenuon::core::Stream* stream_ptr,
+        bool trans = false) const {
         const auto layout = require_2d_contiguous_layout(rhs, "rhs");
         const auto rows = tenuon::core::checked_index(rhs.shape(0), "rhs.rows");
         const auto cols = tenuon::core::checked_index(rhs.shape(1), "rhs.cols");
@@ -104,7 +122,7 @@ struct PyDenseLU {
             auto view = tenuon::core::MatrixView<double>::make(
                 static_cast<double*>(rhs.data()), rows, cols, eff_layout);
             nb::gil_scoped_release release;
-            std::get<tenuon::ops::DenseLU<double>>(solver).solve(view, st);
+            std::get<tenuon::ops::DenseLU<double>>(solver).solve(view, st, trans);
         } else {
             if (!is_float32(rhs.dtype())) {
                 throw nb::value_error("DenseLU(float32) requires a float32 rhs");
@@ -112,7 +130,7 @@ struct PyDenseLU {
             auto view = tenuon::core::MatrixView<float>::make(
                 static_cast<float*>(rhs.data()), rows, cols, eff_layout);
             nb::gil_scoped_release release;
-            std::get<tenuon::ops::DenseLU<float>>(solver).solve(view, st);
+            std::get<tenuon::ops::DenseLU<float>>(solver).solve(view, st, trans);
         }
     }
 };
@@ -256,17 +274,46 @@ void bind_laplace(nb::module_& m) {
         .def_prop_ro("dtype", [](const PyPolygon3DGeom&) { return std::string("float64"); })
         .def_prop_ro("backend", [](const PyPolygon3DGeom& g) { return backend_name(g.backend); });
 
-    nb::class_<PyDenseLU>(m, "DenseLU")
+    nb::class_<PyDenseLU>(
+        m,
+        "DenseLU",
+        "GPU-resident dense LU factorization and multi-RHS solve via cuSOLVER or rocSOLVER.\n\n"
+        "When ``mixed_precision=True`` with ``dtype='float64'`` on cuSOLVER, matrices with\n"
+        "``N >= 256`` are factorized using a float32 copy without overwriting the input\n"
+        "matrix. The input matrix must stay unchanged until the last ``solve()`` call.\n"
+        "Matrices with ``N < 256`` use the direct float64 LU factorization.")
         .def(nb::init<const std::string&, bool>(), nb::arg("dtype") = "float64",
              nb::kw_only(), nb::arg("mixed_precision") = false)
-        .def("factorize", &PyDenseLU::factorize, nb::arg("matrix"), nb::arg("stream") = nullptr)
-        .def("solve", &PyDenseLU::solve, nb::arg("rhs"), nb::arg("stream") = nullptr)
+        .def("factorize", &PyDenseLU::factorize,
+             nb::arg("matrix"),
+             nb::arg("stream") = nullptr,
+             nb::arg("check_singular") = true,
+             nb::arg("sync_info") = true,
+             "Factorize a square ColMajor GPU matrix in place.\n\n"
+             "Set ``check_singular=False`` to suppress exceptions on zero pivots and inspect\n"
+             "``last_info`` / ``is_singular``. Set ``sync_info=False`` to skip host\n"
+             "synchronization; call ``sync_info()`` later to read the status code.")
+        .def("solve", &PyDenseLU::solve,
+             nb::arg("rhs"),
+             nb::arg("stream") = nullptr,
+             nb::arg("trans") = false,
+             "Solve ``op(A) * X = B`` in place for a ColMajor GPU ``rhs`` array.\n\n"
+             "Uses ``op(A) = A`` when ``trans=False`` and ``op(A) = A.T`` when ``trans=True``.")
+        .def("sync_info", &PyDenseLU::sync_info,
+             nb::arg("stream") = nullptr,
+             "Synchronize the factorization status code from device and return it.")
         .def_prop_ro("dtype", [](const PyDenseLU& d) { return d.dtype_name; })
         .def_prop_ro("size", [](const PyDenseLU& d) {
             return std::visit([](const auto& s) { return s.size(); }, d.solver);
         })
         .def_prop_ro("is_factorized", [](const PyDenseLU& d) {
             return std::visit([](const auto& s) { return s.is_factorized(); }, d.solver);
+        })
+        .def_prop_ro("last_info", [](const PyDenseLU& d) {
+            return std::visit([](const auto& s) { return s.last_info(); }, d.solver);
+        })
+        .def_prop_ro("is_singular", [](const PyDenseLU& d) {
+            return std::visit([](const auto& s) { return s.is_singular(); }, d.solver);
         })
         .def_prop_ro("mixed_precision", [](const PyDenseLU& d) {
             return std::visit([](const auto& s) { return s.mixed_precision(); }, d.solver);
@@ -277,6 +324,103 @@ void bind_laplace(nb::module_& m) {
         .def_prop_ro("refinement_fallback", [](const PyDenseLU& d) {
             return std::visit([](const auto& s) { return s.refinement_fallback(); }, d.solver);
         });
+
+    m.def(
+        "dense_lu_batch_solve_into",
+        [](const nb::ndarray<>& matrices,
+           const nb::ndarray<>& rhs,
+           const nb::ndarray<>& info_out,
+           const tenuon::core::Stream* stream_ptr,
+           bool trans) {
+            if (!matrices.is_valid() || matrices.ndim() != 3U) {
+                throw nb::value_error("matrices must be a 3D array with shape (K, N, N)");
+            }
+            if (!rhs.is_valid() || rhs.ndim() != 3U) {
+                throw nb::value_error("rhs must be a 3D array with shape (K, N, M)");
+            }
+            require_c_contiguous(info_out, "info_out");
+            if (info_out.ndim() != 1U) {
+                throw nb::value_error("info_out must be a 1D int32 array with shape (K,)");
+            }
+            if (!is_int32(info_out.dtype())) {
+                throw nb::value_error("info_out must have dtype int32");
+            }
+            const std::size_t k_u = matrices.shape(0);
+            const std::size_t n_u = matrices.shape(1);
+            const std::size_t cols_u = matrices.shape(2);
+            if (n_u != cols_u) {
+                throw nb::value_error("matrices slices must be square with shape (K, N, N)");
+            }
+            const std::size_t m_u = rhs.shape(2);
+            if (rhs.shape(0) != k_u || rhs.shape(1) != n_u) {
+                throw nb::value_error("rhs must have shape (K, N, M) matching matrices");
+            }
+            if (info_out.shape(0) != k_u) {
+                throw nb::value_error("info_out length must match batch dimension K");
+            }
+            if (k_u > 0U && n_u > 0U) {
+                const auto nn = static_cast<std::int64_t>(n_u * n_u);
+                const auto n_i = static_cast<std::int64_t>(n_u);
+                if (k_u > 1U && matrices.stride(0) != nn) {
+                    throw nb::value_error("matrices must have batch stride N * N");
+                }
+                if (n_u > 1U && (matrices.stride(1) != 1 || matrices.stride(2) != n_i)) {
+                    throw nb::value_error("Each slice of matrices must be ColMajor (stride (1, N))");
+                }
+                if (m_u > 0U) {
+                    const auto nm = static_cast<std::int64_t>(n_u * m_u);
+                    if (k_u > 1U && rhs.stride(0) != nm) {
+                        throw nb::value_error("rhs must have batch stride N * M");
+                    }
+                    if (n_u > 1U && rhs.stride(1) != 1) {
+                        throw nb::value_error("Each slice of rhs must be ColMajor (row stride 1)");
+                    }
+                    if (m_u > 1U && rhs.stride(2) != n_i) {
+                        throw nb::value_error("Each slice of rhs must be ColMajor (column stride N)");
+                    }
+                }
+            }
+            const auto backend = backend_from_dlpack(matrices, "matrices");
+            if (!tenuon::core::is_gpu_backend(backend)) {
+                throw nb::value_error("dense_lu_batch_solve requires GPU arrays (CUDA or ROCm)");
+            }
+            if (backend_from_dlpack(rhs, "rhs") != backend ||
+                backend_from_dlpack(info_out, "info_out") != backend) {
+                throw nb::value_error("matrices, rhs, and info_out must reside on the same backend");
+            }
+            if (matrices.dtype() != rhs.dtype()) {
+                throw nb::value_error("matrices and rhs must have the same dtype");
+            }
+            const auto k = tenuon::core::checked_index(k_u, "batch");
+            const auto n = tenuon::core::checked_index(n_u, "n");
+            const auto m = tenuon::core::checked_index(m_u, "nrhs");
+            const auto& st = resolve_gpu_stream_for_py(
+                stream_ptr, backend, "dense_lu_batch_solve");
+            int* info_ptr = static_cast<int*>(info_out.data());
+
+            if (is_float64(matrices.dtype())) {
+                nb::gil_scoped_release release;
+                tenuon::ops::dense_lu_batch_solve<double>(
+                    k, n, m,
+                    static_cast<double*>(matrices.data()),
+                    static_cast<double*>(rhs.data()),
+                    info_ptr, st, trans);
+            } else if (is_float32(matrices.dtype())) {
+                nb::gil_scoped_release release;
+                tenuon::ops::dense_lu_batch_solve<float>(
+                    k, n, m,
+                    static_cast<float*>(matrices.data()),
+                    static_cast<float*>(rhs.data()),
+                    info_ptr, st, trans);
+            } else {
+                throw nb::value_error("dense_lu_batch_solve requires float64 or float32 arrays");
+            }
+        },
+        nb::arg("matrices"),
+        nb::arg("rhs"),
+        nb::arg("info_out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("trans") = false);
 
     m.def(
         "precompute_polygons_3d_corners",
