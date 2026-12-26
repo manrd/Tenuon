@@ -563,6 +563,13 @@ void launch_laplace_line_singularity_eval_cpu(
     Real* out,
     int num_threads = 0);
 
+#if TENUON_ROCM_ENABLED
+/// Load the GPU code objects of all operator kernels on stream and wait for them.
+/// The HIP runtime loads a code object at the first launch of one of its kernels. One call
+/// (for example at module import) moves that cost out of the first operator calls.
+void gpu_preload(const tenuon::core::Stream& stream);
+#endif
+
 #if TENUON_GPU_ENABLED
 // ---------------------------------------------------------------------------
 // Biot-Savart and vec_ops CUDA entry points

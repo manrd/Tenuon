@@ -22,6 +22,7 @@
 #include "tenuon/core/gpu_pool.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon_build_info.hpp"
+#include "tenuon/ops/dispatch.hpp"
 
 namespace nb = nanobind;
 
@@ -303,6 +304,13 @@ void bind_core(nb::module_& m) {
         return TENUON_ROCM_ENABLED != 0;
     }, "Return True if Tenuon was compiled with ROCm/HIP support.");
 
+    m.def("_gpu_preload", []() {
+#if TENUON_ROCM_ENABLED
+              nb::gil_scoped_release release;
+              tenuon::ops::gpu_preload(tenuon::core::Stream::thread_blocking_rocm());
+#endif
+          },
+          "Load the code objects of all ROCm kernels (one-time cost of the first launches).");
     m.def("gpu_allocator", []() -> std::string { return tenuon::core::gpu_allocator_name(); },
           "Return the GPU allocator of DeviceBuffer and scratch memory: 'pool' or 'async'.");
     m.def("gpu_pool_stats", []() {

@@ -304,7 +304,9 @@ if(TENUON_ROCM_ACTIVE)
     tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_matrix_layout.cu")
     tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/dispatch_cuda_line_singularity.cu")
     tenuon_configure_cu_source("${TENUON_DENSE_LU_SRC}")
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/src/ops/gpu_preload.cu")
     add_library(tenuon_ops_rocm STATIC
+        src/ops/gpu_preload.cu
         src/ops/dispatch_cuda_biot_savart_segment_eval.cu
         src/ops/dispatch_cuda_biot_savart_segment_matrix.cu
         src/ops/dispatch_cuda_biot_savart_ray_eval.cu
