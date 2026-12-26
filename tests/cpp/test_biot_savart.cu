@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "tenuon/core/config.hpp"
+#include "gpu_test_backend.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/stream.hpp"
@@ -233,14 +234,14 @@ void test_reduce_and_matrix_parity() {
     const double tol = std::is_same_v<Real, float> ? 1e-5 : 1e-12;
     TENUON_TEST_CHECK(rel_l2 < tol);
 
-    if (has_cuda_backend()) {
-        Stream gpu_st(Backend::Cuda);
-        DeviceBuffer<Real> d_targets(kNt * 3, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_a(kNs * 3, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_b(kNs * 3, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_gamma(kNs, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_rc(kNs, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_out(kNt * 3, gpu_st, Backend::Cuda);
+    if (tenuon::test::has_gpu()) {
+        Stream gpu_st(tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_targets(kNt * 3, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_a(kNs * 3, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_b(kNs * 3, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_gamma(kNs, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_rc(kNs, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_out(kNt * 3, gpu_st, tenuon::test::gpu_backend());
 
         d_targets.copy_from_host(h_targets.data(), h_targets.size(), gpu_st);
         d_a.copy_from_host(h_a.data(), h_a.size(), gpu_st);
@@ -253,7 +254,7 @@ void test_reduce_and_matrix_parity() {
             {d_a.data(), d_b.data(), d_gamma.data(), d_rc.data(), Real(0), kNs},
             {d_out.data(), kNt},
             Regularization::FiniteScully,
-            Backend::Cuda,
+            tenuon::test::gpu_backend(),
             gpu_st);
 
         std::vector<Real> out_gpu(kNt * 3, Real(0));
@@ -475,23 +476,23 @@ void test_2d_proj_and_open_polyline() {
         }
     }
 
-    if (has_cuda_backend()) {
-        Stream gpu_st(Backend::Cuda);
-        DeviceBuffer<Real> d_t(targets.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_n(normals.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_s2d(sources2d.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_g(strength.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_rc2(rc2_src.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_trc2(target_rc2.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<std::int32_t> d_sg(src_group.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<std::int32_t> d_tg(target_group.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<std::int32_t> d_col(col_index.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_verts(verts.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_rdir(ray_dir.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_out2d(kNt, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_oute(kNt * 3, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_outm(mat_col.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_outt(tens.size(), gpu_st, Backend::Cuda);
+    if (tenuon::test::has_gpu()) {
+        Stream gpu_st(tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_t(targets.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_n(normals.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_s2d(sources2d.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_g(strength.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_rc2(rc2_src.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_trc2(target_rc2.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<std::int32_t> d_sg(src_group.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<std::int32_t> d_tg(target_group.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<std::int32_t> d_col(col_index.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_verts(verts.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_rdir(ray_dir.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_out2d(kNt, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_oute(kNt * 3, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_outm(mat_col.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_outt(tens.size(), gpu_st, tenuon::test::gpu_backend());
 
         d_t.copy_from_host(targets.data(), targets.size(), gpu_st);
         d_n.copy_from_host(normals.data(), normals.size(), gpu_st);
@@ -505,7 +506,7 @@ void test_2d_proj_and_open_polyline() {
         d_verts.copy_from_host(verts.data(), verts.size(), gpu_st);
         d_rdir.copy_from_host(ray_dir.data(), ray_dir.size(), gpu_st);
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
         const TargetCoreView<Real> d_tc{d_tg.data(), d_trc2.data(), true};
         biot_savart_2d_proj_cuda<Real>(
             {d_t.data(), d_n.data(), kNt},

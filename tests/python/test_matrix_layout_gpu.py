@@ -1,0 +1,47 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""GPU tests of the matrix layout copy and add for all layout pairs and both dtypes."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import tenuon
+from tenuon import ops
+
+_LAYOUTS = ("row_major", "col_major")
+
+
+def _torch_gpu():
+    if not ({"cuda", "rocm"} & set(tenuon.available_backends())):
+        pytest.skip("No GPU backend (CUDA or ROCm) enabled in this build")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("No PyTorch GPU device available")
+    return torch
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("rows,cols", [(1, 1), (31, 33), (200, 65)])
+def test_matrix_layout_gpu_is_bit_exact(dtype, rows, cols):
+    """The GPU copy and add return the exact values in the requested layout."""
+    torch = _torch_gpu()
+    rng = np.random.default_rng(23)
+    a = rng.normal(size=(rows, cols)).astype(dtype)
+    b = rng.normal(size=(rows, cols)).astype(dtype)
+
+    def on_device(x, layout):
+        if layout == "row_major":
+            return torch.as_tensor(x, device="cuda")
+        return torch.as_tensor(x.T.copy(), device="cuda").T
+
+    def check(out, layout, expected):
+        assert (out if layout == "row_major" else out.T).is_contiguous()
+        assert np.array_equal(out.cpu().numpy(), expected)
+
+    for lay_a in _LAYOUTS:
+        for lay_out in _LAYOUTS:
+            check(ops.matrix_copy_layout(on_device(a, lay_a), layout=lay_out), lay_out, a)
+            for lay_b in _LAYOUTS:
+                out = ops.matrix_add_layout(on_device(a, lay_a), on_device(b, lay_b), layout=lay_out)
+                check(out, lay_out, a + b)

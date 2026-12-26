@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "tenuon/core/config.hpp"
+#include "gpu_test_backend.hpp"
 #include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/math_types.hpp"
@@ -267,14 +268,14 @@ int main() {
     test_async_buffer_release<float>(tenuon::core::Backend::Cpu);
     test_async_buffer_release<double>(tenuon::core::Backend::Cpu);
 
-    if (tenuon::core::has_cuda_backend()) {
-        test_buffer_invariants<float>(tenuon::core::Backend::Cuda);
-        test_buffer_invariants<double>(tenuon::core::Backend::Cuda);
-        test_async_buffer_release<float>(tenuon::core::Backend::Cuda);
-        test_async_buffer_release<double>(tenuon::core::Backend::Cuda);
-        std::cout << "test_core_buffers: CPU + CUDA passed\n";
+    if (tenuon::test::has_gpu()) {
+        test_buffer_invariants<float>(tenuon::test::gpu_backend());
+        test_buffer_invariants<double>(tenuon::test::gpu_backend());
+        test_async_buffer_release<float>(tenuon::test::gpu_backend());
+        test_async_buffer_release<double>(tenuon::test::gpu_backend());
+        std::cout << "test_core_buffers: CPU + " << tenuon::test::gpu_label() << " passed\n";
     } else {
-        std::cout << "test_core_buffers: CPU passed (CUDA unavailable)\n";
+        std::cout << "test_core_buffers: CPU passed (GPU unavailable)\n";
     }
     return 0;
 }

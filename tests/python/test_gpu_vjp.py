@@ -1,0 +1,91 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""GPU parity of biot_savart_open_polyline_vjp against the CPU backend.
+
+The GPU kernel splits the sources into ranges that start at chain starts and reduces
+per-source contributions over 32 lanes. These tests use enough sources for several
+ranges and chain runs of different lengths, so range boundaries meet chains.
+"""
+
+import numpy as np
+import pytest
+
+import tenuon
+from tenuon import ops
+
+_INT_KEYS = ("src_group", "target_group", "target_id", "src_id", "target_edge", "edge_a", "edge_b",
+             "col_index", "node_flags", "edge_ka", "edge_kb", "chain_next")
+_CHAIN_KEYS = ("node_a", "node_b", "node_flags", "edge_ka", "edge_kb", "chain_end_a", "chain_end_b", "chain_next")
+
+
+def _case(nt: int, ns: int, chained: bool, seed: int) -> dict:
+    rng = np.random.default_rng(seed)
+    nc = max(4, ns // 4)
+    seg_a = rng.uniform(-2.0, 2.0, size=(ns, 3))
+    seg_b = seg_a + rng.uniform(-0.4, 0.4, size=(ns, 3))
+    end_a = seg_a + np.array([0.4, 0.0, 0.0]) + 0.05 * rng.normal(size=(ns, 3))
+    end_b = seg_b + np.array([0.4, 0.0, 0.0]) + 0.05 * rng.normal(size=(ns, 3))
+    d = {
+        "targets": rng.uniform(-2.0, 2.0, size=(nt, 3)), "target_vec": rng.normal(size=(nt, 3)),
+        "seg_a": seg_a, "seg_b": seg_b, "end_a": end_a, "end_b": end_b,
+        "ray_dir": np.broadcast_to(np.array([1.0, 0.0, 0.0]), (ns, 3)).copy(),
+        "src_rc2": rng.uniform(5e-3, 5e-2, ns), "target_rc2": rng.uniform(5e-3, 5e-2, nt),
+        "src_group": (np.arange(ns) % 2).astype(np.int64), "target_group": (np.arange(nt) % 2).astype(np.int64),
+        "target_id": (np.arange(nt) % 5).astype(np.int64), "src_id": (np.arange(ns) % 5).astype(np.int64),
+        "target_edge": (np.arange(nt) % 11).astype(np.int64),
+        "edge_a": ((np.arange(ns) * 2) % 11).astype(np.int64), "edge_b": ((np.arange(ns) * 2 + 1) % 11).astype(np.int64),
+        "weight": rng.normal(size=ns), "col_index": (np.arange(ns) % nc).astype(np.int64),
+        "adj_matrix": rng.normal(size=(nt, nc)),
+    }
+    if chained:
+        flags = (np.arange(ns) % 3 != 0).astype(np.int8)
+        node_a = seg_a + 0.5 * (end_a - seg_a)
+        node_b = seg_b + 0.5 * (end_b - seg_b)
+        node_a[flags == 0] = end_a[flags == 0]
+        node_b[flags == 0] = end_b[flags == 0]
+        # Chain runs of 1 to 6 sources: chain_next[j] = 1 links source j to j + 1.
+        nxt = np.zeros(ns, dtype=np.int8)
+        j = 0
+        run = 1
+        while j < ns:
+            last = min(ns, j + run) - 1
+            nxt[j:last] = 1
+            j = last + 1
+            run = run % 6 + 1
+        d.update({
+            "node_a": node_a, "node_b": node_b, "node_flags": flags,
+            "edge_ka": ((np.arange(ns) * 3) % 11).astype(np.int64), "edge_kb": ((np.arange(ns) * 3 + 2) % 11).astype(np.int64),
+            "chain_end_a": end_a + np.array([0.3, 0.0, 0.0]), "chain_end_b": end_b + np.array([0.3, 0.0, 0.0]),
+            "chain_next": nxt,
+        })
+    return d
+
+
+def _call(x: dict):
+    kw = {k: x[k] for k in _CHAIN_KEYS if k in x}
+    return ops.biot_savart_open_polyline_vjp(
+        x["targets"], x["target_vec"], x["seg_a"], x["seg_b"], x["end_a"], x["end_b"], x["ray_dir"], x["src_rc2"],
+        target_rc2=x["target_rc2"], src_group=x["src_group"], target_group=x["target_group"],
+        target_id=x["target_id"], src_id=x["src_id"], target_edge=x["target_edge"],
+        edge_a=x["edge_a"], edge_b=x["edge_b"], weight=x["weight"], col_index=x["col_index"],
+        adj_matrix=x["adj_matrix"], use_cross_group=True, **kw)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("chained", [False, True])
+def test_gpu_vjp_matches_cpu_and_is_deterministic(chained):
+    if not ({"cuda", "rocm"} & set(tenuon.available_backends())):
+        pytest.skip("No GPU backend (CUDA or ROCm) enabled in this build")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("No PyTorch GPU device available")
+    d = _case(nt=173, ns=1531, chained=chained, seed=11 + int(chained))
+    ref = _call(d)
+    g = {k: torch.as_tensor(np.ascontiguousarray(v), device="cuda") for k, v in d.items()}
+    out1 = [t.cpu().numpy() for t in _call(g)]
+    out2 = [t.cpu().numpy() for t in _call(g)]
+    assert len(out1) == len(ref)
+    for k, (r, a, b) in enumerate(zip(ref, out1, out2)):
+        r = np.asarray(r, dtype=np.float64)
+        scale = max(float(np.max(np.abs(r))), 1e-300)
+        assert float(np.max(np.abs(a - r))) / scale <= 1e-12, f"output {k}"
+        assert np.array_equal(a, b), f"output {k} is not deterministic"

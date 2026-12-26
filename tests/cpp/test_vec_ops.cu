@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "tenuon/core/config.hpp"
+#include "gpu_test_backend.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/stream.hpp"
@@ -137,12 +138,12 @@ int main() {
     test_vec_ops_on_backend<float>(tenuon::core::Backend::Cpu);
     test_vec_ops_on_backend<double>(tenuon::core::Backend::Cpu);
 
-    if (tenuon::core::has_cuda_backend()) {
-        test_vec_ops_on_backend<float>(tenuon::core::Backend::Cuda);
-        test_vec_ops_on_backend<double>(tenuon::core::Backend::Cuda);
-        std::cout << "test_vec_ops: CPU + CUDA passed\n";
+    if (tenuon::test::has_gpu()) {
+        test_vec_ops_on_backend<float>(tenuon::test::gpu_backend());
+        test_vec_ops_on_backend<double>(tenuon::test::gpu_backend());
+        std::cout << "test_vec_ops: CPU + " << tenuon::test::gpu_label() << " passed\n";
     } else {
-        std::cout << "test_vec_ops: CPU passed (CUDA unavailable)\n";
+        std::cout << "test_vec_ops: CPU passed (GPU unavailable)\n";
     }
     return 0;
 }
