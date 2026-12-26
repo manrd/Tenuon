@@ -248,10 +248,16 @@ template <typename T>
 __device__ TENUON_FORCEINLINE T lu_from_lane(T v, int lane) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
     if (__builtin_amdgcn_wavefrontsize() == 2 * kLuGroup) {
-        // A wave of 64 lanes holds two groups.
+        // A wave of 64 lanes holds two groups. The empty statement selects a 64-bit value here.
+        // Without it, the compiler selects at the first use, and both values stay in scalar
+        // registers, which are not sufficient for a pivot row in float64.
         const T low = lu_read_lane(v, lane);
         const T high = lu_read_lane(v, lane + kLuGroup);
-        return ((threadIdx.x & static_cast<unsigned int>(kLuGroup)) != 0U) ? high : low;
+        T value = ((threadIdx.x & static_cast<unsigned int>(kLuGroup)) != 0U) ? high : low;
+        if constexpr (sizeof(T) == 8U) {
+            __asm__("" : "+v"(value));
+        }
+        return value;
     }
     return lu_read_lane(v, lane);
 #elif defined(__CUDA_ARCH__)
