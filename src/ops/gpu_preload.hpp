@@ -25,7 +25,7 @@
 #define TENUON_DEFINE_GPU_PRELOAD(unit)
 #endif
 
-// The dispatch translation units (src/ops/dispatch_cuda_<unit>.cu).
+// The dispatch translation units (src/ops/dispatch_cuda_<unit>.cu) and src/ops/dense_lu.cu.
 #define TENUON_FOR_EACH_GPU_UNIT(X) \
     X(biot_savart_segment_eval) \
     X(biot_savart_segment_matrix) \
@@ -39,7 +39,8 @@
     X(block_elim) \
     X(vec_ops) \
     X(matrix_layout) \
-    X(line_singularity)
+    X(line_singularity) \
+    X(dense_lu)
 
 namespace tenuon::ops {
 

@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "gpu_preload.hpp"
+
 #if defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
     #include <mutex>
     #include <vector>
@@ -1308,6 +1310,8 @@ void dense_lu_batch_solve(
 }
 
 #endif
+
+TENUON_DEFINE_GPU_PRELOAD(dense_lu)
 
 template class DenseLU<float>;
 template class DenseLU<double>;
