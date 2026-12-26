@@ -2316,6 +2316,7 @@ __global__ void biot_savart_2d_proj_vjp_reduce_kernel(
 }  // namespace detail
 }  // namespace tenuon::ops
 
+#include "tenuon/ops/biot_savart_2d_vjp_rocm.cuh"
 #include "tenuon/ops/biot_savart_vjp_rocm.cuh"
 
 namespace tenuon::ops {
@@ -2406,6 +2407,12 @@ void biot_savart_2d_proj_vjp_cuda(
     if (nt <= 0 || ns <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (tenuon::core::current_device_is_rdna()) {
+        detail::launch_proj2d_vjp_ring<Real>(targets, sources, axis, target_core, adj_out, out, stream);
+        return;
+    }
+#endif
     const auto cs = stream.native_handle();
     // Single pass over source tiles and target slices, then fixed-order sums.
     constexpr int kBlock = 128;

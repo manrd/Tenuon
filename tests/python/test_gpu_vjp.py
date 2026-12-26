@@ -187,3 +187,73 @@ def test_gpu_vjp_without_core_and_with_extreme_scales(chained, scale):
 @pytest.mark.parametrize("chained", [False, True])
 def test_gpu_vjp_float32(chained):
     _check(_case(nt=173, ns=1531, chained=chained, seed=31 + int(chained)), tol=1e-5, dtype="float32")
+
+
+def _check_2d(nt: int, ns: int, *, groups=None, scalar_core=False, dtype="float64", scale=1.0, on_source=False) -> None:
+    """Compare biot_savart_2d_proj_vjp on the GPU with the CPU backend in float64."""
+    torch = _torch()
+    rng = np.random.default_rng(1000 * nt + ns)
+    axis = np.array([0.36, 0.48, 0.8])
+    x = {
+        "targets": rng.uniform(-2.0, 2.0, size=(nt, 3)) * scale, "normals": rng.normal(size=(nt, 3)),
+        "sources": rng.uniform(-2.0, 2.0, size=(ns, 3)) * scale, "strength": rng.normal(size=ns),
+        "adj_out": rng.normal(size=nt),
+    }
+    if on_source:
+        k = min(nt, ns)
+        x["targets"][:k] = x["sources"][:k]
+    kw = {"rc2": 0.01 * scale**2 if scalar_core else rng.uniform(5e-3, 5e-2, ns) * scale**2}
+    if groups is not None:
+        kw.update(src_group=(np.arange(ns) % 3).astype(groups), target_group=(np.arange(nt) % 3).astype(groups),
+                  target_rc2=rng.uniform(5e-3, 5e-2, nt) * scale**2, use_cross_group=True)
+    if dtype == "float32":
+        x = {k: v.astype(np.float32) for k, v in x.items()}
+        kw = {k: v.astype(np.float32) if isinstance(v, np.ndarray) and v.dtype.kind == "f" else v for k, v in kw.items()}
+    ref = ops.biot_savart_2d_proj_vjp(
+        axis=axis, **{k: v.astype(np.float64) for k, v in x.items()},
+        **{k: v.astype(np.float64) if isinstance(v, np.ndarray) and v.dtype.kind == "f" else v for k, v in kw.items()})
+    gx = {k: torch.from_numpy(v).to("cuda") for k, v in x.items()}
+    gkw = {k: torch.from_numpy(v).to("cuda") if isinstance(v, np.ndarray) else v for k, v in kw.items()}
+    got = ops.biot_savart_2d_proj_vjp(axis=axis, **gx, **gkw)
+    again = ops.biot_savart_2d_proj_vjp(axis=axis, **gx, **gkw)
+    tol = 1e-12 if dtype == "float64" else 1e-5
+    names = ("g_targets", "g_normals", "g_target_rc2", "g_sources", "g_weight", "g_src_rc2", "g_axis")
+    for name, g, h, r in zip(names, got, again, ref, strict=True):
+        assert torch.equal(g, h), f"{name}: two runs give different bits"
+        err = np.max(np.abs(g.cpu().numpy().astype(np.float64) - r))
+        assert err <= tol * max(np.max(np.abs(r)), np.finfo(np.float64).tiny), f"{name}: error {err:.2e}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("nt,ns", [(1, 1), (5, 31), (32, 33), (33, 96), (63, 129), (160, 160), (97, 513), (700, 1100)])
+@pytest.mark.parametrize("groups", [None, np.int32, np.int64])
+def test_gpu_2d_proj_vjp_partly_filled_blocks(nt, ns, groups):
+    _check_2d(nt, ns, groups=groups)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("scalar_core", [False, True])
+@pytest.mark.parametrize("on_source", [False, True])
+def test_gpu_2d_proj_vjp_core_and_dtype(dtype, scalar_core, on_source):
+    _check_2d(161, 299, groups=np.int64, dtype=dtype, scalar_core=scalar_core, on_source=on_source)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("scale", [2.0**-130, 2.0**-60, 2.0**110])
+def test_gpu_2d_proj_vjp_extreme_scales(scale):
+    _check_2d(40, 70, scale=scale)
+
+
+@pytest.mark.gpu
+def test_gpu_2d_proj_vjp_zero_distance_without_core_is_not_finite():
+    """The quotient has a zero denominator. The CPU and the GPU must both show it."""
+    torch = _torch()
+    p = np.zeros((1, 3))
+    n = np.array([[0.0, 0.0, 1.0]])
+    one = np.ones(1)
+    args = (p, n, p, one, (1.0, 0.0, 0.0), one)
+    ref = ops.biot_savart_2d_proj_vjp(*args, rc2=0.0)
+    got = ops.biot_savart_2d_proj_vjp(*(torch.from_numpy(a).to("cuda") if isinstance(a, np.ndarray) else a for a in args), rc2=0.0)
+    for g, r in zip(got, ref, strict=True):
+        assert np.array_equal(np.isfinite(g.cpu().numpy()), np.isfinite(r))
