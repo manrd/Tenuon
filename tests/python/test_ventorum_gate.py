@@ -3,6 +3,7 @@
 
 import itertools
 import json
+import multiprocessing
 import socket
 import subprocess
 import sys
@@ -304,10 +305,11 @@ def test_the_server_modules_do_not_import_tenuon():
 
 
 _SIDE_SCRIPT = """
-import json, sys
+import json, multiprocessing, sys
 import _ventorum_gate_rocm as rocm
 if __name__ == "__main__":
     cfg = json.loads(sys.argv[1])
+    rocm._CONTEXT = multiprocessing.get_context(sys.argv[2])
     side = rocm.Child(cfg, ["cpu", "biot_savart_2d_proj", 64, "float32"])
     side.first = side.answer()
     side.pause()
@@ -325,10 +327,14 @@ if __name__ == "__main__":
 """
 
 
-def test_a_side_of_a_row_runs_in_its_own_process(tmp_path):
+@pytest.mark.parametrize("method", ["fork", "spawn"])
+def test_a_side_of_a_row_runs_in_its_own_process(tmp_path, method):
     pytest.importorskip("torch")
+    if method not in multiprocessing.get_all_start_methods():
+        pytest.skip(f"this platform has no start method {method}")
     cfg = json.dumps({"folder": str(tmp_path), "ventorum": "", "seed": 1})
-    done = subprocess.run([sys.executable, "-c", _SIDE_SCRIPT, cfg], cwd=_BENCH, capture_output=True, text=True, check=False)
+    done = subprocess.run([sys.executable, "-c", _SIDE_SCRIPT, cfg, method], cwd=_BENCH, capture_output=True, text=True,
+                          check=False)
     assert done.returncode == 0, done.stderr
     out = json.loads(done.stdout)
     assert out["names"] == ["tenuon_cpu"] and out["exit"] == 0 and out["first"]["notes"] == []
