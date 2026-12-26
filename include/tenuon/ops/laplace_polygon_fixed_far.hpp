@@ -1,0 +1,229 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
+#pragma once
+
+// Far field of the planar polygon potentials in 64-bit fixed-point arithmetic, for GPUs with
+// slow float64 units.
+//
+// The formulas are those of eval_far_panel in laplace_polygon_panel.hpp. With the area A, the
+// second moments Q, the normal n, the distance vector r and t = 1 / r^2 they are
+//   a = 1.5 t r Q r / A = ((r u)^2 + (r v)^2) t,   h = trace(Q) / (2 A),
+//   phi_s = -A / (4 pi |r|) (1 + t (a - h)),
+//   phi_d = -A (r n) / (4 pi |r|^3) (1 + t (5 a - 3 h)).
+//
+// Targets and polygon centers are fixed-point numbers with a common scale, so their difference
+// is exact. Each pair then shifts r, so that its largest component is between 1/2 and 1. The
+// terms with a and h are below 1/8 of the first term, so they need fewer bits. Float32
+// instructions evaluate the products of the high words with the low words where this is
+// sufficient. All results have an error near the rounding error of float64 numbers.
+
+#include <cmath>
+#include <cstdint>
+
+#include "tenuon/core/config.hpp"
+#include "tenuon/core/math_types.hpp"
+#include "tenuon/ops/laplace_fixed_math.hpp"
+#include "tenuon/ops/laplace_polygon_panel.hpp"
+
+namespace tenuon::ops::detail {
+
+/// Three fixed-point coordinates in units of 2^(E - 61). All of them are below 2^E.
+struct FixedPoint {
+    std::int64_t x, y, z;
+};
+
+/// Smallest far-field ratio for these functions. It limits the terms with a and h.
+inline constexpr double kMinFixedFarRatio = 4.0;
+
+/// Exponent E for coordinates with the largest magnitude `size`. The fixed-point far field is
+/// not possible for the value kNoFixedScale.
+inline constexpr int kNoFixedScale = 1000;
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE int fixed_scale(float size) noexcept {
+    const int e = static_cast<int>(__builtin_bit_cast(std::uint32_t, size) >> 23) - 126;
+    // Zero, infinity and NaN are outside of the limits.
+    return (size > 0x1p-100F && size < 0x1p100F) ? e : kNoFixedScale;
+}
+
+/// Coordinates in units of 2^(e - 61).
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FixedPoint fixed_point(
+    const tenuon::core::Vec3<double>& p, int e) noexcept {
+    const std::uint32_t top = static_cast<std::uint32_t>(1024 + e);
+    return {fixed_from_f64(p.x, top), fixed_from_f64(p.y, top), fixed_from_f64(p.z, top)};
+}
+
+/// Signed digits of a number h 2^32 + l with |l| <= 2^31, and the float32 values of the digits.
+struct FloatDigits {
+    std::int32_t h;
+    float hf, lf;
+};
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FloatDigits float_digits(std::int64_t a) noexcept {
+    const std::uint64_t u = static_cast<std::uint64_t>(a);
+    const std::int32_t h = static_cast<std::int32_t>(high_word(u + 0x80000000ULL));
+    return {h, static_cast<float>(h), static_cast<float>(static_cast<std::int32_t>(low_word(u)))};
+}
+
+/// Polygon data for the far field in fixed-point numbers.
+struct FixedFarPanel {
+    FixedPoint center;       // 2^(S - 61)
+    std::uint32_t shift;     // S - E for the scale E of the targets.
+    FloatDigits u[3], v[3];  // u and v of the header comment divided by 2^D, 2^-61.
+    FloatDigits n[3];        // Unit normal, 2^-61.
+    std::uint64_t area;      // Mantissa of A / (4 pi), 2^-63.
+    std::int64_t hs, hd;     // 1/2 - h / 4^D and 1/2 - 3 h / 4^D, 2^-56.
+    int size;                // S + 1 - D.
+    int exponent_s, exponent_d;
+};
+
+/// Derive the far-field data for targets with the scale `e_target`. The return value is false when
+/// the fixed-point functions do not apply.
+template <class Element>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool make_fixed_far_panel(
+    const Element& elem, bool quadrupole, int e_target, FixedFarPanel& p) noexcept {
+    constexpr double kInv4Pi = 0.07957747154594766788444188168626;
+    const tenuon::core::Vec3<double>& c = elem.far_center;
+    const float size = ::fmaxf(::fmaxf(::fabsf(static_cast<float>(c.x)), ::fabsf(static_cast<float>(c.y))),
+                               ::fabsf(static_cast<float>(c.z)));
+    const int e_center = static_cast<int>(__builtin_bit_cast(std::uint32_t, size) >> 23) - 126;
+    const int s = e_center > e_target ? e_center : e_target;
+    p.center = fixed_point(c, s);
+    p.shift = static_cast<std::uint32_t>(s - e_target < 63 ? s - e_target : 63);
+    // 2^D is above the diameter.
+    const std::uint32_t eb = (high_bits_f64(elem.diameter) >> 20) & 0x7FFU;
+    const int d = static_cast<int>(eb) - 1022;
+    const double inv_d = f64_of_bits(static_cast<std::uint64_t>((2045U - eb) & 0x7FFU) << 52);
+    const double inv_a = scaled_reciprocal_f64(elem.area, inv_d * inv_d);
+    const bool positive = elem.q_xx > 0.0;
+    const double m = positive ? elem.q_xy * reciprocal_f64(elem.q_xx) : 0.0;
+    const double w = ::fma(-m, elem.q_xy, elem.q_yy);
+    const double k = quadrupole ? 1.5 * inv_a : 0.0;
+    const double ku = k * elem.q_xx;
+    const double kv = k * w;
+    const double su = (ku > 0.0) ? sqrt_pos_f64(ku) : 0.0;
+    const double sv = (kv > 0.0) ? sqrt_pos_f64(kv) : 0.0;
+    const auto digits = [](const tenuon::core::Vec3<double>& a, FloatDigits (&out)[3]) {
+        out[0] = float_digits(fixed_from_f64(a.x, 1024U));
+        out[1] = float_digits(fixed_from_f64(a.y, 1024U));
+        out[2] = float_digits(fixed_from_f64(a.z, 1024U));
+    };
+    digits((elem.e1 + elem.e2 * m) * su, p.u);
+    digits(elem.e2 * sv, p.v);
+    digits(elem.normal, p.n);
+    const double h = quadrupole ? 0.5 * inv_a * (elem.q_xx + elem.q_yy) : 0.0;
+    const std::int64_t hf = fixed_from_f64(h, 1029U);
+    p.hs = (std::int64_t{1} << 55) - hf;
+    p.hd = (std::int64_t{1} << 55) - 3 * hf;
+    const std::uint64_t ab = bits_of_f64(kInv4Pi * elem.area);
+    const std::uint32_t ea = static_cast<std::uint32_t>(ab >> 52);
+    p.area = ((ab & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL) << 10;
+    const int exponent = static_cast<int>(ea) - 1022;  // A / (4 pi) = area 2^(exponent - 63)
+    p.size = s + 1 - d;
+    p.exponent_s = exponent - (s + 1) - 59;
+    p.exponent_d = exponent - 2 * (s + 1) - 57;
+    const int limit = 300;
+    return (e_target != kNoFixedScale) & (size < 0x1p100F) & (eb > 1023U - 100U) & (eb < 1023U + 100U) &
+           (ea > 1023U - 300U) & (ea < 1023U + 300U) & (s > -limit) & positive & (w >= -1.0e-13 * elem.q_xx) &
+           (h < 0.125);
+}
+
+/// (a 2^left) 2^-right for a signed number.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::int64_t scaled_right(
+    std::int64_t a, std::uint32_t left, std::uint32_t right) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) << left) >> right;
+}
+
+/// Scalar product in units of 2^-59 of a vector in units of 2^-62 and a vector in units of 2^-61.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::int64_t dot_digits(
+    const FloatDigits (&a)[3], const FloatDigits (&b)[3]) noexcept {
+    std::int64_t high = wide_product_signed(a[0].h, b[0].h);
+    high += wide_product_signed(a[1].h, b[1].h);
+    high += wide_product_signed(a[2].h, b[2].h);
+    float cross = a[0].hf * b[0].lf;
+    cross = ::fmaf(a[1].hf, b[1].lf, cross);
+    cross = ::fmaf(a[2].hf, b[2].lf, cross);
+    cross = ::fmaf(a[0].lf, b[0].hf, cross);
+    cross = ::fmaf(a[1].lf, b[1].hf, cross);
+    cross = ::fmaf(a[2].lf, b[2].hf, cross);
+    return high + static_cast<std::int32_t>(cross * 0x1p-32F);
+}
+
+/// Evaluate the far field of a polygon with unit density for a target in units of 2^(E - 61). The
+/// return value is false when the target is too close to the polygon for the common scale.
+template <int kWhat>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool eval_fixed_far_panel(
+    const FixedFarPanel& p, const FixedPoint& target, PanelValues& out) noexcept {
+    // The target is r 2^(S + 1 - k) away, where the largest component of r is between 1/2 and 1.
+    const std::int64_t rx = (target.x >> p.shift) - p.center.x;
+    const std::int64_t ry = (target.y >> p.shift) - p.center.y;
+    const std::int64_t rz = (target.z >> p.shift) - p.center.z;
+    const auto magnitude = [](std::int64_t a) {
+        const std::uint32_t h = high_word(static_cast<std::uint64_t>(a));
+        return h ^ (0U - (h >> 31));
+    };
+    const int k = leading_zeros(magnitude(rx) | magnitude(ry) | magnitude(rz)) - 2;
+    const int j = p.size - k;
+    const auto scaled = [k](std::int64_t a) {
+        return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) << (static_cast<std::uint32_t>(k) & 63U));
+    };
+    const std::int64_t x = scaled(rx);
+    const std::int64_t y = scaled(ry);
+    const std::int64_t z = scaled(rz);
+    const bool ok = (k <= 8) & (j >= 1);
+
+    // w = r^2 in units of 2^-60. The number q / 2^15 with 16 bits is an estimate of 1 / |r|, so
+    // 1 / r^2 = p / (1 - e) with p = q^2 / 2^30 and a residual e = 1 - w p below 2^-13.
+    FixedSquares squares{1, 0};
+    squares.add(split_fixed(x));
+    squares.add(split_fixed(y));
+    squares.add(split_fixed(z));
+    const std::uint64_t w = squares.value();
+    const float estimate = rsqrt_seed_f32(static_cast<float>(high_word(w)) * 0x1p-28F);
+    const std::uint32_t q = static_cast<std::uint32_t>(::fminf(::fmaf(estimate, 32768.0F, 0.5F), 65535.0F));
+    const std::uint32_t q2 = q * q;
+    const std::int64_t e = static_cast<std::int64_t>((1ULL << 58) - scale_fixed(w, q2));
+    const float ef = static_cast<float>(static_cast<std::int32_t>(e >> 14));  // 2^-44
+    const float e2 = (ef * 0x1p-30F) * ef;                                    // e^2, 2^-58
+    // 1 / |r| = q / 2^15 root, and 1 / r^2 = t.
+    const std::uint64_t root =
+        (1ULL << 62) + (static_cast<std::uint64_t>(
+                            2 * e + static_cast<std::int32_t>(e2 * ::fmaf(ef, 1.25F * 0x1p-44F, 1.5F)))
+                        << 2);  // 2^-62
+    const std::uint64_t t = scale_fixed(
+        (1ULL << 62) +
+            (static_cast<std::uint64_t>(e + static_cast<std::int32_t>(::fmaf(e2 * ef, 0x1p-44F, e2))) << 4),
+        q2);  // 2^-60
+
+    const FloatDigits r[3] = {float_digits(x), float_digits(y), float_digits(z)};
+    const auto upper = [](std::int64_t a) {
+        return float_digits(static_cast<std::int64_t>(static_cast<std::uint64_t>(a) << 3));
+    };
+    const FloatDigits xu = upper(dot_digits(r, p.u));
+    const FloatDigits xv = upper(dot_digits(r, p.v));
+    std::int64_t form = wide_product_signed(xu.h, xu.h);
+    form += wide_product_signed(xv.h, xv.h);
+    form += static_cast<std::int32_t>(::fmaf(xu.hf, xu.lf, xv.hf * xv.lf) * 0x1p-31F);  // 2^-60
+    const std::uint64_t a = mul_high_fixed(static_cast<std::uint64_t>(form), t);        // 2^-56
+    const std::uint32_t down = static_cast<std::uint32_t>(2 * j - 2) & 63U;
+    const std::uint64_t scale = mul_high_fixed(scale_fixed(p.area, q << 16), root) << 1;  // 2^-61
+    if constexpr ((kWhat & kPanelSingle) != 0) {
+        // The offset 1/2 makes the factor positive.
+        const std::uint64_t g = (a + static_cast<std::uint64_t>(p.hs)) << 6;
+        const std::int64_t c = static_cast<std::int64_t>(mul_high_fixed(g, t) - (t >> 3));  // 2^-58
+        const std::uint64_t sum = (1ULL << 62) + static_cast<std::uint64_t>(scaled_right(c, 2U, down));
+        out.phi_s = -f64_from_fixed(mul_high_fixed(scale, sum), p.exponent_s + k);
+    }
+    if constexpr ((kWhat & kPanelDouble) != 0) {
+        const std::uint64_t g = (5U * a + static_cast<std::uint64_t>(p.hd)) << 5;
+        const std::int64_t c = static_cast<std::int64_t>(mul_high_fixed(g, t) - (t >> 4));  // 2^-57
+        const std::uint64_t sum = (1ULL << 62) + static_cast<std::uint64_t>(scaled_right(c, 3U, down));
+        const std::int64_t zn = dot_digits(r, p.n);
+        const std::int64_t sign = zn >> 63;
+        const std::uint64_t za = static_cast<std::uint64_t>((zn ^ sign) - sign) << 3;  // 2^-62
+        const std::uint64_t cube = mul_high_fixed(mul_high_fixed(scale, sum) << 2, t) << 2;  // 2^-59
+        const double value = f64_from_fixed(mul_high_fixed(cube, za), p.exponent_d + 2 * k);
+        out.phi_d = f64_of_bits(bits_of_f64(value) | (~static_cast<std::uint64_t>(sign) & 0x8000000000000000ULL));
+    }
+    return ok;
+}
+
+}  // namespace tenuon::ops::detail

@@ -8,23 +8,29 @@
 // result in bit masks. Then each thread evaluates its near pairs, its far pairs and the few
 // pairs for the reference functions in separate loops. So the threads of a wave execute the
 // same field most of the time, and all of them do useful work. On GPUs with slow float64
-// units, a loop in fixed-point arithmetic evaluates the potentials of most near pairs.
+// units, loops in fixed-point arithmetic evaluate the potentials of most near and far pairs.
 //
 // laplace_polygon.cuh includes this file after the reference functions.
 
 #include "tenuon/ops/laplace_gpu_launch.hpp"
 #include "tenuon/ops/laplace_polygon_fixed.hpp"
+#include "tenuon/ops/laplace_polygon_fixed_far.hpp"
 #include "tenuon/ops/laplace_polygon_panel.hpp"
 
 namespace tenuon::ops::detail {
 
-/// True for the devices that use the near field in fixed-point arithmetic. The data-center
+/// True for the devices that use fixed-point arithmetic for the potentials. The data-center
 /// GPUs have fast float64 units, so they use the float64 functions.
 #if defined(__HIP_DEVICE_COMPILE__) && !(defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
 inline constexpr bool kFixedPanels = false;
 #else
 inline constexpr bool kFixedPanels = true;
 #endif
+
+/// True when the fixed-point functions supply all quantities kWhat.
+template <int kWhat>
+inline constexpr bool kFixedPotentials =
+    kFixedPanels && (kWhat & (kPanelSingleGrad | kPanelDoubleGrad)) == 0;
 
 /// Options of the polygon evaluation.
 struct PanelOptions {
@@ -41,12 +47,49 @@ struct PanelOptions {
     return opt;
 }
 
-/// Target in shared memory: float64 coordinates and their float32 values.
+/// Target in shared memory: float64 coordinates, their float32 values and their fixed-point
+/// values in units of 2^(E - 61) with the common exponent E of the block.
 struct PanelTarget {
     double x, y, z;
     float xf, yf, zf;
     float pad;
+    FixedPoint fixed;
 };
+
+/// Load the `count` targets of a block that start at `first`. The result is the exponent E of the
+/// fixed-point values, or kNoFixedScale when the kernel does not use them.
+template <int kWhat, int BLOCK_SIZE>
+__device__ __forceinline__ int load_panel_targets(
+    const tenuon::core::ConstVec3AoS<double>& targets,
+    tenuon::core::Index first,
+    int count,
+    PanelTarget* out) noexcept {
+    const int lane = static_cast<int>(threadIdx.x);
+    for (int t = lane; t < count; t += BLOCK_SIZE) {
+        const tenuon::core::Vec3<double> p = targets.load(first + t);
+        out[t].x = p.x;
+        out[t].y = p.y;
+        out[t].z = p.z;
+        out[t].xf = static_cast<float>(p.x);
+        out[t].yf = static_cast<float>(p.y);
+        out[t].zf = static_cast<float>(p.z);
+    }
+    __syncthreads();
+    int scale = kNoFixedScale;
+    if constexpr (kFixedPotentials<kWhat>) {
+        float size = 0.0F;
+        for (int t = 0; t < count; ++t) {
+            const PanelTarget& p = out[t];
+            size = ::fmaxf(size, ::fmaxf(::fmaxf(::fabsf(p.xf), ::fabsf(p.yf)), ::fabsf(p.zf)));
+        }
+        scale = fixed_scale(size);
+        for (int t = lane; t < count; t += BLOCK_SIZE) {
+            out[t].fixed = fixed_point(tenuon::core::Vec3<double>{out[t].x, out[t].y, out[t].z}, scale);
+        }
+        __syncthreads();
+    }
+    return scale;
+}
 
 /// Reference values of a pair.
 template <int kWhat>
@@ -75,12 +118,14 @@ __device__ __forceinline__ void eval_panel_reference(
     }
 }
 
-/// Evaluate one polygon for `count` targets (at most 64) and call store(index, values).
+/// Evaluate one polygon for `count` targets (at most 64) and call store(index, values). `scale` is
+/// the exponent of the fixed-point coordinates.
 template <int kWhat, class Store>
 __device__ __forceinline__ void sweep_panel(
     const Polygon3DElement<double>& elem,
     const PanelTarget* targets,
     int count,
+    int scale,
     const PanelOptions& opt,
     const Store& store) noexcept {
     using V3 = tenuon::core::Vec3<double>;
@@ -108,8 +153,8 @@ __device__ __forceinline__ void sweep_panel(
             far |= is_far ? bit : 0U;
         }
     }
-    if constexpr (kFixedPanels && (kWhat & (kPanelSingleGrad | kPanelDoubleGrad)) == 0) {
-        // The pairs that need the float64 functions stay in `near`.
+    if constexpr (kFixedPotentials<kWhat>) {
+        // The pairs that need the float64 functions stay in `near` and `far`.
         if ((near != 0U) & (opt.spread >= 0)) {
             FixedPanel panel;
             std::uint64_t todo = make_fixed_panel(elem, opt.spread, panel) ? near : 0U;
@@ -122,6 +167,21 @@ __device__ __forceinline__ void sweep_panel(
                 if (eval_fixed_panel<kWhat>(panel, V3{p.x, p.y, p.z}, val)) {
                     store(t, val);
                     near ^= bit;
+                }
+            }
+        }
+        if ((far != 0U) & (scale != kNoFixedScale) & (opt.far_field_ratio >= kMinFixedFarRatio)) {
+            FixedFarPanel panel;
+            const bool quadrupole = opt.far_mode == FarFieldMode::Quadrupole;
+            std::uint64_t todo = make_fixed_far_panel(elem, quadrupole, scale, panel) ? far : 0U;
+            while (todo != 0U) {
+                const int t = __ffsll(static_cast<long long>(todo)) - 1;
+                const std::uint64_t bit = todo & (~todo + 1U);
+                todo ^= bit;
+                PanelValues val;
+                if (eval_fixed_far_panel<kWhat>(panel, targets[t].fixed, val)) {
+                    store(t, val);
+                    far ^= bit;
                 }
             }
         }
@@ -194,18 +254,13 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_matrix_kerne
     const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
     const tenuon::core::Index left = targets.size - first;
     const int count = (left < group) ? static_cast<int>(left) : group;
-    for (int t = static_cast<int>(threadIdx.x); t < count; t += BLOCK_SIZE) {
-        const tenuon::core::Vec3<double> p = targets.load(first + t);
-        sh_target[t] = PanelTarget{p.x, p.y, p.z, static_cast<float>(p.x), static_cast<float>(p.y),
-                                   static_cast<float>(p.z), 0.0F};
-    }
-    __syncthreads();
+    const int scale = load_panel_targets<kWhat, BLOCK_SIZE>(targets, first, count, sh_target);
     const tenuon::core::Index j =
         static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE + static_cast<int>(threadIdx.x);
     if (j >= n_polys) {
         return;
     }
-    sweep_panel<kWhat>(elems[j], sh_target, count, opt, [&](int t, const PanelValues& v) {
+    sweep_panel<kWhat>(elems[j], sh_target, count, scale, opt, [&](int t, const PanelValues& v) {
         const std::int64_t k = (first + t) * out.row_step + j * out.col_step;
         if constexpr ((kWhat & kPanelDouble) != 0) {
             out.phi_d[k] = static_cast<OutReal>(v.phi_d);
@@ -263,12 +318,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
     const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.x) * group;
     const tenuon::core::Index left = targets.size - first;
     const int count = (left < group) ? static_cast<int>(left) : group;
-    for (int t = lane; t < count; t += BLOCK_SIZE) {
-        const tenuon::core::Vec3<double> p = targets.load(first + t);
-        sh_target[t] = PanelTarget{p.x, p.y, p.z, static_cast<float>(p.x), static_cast<float>(p.y),
-                                   static_cast<float>(p.z), 0.0F};
-    }
-    __syncthreads();
+    const int scale = load_panel_targets<kWhat, BLOCK_SIZE>(targets, first, count, sh_target);
 
     const tenuon::core::Index col_limit = (kSum != 0) ? n_cols : 1;
     for (tenuon::core::Index col = 0; col < col_limit; col += kCols) {
@@ -287,7 +337,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
             if (j < n_polys) {
                 for (int s = 0; s < sets.count; ++s) {
                     const double w = sets.weight[s];
-                    sweep_panel<kWhat>(sets.elems[s][j], sh_target, count, opt, [&](int t, const PanelValues& v) {
+                    const auto store = [&](int t, const PanelValues& v) {
                         if constexpr (kSum != 0) {
                             const double phi = (kSum == kPanelDouble) ? v.phi_d : v.phi_s;
                             sh_sum[lane][t] = (s == 0) ? w * phi : ::fma(w, phi, sh_sum[lane][t]);
@@ -296,7 +346,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
                             sh_matrix[lane][t] =
                                 (s == 0) ? w * v.phi_d : ::fma(w, v.phi_d, sh_matrix[lane][t]);
                         }
-                    });
+                    };
+                    sweep_panel<kWhat>(sets.elems[s][j], sh_target, count, scale, opt, store);
                 }
                 if constexpr (kSum != 0) {
                     for (int c = 0; c < cols; ++c) {
@@ -357,12 +408,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_eval_kernel(
     const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.x) * group;
     const tenuon::core::Index left = targets.size - first;
     const int count = (left < group) ? static_cast<int>(left) : group;
-    for (int t = lane; t < count; t += BLOCK_SIZE) {
-        const tenuon::core::Vec3<double> p = targets.load(first + t);
-        sh_target[t] = PanelTarget{p.x, p.y, p.z, static_cast<float>(p.x), static_cast<float>(p.y),
-                                   static_cast<float>(p.z), 0.0F};
-    }
-    __syncthreads();
+    const int scale = load_panel_targets<kWhat, BLOCK_SIZE>(targets, first, count, sh_target);
 
     const int entries = count * kComps;
     const int parts = (entries < BLOCK_SIZE) ? BLOCK_SIZE / entries : 1;
@@ -374,7 +420,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_eval_kernel(
         if (j < polys.size) {
             const double ws = (polys.single_density != nullptr) ? polys.single_density[j] : 0.0;
             const double wd = (polys.double_density != nullptr) ? polys.double_density[j] : 0.0;
-            sweep_panel<kWhat>(polys.elems[j], sh_target, count, opt, [&](int t, const PanelValues& v) {
+            sweep_panel<kWhat>(polys.elems[j], sh_target, count, scale, opt, [&](int t, const PanelValues& v) {
                 double* dst = &sh_value[lane][t * kComps];
                 dst[0] = ::fma(ws, v.phi_s, wd * v.phi_d);
                 if constexpr (kGrad) {

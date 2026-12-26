@@ -1,7 +1,8 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 // Accuracy tests of the compact polygon forms of the ROCm backend (laplace_polygon_panel.hpp),
 // of the float64 functions with float32 start values (laplace_gpu_math.hpp), which all Laplace
-// operators use, and of the near field in fixed-point arithmetic (laplace_polygon_fixed.hpp).
+// operators use, and of the potentials in fixed-point arithmetic (laplace_polygon_fixed.hpp,
+// laplace_polygon_fixed_far.hpp).
 // Every check runs on the host. When a GPU is present, a kernel evaluates the same functions
 // and gets the same checks. The CUDA backend does not use these forms.
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include "tenuon/ops/laplace_fixed_math.hpp"
 #include "tenuon/ops/laplace_polygon.cuh"
 #include "tenuon/ops/laplace_polygon_fixed.hpp"
+#include "tenuon/ops/laplace_polygon_fixed_far.hpp"
 #include "tenuon/ops/laplace_polygon_panel.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
@@ -447,17 +449,32 @@ TENUON_HD FormResult evaluate_forms(const Element& e, const V3& xp) {
     return r;
 }
 
-/// Potentials of the near field in fixed-point arithmetic. Field 2 means that the caller has to
-/// use the float64 functions.
-TENUON_HD FormResult evaluate_fixed(const Element& e, const V3& xp, double ratio, int spread) {
+/// Far-field options for the fixed-point forms.
+struct FixedOptions {
+    double ratio;
+    FarFieldMode mode;
+};
+
+/// Potentials in fixed-point arithmetic. The fields 2 (near) and 3 (far) mean that the caller has to
+/// use the float64 functions. The number `index` of the pair selects the scale of the coordinates
+/// for the far field. A larger scale represents another target of the block with larger coordinates.
+TENUON_HD FormResult evaluate_fixed(
+    const Element& e, const V3& xp, const FixedOptions& opt, int spread, int index) {
+    constexpr int kWhat = td::kPanelDouble | td::kPanelSingle;
     FormResult r{};
-    r.field = 1;
-    if (!td::is_far_panel(e, xp, ratio)) {
+    if (td::is_far_panel(e, xp, opt.ratio)) {
+        const int k = (index / 4) % 8;
+        const double size = ::fmax(::fmax(::fabs(xp.x), ::fabs(xp.y)), ::fabs(xp.z));
+        const int scale = td::fixed_scale(static_cast<float>(size)) + ((k == 7) ? 12 : (k % 4));
+        td::FixedFarPanel p{};
+        const bool ok = opt.ratio >= td::kMinFixedFarRatio &&
+                        td::make_fixed_far_panel(e, opt.mode == FarFieldMode::Quadrupole, scale, p) &&
+                        td::eval_fixed_far_panel<kWhat>(p, td::fixed_point(xp, scale), r.value);
+        r.field = ok ? 1 : 3;
+    } else {
         td::FixedPanel p{};
-        r.field = (td::make_fixed_panel(e, spread, p) &&
-                   td::eval_fixed_panel<td::kPanelDouble | td::kPanelSingle>(p, xp, r.value))
-                      ? 0
-                      : 2;
+        const bool ok = td::make_fixed_panel(e, spread, p) && td::eval_fixed_panel<kWhat>(p, xp, r.value);
+        r.field = ok ? 0 : 2;
     }
     return r;
 }
@@ -498,37 +515,56 @@ void check_forms(const Pairs& p, const std::vector<FormResult>& got, const char*
     }
 }
 
-void check_fixed_forms(const Pairs& p, const std::vector<FormResult>& got, double ratio, const char* where) {
-    double worst[2] = {};
-    int fields[3] = {};
+void check_fixed_forms(
+    const Pairs& p, const std::vector<FormResult>& got, const FixedOptions& opt, const char* where) {
+    double worst[4] = {};
+    int fields[4] = {};
     for (std::size_t i = 0; i < got.size(); ++i) {
         const Element& e = p.elems[static_cast<std::size_t>(p.elem[i])];
-        ++fields[got[i].field];
-        if (got[i].field != 0) {
+        const int field = got[i].field;
+        ++fields[field];
+        if (field > 1) {
             continue;
         }
         double phi_d = 0.0;
         double phi_s = 0.0;
         tenuon::ops::eval_laplace_polygon_potentials<double>(
-            p.target[i], e, PlaneLimit::MinusNormal, ratio, FarFieldMode::Quadrupole, phi_d, phi_s);
-        worst[0] = std::max(worst[0], std::fabs(got[i].value.phi_d - phi_d));
-        worst[1] = std::max(worst[1], std::fabs(got[i].value.phi_s - phi_s) / e.diameter);
+            p.target[i], e, PlaneLimit::MinusNormal, opt.ratio, opt.mode, phi_d, phi_s);
+        // The errors of the far field are relative to the potentials of a point with this area.
+        const V3 r = p.target[i] - e.far_center;
+        const double size_d = (field == 0) ? 1.0 : e.area / (12.566370614359172 * tenuon::core::dot(r, r));
+        const double size_s = (field == 0) ? e.diameter : std::fabs(phi_s);
+        const int k = 2 * field;
+        worst[k] = std::max(worst[k], std::fabs(got[i].value.phi_d - phi_d) / size_d);
+        worst[k + 1] = std::max(worst[k + 1], std::fabs(got[i].value.phi_s - phi_s) / size_s);
     }
-    std::cout << "  " << where << " fixed-point near field, ratio " << ratio << ": near " << fields[0] << ", far "
-              << fields[1] << ", float64 " << fields[2] << ", worst differences " << worst[0] << " " << worst[1]
-              << "\n";
+    std::cout << "  " << where << " fixed-point forms, ratio " << opt.ratio
+              << (opt.mode == FarFieldMode::Monopole ? " (monopole)" : "") << ": near " << fields[0] << ", far "
+              << fields[1] << ", float64 " << fields[2] << " and " << fields[3] << ", worst differences " << worst[0]
+              << " " << worst[1] << ", " << worst[2] << " " << worst[3] << "\n";
     TENUON_TEST_CHECK(fields[0] > 3 * fields[2]);
+    if (opt.ratio < td::kMinFixedFarRatio) {
+        TENUON_TEST_CHECK(fields[1] == 0);
+    } else if (opt.ratio < 10.0) {
+        TENUON_TEST_CHECK(fields[1] > 3 * fields[3]);
+    }
     TENUON_TEST_CHECK(worst[0] <= 5.0e-14);
     TENUON_TEST_CHECK(worst[1] <= 1.0e-14);
+    TENUON_TEST_CHECK(worst[2] <= 2.0e-15);
+    TENUON_TEST_CHECK(worst[3] <= 2.0e-15);
 }
 
-/// Far-field ratios with the scale margins 0, 0, 2 and 4, and one ratio without fixed-point numbers.
-constexpr double kFixedRatios[4] = {1.5, kRatio, 20.0, 96.0};
+/// Far-field ratios with the scale margins 0, 0, 2 and 4 for the near field. The fixed-point far
+/// field starts at the ratio 4.
+constexpr int kFixedOptionCount = 6;
+constexpr FixedOptions kFixedOptions[kFixedOptionCount] = {
+    {1.5, FarFieldMode::Quadrupole}, {kRatio, FarFieldMode::Quadrupole}, {20.0, FarFieldMode::Quadrupole},
+    {96.0, FarFieldMode::Quadrupole}, {4.0, FarFieldMode::Quadrupole}, {kRatio, FarFieldMode::Monopole}};
 
 void check_spread() {
     const int expected[4] = {0, 0, 2, 4};
     for (int k = 0; k < 4; ++k) {
-        TENUON_TEST_CHECK(td::fixed_panel_spread(kFixedRatios[k]) == expected[k]);
+        TENUON_TEST_CHECK(td::fixed_panel_spread(kFixedOptions[k].ratio) == expected[k]);
     }
     TENUON_TEST_CHECK(td::fixed_panel_spread(100.0) == -1);
     TENUON_TEST_CHECK(td::fixed_panel_spread(std::numeric_limits<double>::infinity()) == -1);
@@ -545,10 +581,10 @@ __global__ void fixed_function_kernel(int n, const FixedCase* cases, FixedValue*
 }
 
 __global__ void fixed_form_kernel(
-    int n, const Element* elems, const int* elem, const V3* target, double ratio, int spread, FormResult* out) {
+    int n, const Element* elems, const int* elem, const V3* target, FixedOptions opt, int spread, FormResult* out) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) {
-        out[i] = evaluate_fixed(elems[elem[i]], target[i], ratio, spread);
+        out[i] = evaluate_fixed(elems[elem[i]], target[i], opt, spread, i);
     }
 }
 
@@ -646,14 +682,14 @@ void test_on_gpu(const Arguments& x, const Pairs& p) {
     fixed.copy_to_host(host_fixed.data(), cases.size(), stream);
     stream.synchronize();
     check_fixed_functions(cases, host_fixed, tenuon::test::gpu_label());
-    for (const double ratio : kFixedRatios) {
+    for (const FixedOptions& opt : kFixedOptions) {
         fixed_form_kernel<<<block_count(m, 64), 64, 0, stream.native_handle()>>>(
-            static_cast<int>(m), elems.data(), elem.data(), target.data(), ratio, td::fixed_panel_spread(ratio),
+            static_cast<int>(m), elems.data(), elem.data(), target.data(), opt, td::fixed_panel_spread(opt.ratio),
             result.data());
         TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
         result.copy_to_host(host_result.data(), m, stream);
         stream.synchronize();
-        check_fixed_forms(p, host_result, ratio, tenuon::test::gpu_label());
+        check_fixed_forms(p, host_result, opt, tenuon::test::gpu_label());
     }
 }
 
@@ -694,12 +730,12 @@ int main() {
     }
     check_fixed_functions(cases, fixed, "host");
     check_spread();
-    for (const double ratio : kFixedRatios) {
+    for (const FixedOptions& opt : kFixedOptions) {
         for (std::size_t i = 0; i < result.size(); ++i) {
-            result[i] = evaluate_fixed(p.elems[static_cast<std::size_t>(p.elem[i])], p.target[i], ratio,
-                                       td::fixed_panel_spread(ratio));
+            result[i] = evaluate_fixed(p.elems[static_cast<std::size_t>(p.elem[i])], p.target[i], opt,
+                                       td::fixed_panel_spread(opt.ratio), static_cast<int>(i));
         }
-        check_fixed_forms(p, result, ratio, "host");
+        check_fixed_forms(p, result, opt, "host");
     }
 #if TENUON_GPU_DEVICE_COMPILATION
     if (tenuon::test::has_gpu()) {
