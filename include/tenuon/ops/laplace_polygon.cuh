@@ -2048,7 +2048,7 @@ inline void laplace_polygon_single_matvec_cuda(
 #if TENUON_ROCM_ENABLED
     detail::launch_panel_sum<detail::kPanelSingle, false, double>(
         targets, {{polys.elems}, {1.0}, 1}, polys.size,
-        {far_field_ratio, 0.0, plane_limit, far_mode}, sigma, n_cols, {}, false, out, stream);
+        {far_field_ratio, 0.0, plane_limit, far_mode}, sigma, n_cols, {}, out, stream);
 #else
     constexpr int kBlock = 128;
     constexpr int kWarps = kBlock / 32;
@@ -2160,7 +2160,7 @@ inline void laplace_polygon_double_matvec_cuda(
 #if TENUON_ROCM_ENABLED
     detail::launch_panel_sum<detail::kPanelDouble, false, double>(
         targets, {{polys.elems}, {1.0}, 1}, polys.size,
-        {far_field_ratio, 0.0, plane_limit, far_mode}, double_density, n_cols, {}, false, out, stream);
+        {far_field_ratio, 0.0, plane_limit, far_mode}, double_density, n_cols, {}, out, stream);
 #else
     constexpr int kBlock = 128;
     constexpr int kWarps = kBlock / 32;
@@ -2197,7 +2197,7 @@ inline void laplace_polygon_pair_matvec_cuda(
 #if TENUON_ROCM_ENABLED
     detail::launch_panel_sum<detail::kPanelDouble, false, double>(
         targets, {{polys_a.elems, polys_b.elems}, {1.0, pair_scale}, has_b ? 2 : 1}, polys_a.size,
-        {far_field_ratio, 0.0, plane_limit, far_mode}, double_density, n_cols, {}, false, out, stream);
+        {far_field_ratio, 0.0, plane_limit, far_mode}, double_density, n_cols, {}, out, stream);
 #else
     constexpr int kBlock = 128;
     constexpr int kWarps = kBlock / 32;
@@ -2472,13 +2472,12 @@ void laplace_polygon_pair_system_cuda(
         {polys_a.elems, polys_b.elems}, {1.0, pair_scale}, has_b ? 2 : 1};
     if (want_double && want_rhs) {
         detail::launch_panel_sum<detail::kPanelSingle, true>(
-            targets, sets, polys_a.size, opt, sigma, n_cols, out_double, false, out_rhs, stream);
+            targets, sets, polys_a.size, opt, sigma, n_cols, out_double, out_rhs, stream);
     } else if (want_rhs) {
         detail::launch_panel_sum<detail::kPanelSingle, false, double>(
-            targets, sets, polys_a.size, opt, sigma, n_cols, {}, false, out_rhs, stream);
+            targets, sets, polys_a.size, opt, sigma, n_cols, {}, out_rhs, stream);
     } else if (has_b) {
-        detail::launch_panel_sum<0, true>(
-            targets, sets, polys_a.size, opt, nullptr, 0, out_double, false, nullptr, stream);
+        detail::launch_panel_sets(targets, sets, polys_a.size, opt, out_double, false, stream);
     } else {
         detail::launch_panel_matrix<detail::kPanelDouble>(
             targets, polys_a, opt, detail::panel_matrix_out(out_double), stream);
@@ -2731,9 +2730,9 @@ void laplace_polygon_double_sets_cuda(
             part.weight[part.count] = (weights != nullptr) ? weights[k] : 1.0;
             ++part.count;
         }
-        detail::launch_panel_sum<0, true>(
-            targets, part, sets[0].size, {far_field_ratio, 0.0, plane_limit, far_mode}, nullptr, 0,
-            out_double, s > 0, nullptr, stream);
+        detail::launch_panel_sets(
+            targets, part, sets[0].size, {far_field_ratio, 0.0, plane_limit, far_mode}, out_double,
+            s > 0, stream);
     }
 #else
     constexpr int kBlock = 128;

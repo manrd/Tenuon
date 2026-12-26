@@ -286,7 +286,39 @@ struct PanelSets {
     int count;
 };
 
-/// Sum kernel: matrix products with the double-layer or the single-layer potential, and
+/// Kernel for the weighted sum of double-layer matrices. The blocks are those of the matrix kernel.
+/// The first set writes the output, or adds to it with `accumulate`. The other sets add to it.
+template <typename OutReal, int BLOCK_SIZE, int MAX_GROUP>
+__global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sets_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    PanelSets sets,
+    tenuon::core::Index n_polys,
+    int group,
+    PanelOptions opt,
+    PanelMatrixOut<OutReal> out,
+    bool accumulate) {
+    __shared__ PanelTarget sh_target[MAX_GROUP];
+    const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
+    const tenuon::core::Index left = targets.size - first;
+    const int count = (left < group) ? static_cast<int>(left) : group;
+    const int scale = load_panel_targets<kPanelDouble, BLOCK_SIZE>(targets, first, count, sh_target);
+    const tenuon::core::Index j =
+        static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE + static_cast<int>(threadIdx.x);
+    if (j >= n_polys) {
+        return;
+    }
+    for (int s = 0; s < sets.count; ++s) {
+        const double w = sets.weight[s];
+        const bool add = accumulate || s > 0;
+        sweep_panel<kPanelDouble>(sets.elems[s][j], sh_target, count, scale, opt, [&](int t, const PanelValues& v) {
+            OutReal& dst = out.phi_d[(first + t) * out.row_step + j * out.col_step];
+            const double phi = w * v.phi_d;
+            dst = static_cast<OutReal>(add ? static_cast<double>(dst) + phi : phi);
+        });
+    }
+}
+
+/// Sum kernel: matrix products with the double-layer or the single-layer potential (kSum), and
 /// optionally the matrix of the double-layer potential.
 ///
 /// A block serves a group of targets and visits all polygons in chunks of BLOCK_SIZE, one
@@ -294,8 +326,6 @@ struct PanelSets {
 /// multiply them with the densities: every thread owns one or more entries of the output
 /// (target, column), and several threads share the polygons of an entry when the output of
 /// the block is small. The order of the additions is fixed, so the result is repeatable.
-///
-/// kSum selects the potential of the sums: kPanelDouble, kPanelSingle or 0 (no sums).
 template <int kSum, bool kMatrix, typename OutReal, int BLOCK_SIZE, int MAX_GROUP>
 __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
     tenuon::core::ConstVec3AoS<double> targets,
@@ -306,23 +336,21 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
     const double* TENUON_RESTRICT density,
     tenuon::core::Index n_cols,
     PanelMatrixOut<OutReal> out,
-    bool accumulate,
     double* TENUON_RESTRICT out_sum) {
     constexpr int kWhat = kSum | (kMatrix ? kPanelDouble : 0);
     constexpr int kCols = 8;
+    static_assert(MAX_GROUP * kCols <= BLOCK_SIZE);
     __shared__ PanelTarget sh_target[MAX_GROUP];
-    __shared__ double sh_sum[(kSum != 0) ? BLOCK_SIZE : 1][MAX_GROUP];
-    __shared__ double sh_matrix[(kMatrix && kSum != kPanelDouble) ? BLOCK_SIZE : 1][MAX_GROUP];
-    __shared__ double sh_density[(kSum != 0) ? BLOCK_SIZE : 1][kCols];
+    __shared__ double sh_sum[BLOCK_SIZE][MAX_GROUP];
+    __shared__ double sh_density[BLOCK_SIZE][kCols];
     const int lane = static_cast<int>(threadIdx.x);
     const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.x) * group;
     const tenuon::core::Index left = targets.size - first;
     const int count = (left < group) ? static_cast<int>(left) : group;
     const int scale = load_panel_targets<kWhat, BLOCK_SIZE>(targets, first, count, sh_target);
 
-    const tenuon::core::Index col_limit = (kSum != 0) ? n_cols : 1;
-    for (tenuon::core::Index col = 0; col < col_limit; col += kCols) {
-        const int cols = (col_limit - col < kCols) ? static_cast<int>(col_limit - col) : kCols;
+    for (tenuon::core::Index col = 0; col < n_cols; col += kCols) {
+        const int cols = (n_cols - col < kCols) ? static_cast<int>(n_cols - col) : kCols;
         // Entry of this thread, and its share of the polygons of the chunk.
         const int entries = count * cols;
         const int parts = (entries < BLOCK_SIZE) ? BLOCK_SIZE / entries : 1;
@@ -338,56 +366,41 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
                 for (int s = 0; s < sets.count; ++s) {
                     const double w = sets.weight[s];
                     const auto store = [&](int t, const PanelValues& v) {
-                        if constexpr (kSum != 0) {
-                            const double phi = (kSum == kPanelDouble) ? v.phi_d : v.phi_s;
-                            sh_sum[lane][t] = (s == 0) ? w * phi : ::fma(w, phi, sh_sum[lane][t]);
-                        }
-                        if constexpr (kMatrix && kSum != kPanelDouble) {
-                            sh_matrix[lane][t] =
-                                (s == 0) ? w * v.phi_d : ::fma(w, v.phi_d, sh_matrix[lane][t]);
+                        const double phi = (kSum == kPanelDouble) ? v.phi_d : v.phi_s;
+                        sh_sum[lane][t] = (s == 0) ? w * phi : ::fma(w, phi, sh_sum[lane][t]);
+                        if constexpr (kMatrix) {
+                            if (col == 0) {
+                                OutReal& dst = out.phi_d[(first + t) * out.row_step + j * out.col_step];
+                                const double value = w * v.phi_d;
+                                dst = static_cast<OutReal>((s == 0) ? value : static_cast<double>(dst) + value);
+                            }
                         }
                     };
                     sweep_panel<kWhat>(sets.elems[s][j], sh_target, count, scale, opt, store);
                 }
-                if constexpr (kSum != 0) {
-                    for (int c = 0; c < cols; ++c) {
-                        sh_density[lane][c] = density[static_cast<std::int64_t>(j) * n_cols + col + c];
-                    }
-                }
-                if constexpr (kMatrix) {
-                    if (col == 0) {
-                        for (int t = 0; t < count; ++t) {
-                            const double phi = (kSum != kPanelDouble) ? sh_matrix[lane][t] : sh_sum[lane][t];
-                            OutReal& dst = out.phi_d[(first + t) * out.row_step + j * out.col_step];
-                            dst = static_cast<OutReal>(accumulate ? static_cast<double>(dst) + phi : phi);
-                        }
-                    }
+                for (int c = 0; c < cols; ++c) {
+                    sh_density[lane][c] = density[static_cast<std::int64_t>(j) * n_cols + col + c];
                 }
             }
-            if constexpr (kSum != 0) {
-                __syncthreads();
-                const int size = (n_polys - start < BLOCK_SIZE) ? static_cast<int>(n_polys - start) : BLOCK_SIZE;
-                if (active) {
-                    for (int k = part; k < size; k += parts) {
-                        acc = ::fma(sh_sum[k][my_t], sh_density[k][my_c], acc);
-                    }
-                }
-                __syncthreads();
-            }
-        }
-        if constexpr (kSum != 0) {
-            // Add the parts of every entry.
-            sh_sum[lane][0] = acc;
             __syncthreads();
-            if (part == 0) {
-                double sum = acc;
-                for (int q = 1; q < parts; ++q) {
-                    sum += sh_sum[lane + q * entries][0];
+            const int size = (n_polys - start < BLOCK_SIZE) ? static_cast<int>(n_polys - start) : BLOCK_SIZE;
+            if (active) {
+                for (int k = part; k < size; k += parts) {
+                    acc = ::fma(sh_sum[k][my_t], sh_density[k][my_c], acc);
                 }
-                out_sum[static_cast<std::int64_t>(first + my_t) * n_cols + col + my_c] = sum;
             }
             __syncthreads();
         }
+        // Add the parts of every entry.
+        sh_sum[lane][0] = acc;
+        __syncthreads();
+        if (part == 0) {
+            for (int q = 1; q < parts; ++q) {
+                acc += sh_sum[lane + q * entries][0];
+            }
+            out_sum[static_cast<std::int64_t>(first + my_t) * n_cols + col + my_c] = acc;
+        }
+        __syncthreads();
     }
 }
 
@@ -508,6 +521,27 @@ void launch_panel_matrices(
     }
 }
 
+/// Launch the kernel for the weighted sum of double-layer matrices.
+template <typename OutReal>
+void launch_panel_sets(
+    tenuon::core::ConstVec3AoS<double> targets,
+    const PanelSets& sets,
+    tenuon::core::Index n_polys,
+    const PanelOptions& opt,
+    const tenuon::core::MatrixView<OutReal>& matrix,
+    bool accumulate,
+    const tenuon::core::Stream& stream) {
+    constexpr int kBlock = 64;
+    constexpr int kMaxGroup = 64;
+    const int group = panel_target_group(static_cast<std::int64_t>(targets.size) * n_polys, kMaxGroup);
+    const dim3 grid(static_cast<unsigned int>((n_polys + kBlock - 1) / kBlock),
+                    static_cast<unsigned int>((targets.size + group - 1) / group));
+    laplace_polygon_panel_sets_kernel<OutReal, kBlock, kMaxGroup>
+        <<<grid, kBlock, 0, stream.native_handle()>>>(
+            targets, sets, n_polys, group, with_panel_spread(opt), panel_matrix_out(matrix), accumulate);
+    TENUON_GPU_CHECK(cudaGetLastError());
+}
+
 /// Launch the sum kernel.
 template <int kSum, bool kMatrix, typename OutReal>
 void launch_panel_sum(
@@ -518,7 +552,6 @@ void launch_panel_sum(
     const double* density,
     tenuon::core::Index n_cols,
     const tenuon::core::MatrixView<OutReal>& matrix,
-    bool accumulate,
     double* out_sum,
     const tenuon::core::Stream& stream) {
     constexpr int kBlock = 128;
@@ -528,7 +561,7 @@ void launch_panel_sum(
     laplace_polygon_panel_sum_kernel<kSum, kMatrix, OutReal, kBlock, kMaxGroup>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             targets, sets, n_polys, group, with_panel_spread(opt), density, n_cols,
-            panel_matrix_out(matrix), accumulate, out_sum);
+            panel_matrix_out(matrix), out_sum);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
