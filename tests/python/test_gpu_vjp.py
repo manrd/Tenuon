@@ -115,6 +115,43 @@ def test_gpu_vjp_partly_filled_blocks(nt, ns, chained):
     _check(_case(nt=nt, ns=ns, chained=chained, seed=nt + ns))
 
 
+def _fill_free_memory_with_nan(torch) -> None:
+    """Fill the free blocks of the PyTorch allocator. An output that an operator does not write is then NaN."""
+    blocks = [torch.full((1 << 16,), float("nan"), dtype=torch.float64, device="cuda") for _ in range(16)]
+    torch.cuda.synchronize()
+    del blocks
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("nt,ns", [(0, 12), (9, 0)])
+@pytest.mark.parametrize("chained", [False, True])
+def test_gpu_vjp_without_targets_or_sources(nt, ns, chained):
+    """The gradients of an empty sum are zero."""
+    torch = _torch()
+    d = _case(nt=nt, ns=ns, chained=chained, seed=5)
+    ref = _call(d)
+    g = {k: torch.as_tensor(np.ascontiguousarray(v), device="cuda") for k, v in d.items()}
+    _fill_free_memory_with_nan(torch)
+    got = _call(g)
+    for k, (r, a) in enumerate(zip(ref, got, strict=True)):
+        assert np.array_equal(a.cpu().numpy(), r), f"output {k}"
+        assert not np.any(r), f"output {k}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("nt,ns", [(0, 12), (9, 0)])
+def test_gpu_2d_proj_vjp_without_targets_or_sources(nt, ns):
+    torch = _torch()
+    args = (np.ones((nt, 3)), np.ones((nt, 3)), np.ones((ns, 3)), np.ones(ns), (1.0, 0.0, 0.0), np.ones(nt))
+    ref = ops.biot_savart_2d_proj_vjp(*args, rc2=0.01)
+    gargs = tuple(torch.from_numpy(a).to("cuda") if isinstance(a, np.ndarray) else a for a in args)
+    _fill_free_memory_with_nan(torch)
+    got = ops.biot_savart_2d_proj_vjp(*gargs, rc2=0.01)
+    for k, (r, a) in enumerate(zip(ref, got, strict=True)):
+        assert np.array_equal(a.cpu().numpy(), r), f"output {k}"
+        assert not np.any(r), f"output {k}"
+
+
 @pytest.mark.gpu
 def test_gpu_vjp_long_chains():
     """Leg chains that cross waves of 32 lanes and blocks of 128 sources."""

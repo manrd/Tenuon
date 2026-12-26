@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <stdexcept>
 #include <vector>
 
@@ -2320,6 +2321,25 @@ __global__ void biot_savart_2d_proj_vjp_reduce_kernel(
 #include "tenuon/ops/biot_savart_vjp_rocm.cuh"
 
 namespace tenuon::ops {
+namespace detail {
+
+/// Write zeros to gradients with `count` rows of `width` values. The sums have no term when there
+/// is no target or no source.
+template <typename Real>
+void clear_gradients(
+    std::initializer_list<Real*> gradients,
+    tenuon::core::Index count,
+    int width,
+    const tenuon::core::Stream& stream) {
+    const std::size_t bytes = count > 0 ? static_cast<std::size_t>(count) * static_cast<std::size_t>(width) * sizeof(Real) : 0U;
+    for (Real* g : gradients) {
+        if (g != nullptr && bytes != 0U) {
+            TENUON_GPU_CHECK(cudaMemsetAsync(g, 0, bytes, stream.native_handle()));
+        }
+    }
+}
+
+}  // namespace detail
 
 template <typename Real>
 void biot_savart_open_polyline_masked_forward_cuda(
@@ -2355,6 +2375,11 @@ void biot_savart_open_polyline_vjp_cuda(
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
     if (nt <= 0 || ns <= 0) {
+        detail::clear_gradients<Real>({out.g_targets, out.g_vec}, nt, 3, stream);
+        detail::clear_gradients<Real>({out.g_target_rc2}, nt, 1, stream);
+        detail::clear_gradients<Real>({out.g_seg_a, out.g_seg_b, out.g_end_a, out.g_end_b, out.g_ray_dir,
+                                       out.g_node_a, out.g_node_b, out.g_chain_end_a, out.g_chain_end_b}, ns, 3, stream);
+        detail::clear_gradients<Real>({out.g_src_rc2, out.g_weight}, ns, 1, stream);
         return;
     }
 #if TENUON_ROCM_DEVICE_COMPILATION
@@ -2405,6 +2430,11 @@ void biot_savart_2d_proj_vjp_cuda(
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
     if (nt <= 0 || ns <= 0) {
+        detail::clear_gradients<Real>({out.g_targets, out.g_normals}, nt, 3, stream);
+        detail::clear_gradients<Real>({out.g_target_rc2}, nt, 1, stream);
+        detail::clear_gradients<Real>({out.g_sources}, ns, 3, stream);
+        detail::clear_gradients<Real>({out.g_weight, out.g_src_rc2}, ns, 1, stream);
+        detail::clear_gradients<Real>({out.g_axis}, 1, 3, stream);
         return;
     }
 #if TENUON_ROCM_DEVICE_COMPILATION
