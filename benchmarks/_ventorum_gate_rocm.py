@@ -53,6 +53,7 @@ SLOW_FACTOR = 2.5  # ratio of two times that no noise can change
 SLOW_MS = 5.0  # a competitor with a shorter call always gets all rounds
 SLOW_S = 0.5  # total time of the steady rounds of a competitor that is not a contender
 SLOW_ROUNDS = 3  # smallest number of these rounds
+QUIET_CORES = 0.5  # largest load of other programs on a quiet machine, in CPU cores
 ROW_TIMEOUT_S = 600.0
 RESERVE_LIMIT = 3 << 30  # larger PyTorch caches go back to the device between competitors
 CASES_PER_BATCH = 8
@@ -1091,30 +1092,65 @@ def _single(cfg: dict[str, Any], tasks: list[list[Any]]) -> list[Any]:
     return results
 
 
+#: One busy loop. It prints the share of its time that other programs took (arguments: core, start, duration).
+_LOOP = """
+import os, sys, time
+core, start, seconds = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+if hasattr(os, "sched_setaffinity"):
+    os.sched_setaffinity(0, {core})
+while time.time() < start:
+    pass
+lost, first = 0.0, time.perf_counter()
+last = first
+while last - first < seconds:
+    now = time.perf_counter()
+    if now - last > 1.0e-4:
+        lost += now - last
+    last = now
+print(lost / (last - first))
+"""
+
+
+def other_cores(seconds: float = 0.3) -> float:
+    """Return the number of CPU cores that other programs use now.
+
+    A busy loop runs on each core, and the time that the loops lose is the time of the other
+    programs. This includes the programs outside a virtual machine. The process list and the load
+    average of the virtual machine do not show them.
+    """
+    cores = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else range(os.cpu_count() or 1)
+    start = str(time.time() + 0.3)
+    loops = [subprocess.Popen([sys.executable, "-I", "-S", "-c", _LOOP, str(core), start, str(seconds)],
+                              stdout=subprocess.PIPE, text=True) for core in cores]
+    return sum(float(loop.communicate(timeout=60.0)[0]) for loop in loops)
+
+
 class Turns:
     """Exclusive use of the device in turns, for a machine that several jobs share."""
 
     def __init__(self, path: str | None, turn_s: float) -> None:
         self.path, self.turn_s = path, turn_s
         self.handle: Any = None
-        self.end = 0.0
+        self.end = -math.inf
 
-    def hold(self) -> None:
-        """Take the lock, and give it to other jobs at the end of each turn."""
-        if not self.path:
-            return
-        import fcntl
-
-        if self.handle is not None and time.monotonic() >= self.end:
+    def hold(self) -> bool:
+        """Take the lock, and give it to other jobs at the end of each turn. Return True at the start of a turn."""
+        if time.monotonic() < self.end:
+            return False
+        if self.handle is not None:
             self.release()
             time.sleep(1.0)
-        if self.handle is None:
+        if self.path:
+            import fcntl
+
             self.handle = open(self.path, "a")  # noqa: SIM115 - the handle holds the lock
             fcntl.flock(self.handle, fcntl.LOCK_EX)
-            self.end = time.monotonic() + self.turn_s
+        self.end = time.monotonic() + self.turn_s
+        return True
 
     def release(self) -> None:
-        """Release the lock."""
+        """Release the lock and end the turn."""
+        self.end = -math.inf
         if self.handle is not None:
             self.handle.close()
             self.handle = None
@@ -1136,10 +1172,18 @@ def serve(cfg: dict[str, Any], todo: list[tuple[str, int, str]]) -> int:
                 _write(folder / f"prime__{name}.json", done or {"operator": name, "compiled": []})
     if cfg.get("prime_only"):
         return 0
-    turns, failed = Turns(cfg.get("gpu_lock"), float(cfg["turn_s"])), 0
+    turns, failed, load = Turns(cfg.get("gpu_lock"), float(cfg["turn_s"])), 0, 0.0
+
+    def hold() -> None:
+        nonlocal load
+        if turns.hold():
+            load = other_cores()
+            if load > QUIET_CORES:
+                print(f"warning: other programs use {load:.1f} CPU cores, so the CPU competitors are too slow", flush=True)
+
     try:
         if not (folder / "environment.json").exists():
-            turns.hold()
+            hold()
             record = _single(cfg, [["environment"]])[0]
             if record is None:
                 print("error: the environment record failed, see the log", flush=True)
@@ -1151,9 +1195,9 @@ def serve(cfg: dict[str, Any], todo: list[tuple[str, int, str]]) -> int:
                 return EXIT_PARTIAL
             row = None
             for _attempt in range(2):
-                turns.hold()
+                hold()
                 try:
-                    row = measure_row(cfg, name, size, dtype)
+                    row = {**measure_row(cfg, name, size, dtype), "other_cores": load}
                     break
                 except (RuntimeError, OSError) as exc:
                     reason = _short(exc)
@@ -1266,7 +1310,8 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
     """Return the description of the timing method for the report.
 
     *record* is the environment record. Its optional part ``idle`` has the measured
-    reasons for the method (see :func:`_idle_state`).
+    reasons for the method (see :func:`_idle_state`). Its optional part ``load`` has the load of
+    other programs for each row (see :func:`other_cores`).
     """
     count = {"tenuon_cpu": "all", "consumer": "all", **record.get("cpu_threads", {})}
     choice = "the value of `--consumer-threads`" if config.get("consumer_threads") else "its default"
@@ -1275,6 +1320,16 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
         cores = f" In this run an idle process with a device context used {idle['cores']:.1f} CPU cores."
         wake = (f" In this run a small kernel call needed {idle['busy_ms']:.2f} ms directly after other calls and"
                 f" {idle['pause_ms']:.2f} ms after a pause of {IDLE_S * 1e3:.0f} ms.")
+    load, state = record.get("load", []), ""
+    known = [x for x in load if x < math.inf]
+    busy = len(load) - sum(x <= QUIET_CORES for x in known)
+    if known:
+        state = f" The largest load of this run was {max(known):.2f} CPU cores."
+    if busy:
+        state += (f" In {busy} of {len(load)} rows the load was larger or not measured. On a quiet machine the CPU"
+                  " competitors of these rows can be faster.")
+    elif known:
+        state += " So the machine was quiet."
     return _bullets([
         "Two fresh processes measure each row. One holds the CPU competitors and the other one holds the device"
         " competitors. The cold time is the first call of a competitor in its process. The warm time is the second"
@@ -1299,8 +1354,10 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
         f" competitor is more than {SLOW_FACTOR} times slower than Tenuon. It gets the rounds that fit in"
         f" {SLOW_S:g} s, and at least {SLOW_ROUNDS} rounds.",
         f"The CPU kernels of the consumer use {count['consumer']} threads ({choice}). The Tenuon CPU backend uses"
-        f" {count['tenuon_cpu']} threads (its default). An OpenMP kernel that uses all cores can wait for a delayed"
-        " thread. Then a smaller thread count is faster. The option `--consumer-threads` measures this.",
+        f" {count['tenuon_cpu']} threads (its default).",
+        "A kernel that uses all cores waits for its slowest thread, so one other busy program can make a short CPU"
+        " kernel many times slower. During the run the script regularly measures the load of other programs with one"
+        f" busy loop on each core. The limit for a quiet machine is {QUIET_CORES} CPU cores." + state,
         "All competitors of a float32 row and the float64 reference use the same rounded input values.",
         "The time of Tenuon for a polygon operator includes the panel geometry. The PyTorch competitor gets the"
         " prepared geometry.",
@@ -1398,6 +1455,7 @@ def run(args: argparse.Namespace, gate: Any) -> int:
         "row_notes": [f"`{r['operator']}` n={r['size']} {r['dtype']}: {n}" for r in records for n in r["notes"]],
         "missing": len(rows) - len(records), "seconds": sum(r["seconds"] for r in records),
     }
+    base["load"] = [r.get("other_cores", math.inf) for r in records]
     payload["method"] = method_lines(payload["config"], base)
     payload["coverage"] = note_lines(payload)
     payload["failing"] = failing_table(matrix_rows, payload["tolerance"])

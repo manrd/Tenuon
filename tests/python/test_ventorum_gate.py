@@ -3,7 +3,9 @@
 
 import itertools
 import json
+import math
 import multiprocessing
+import os
 import socket
 import subprocess
 import sys
@@ -387,11 +389,38 @@ def test_the_lock_is_held_in_turns(tmp_path):
             return True
 
     turns = rocm.Turns(str(path), 1000.0)
-    turns.hold()
+    assert turns.hold() and not turns.hold()
     assert not is_free()
     turns.release()
     assert is_free()
-    rocm.Turns(None, 1.0).hold()
+    assert turns.hold()
+    turns.release()
+    turns = rocm.Turns(None, 1000.0)
+    assert turns.hold() and not turns.hold()
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="this platform cannot bind a process to a core")
+def test_the_load_of_other_programs_is_measured():
+    # The load average and the process list of a virtual machine do not show the programs of its host.
+    core = min(os.sched_getaffinity(0))
+    code = f"import os; os.sched_setaffinity(0, {{{core}}})\nprint(flush=True)\nwhile True: pass"
+    with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE) as other:
+        try:
+            other.stdout.readline()
+            assert 0.25 < rocm.other_cores(0.2) <= len(os.sched_getaffinity(0))
+        finally:
+            other.kill()
+
+
+@pytest.mark.parametrize(("load", "text", "absent"), [
+    ([0.02, 0.114], "largest load of this run was 0.11 CPU cores. So the machine was quiet.", "can be faster"),
+    ([0.02, 1.02], "largest load of this run was 1.02 CPU cores. In 1 of 2 rows the load was larger", "was quiet"),
+    ([0.02, math.inf], "largest load of this run was 0.02 CPU cores. In 1 of 2 rows", "was quiet"),
+    ([math.inf], "In 1 of 1 rows the load was larger or not measured.", "largest load of this run"),
+])
+def test_the_report_tells_if_the_machine_was_quiet(load, text, absent):
+    lines = " ".join(" ".join(rocm.method_lines({"rounds": 15, "warmup": 3}, {"load": load})).split())
+    assert text in lines and absent not in lines
 
 
 def test_error_measures():
