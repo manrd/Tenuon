@@ -117,6 +117,25 @@ inline Segment2DSoA precompute_segments_2d_soa(
     return s;
 }
 
+// Far-field series helpers. See the far-field notes in laplace_2d.cuh.
+inline void avx2_far_wq(
+    __m256d xc, __m256d eta, __m256d rmid2, __m256d len,
+    __m256d& wr, __m256d& wi, __m256d& qr, __m256d& qi) noexcept {
+    const __m256d s = _mm256_div_pd(_mm256_mul_pd(_mm256_set1_pd(0.5), len), rmid2);
+    wr = _mm256_mul_pd(s, xc);
+    wi = _mm256_sub_pd(_mm256_setzero_pd(), _mm256_mul_pd(s, eta));
+    qr = _mm256_fmsub_pd(wr, wr, _mm256_mul_pd(wi, wi));
+    qi = _mm256_mul_pd(_mm256_set1_pd(2.0), _mm256_mul_pd(wr, wi));
+}
+
+// Complex Horner step: (ar + i ai) = c + (ar + i ai) (qr + i qi).
+inline void avx2_far_horner_step(
+    double c, __m256d qr, __m256d qi, __m256d& ar, __m256d& ai) noexcept {
+    const __m256d tr = _mm256_fmsub_pd(ar, qr, _mm256_mul_pd(ai, qi));
+    ai = _mm256_fmadd_pd(ar, qi, _mm256_mul_pd(ai, qr));
+    ar = _mm256_add_pd(_mm256_set1_pd(c), tr);
+}
+
 inline __m256d avx2_abs_pd(__m256d x) noexcept {
     return _mm256_andnot_pd(_mm256_set1_pd(-0.0), x);
 }
@@ -171,9 +190,43 @@ inline void avx2_eval_stream_linear_local(
     const __m256d far_mask = _mm256_cmp_pd(rmid2, _mm256_mul_pd(four, _mm256_mul_pd(len, len)), _CMP_GT_OQ);
     const int far_bits = _mm256_movemask_pd(far_mask);
 
+    const __m256d series_mask = _mm256_cmp_pd(
+        rmid2, _mm256_mul_pd(_mm256_set1_pd(laplace2d_far_radius2<double>()), _mm256_mul_pd(len, len)),
+        _CMP_GT_OQ);
+    const int series_bits = _mm256_movemask_pd(series_mask);
+    __m256d s_psi1 = _mm256_setzero_pd();
+    __m256d s_psi2 = _mm256_setzero_pd();
+    if (series_bits != 0) {
+        constexpr int nt = laplace2d_far_terms<double>();
+        __m256d wr, wi, qr, qi;
+        avx2_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+        __m256d cr = _mm256_set1_pd(laplace2d_far_coef_t<double>(nt - 1));
+        __m256d ci = _mm256_setzero_pd();
+        for (int j = nt - 2; j >= 0; --j) {
+            avx2_far_horner_step(laplace2d_far_coef_t<double>(j), qr, qi, cr, ci);
+        }
+        __m256d ur = _mm256_set1_pd(laplace2d_far_coef_u<double>(nt));
+        __m256d ui = _mm256_setzero_pd();
+        for (int j = nt - 1; j >= 0; --j) {
+            avx2_far_horner_step(laplace2d_far_coef_u<double>(j), qr, qi, ur, ui);
+        }
+        const __m256d t_re = _mm256_fmsub_pd(cr, qr, _mm256_mul_pd(ci, qi));
+        const __m256d p0 = _mm256_mul_pd(len, _mm256_fnmadd_pd(two, t_re, avx2_log_pd(rmid2)));
+        const __m256d p1l = _mm256_mul_pd(
+            _mm256_sub_pd(_mm256_setzero_pd(), len), _mm256_fmsub_pd(wr, ur, _mm256_mul_pd(wi, ui)));
+        const __m256d p0h = _mm256_mul_pd(half, p0);
+        s_psi1 = _mm256_mul_pd(k, _mm256_sub_pd(p0h, p1l));
+        s_psi2 = _mm256_mul_pd(k, _mm256_add_pd(p0h, p1l));
+        if (series_bits == 0xF) {
+            psi1 = s_psi1;
+            psi2 = s_psi2;
+            return;
+        }
+    }
+
     __m256d f_psi1 = _mm256_setzero_pd();
     __m256d f_psi2 = _mm256_setzero_pd();
-    if (far_bits != 0) {
+    if ((far_bits & ~series_bits) != 0) {
         const __m256d b = _mm256_sub_pd(xi, len);
         const __m256d rb2 = _mm256_max_pd(_mm256_fmadd_pd(b, b, _mm256_mul_pd(eta, eta)), tiny);
         const __m256d ra2 = _mm256_max_pd(_mm256_fmadd_pd(xi, xi, _mm256_mul_pd(eta, eta)), tiny);
@@ -195,13 +248,16 @@ inline void avx2_eval_stream_linear_local(
             _mm256_fnmadd_pd(xc, len, _mm256_mul_pd(_mm256_mul_pd(half, lam), coeff)));
         const __m256d p0h = _mm256_mul_pd(half, p0);
         const __m256d p1l = _mm256_mul_pd(p1, inv_len);
-        f_psi1 = _mm256_mul_pd(k, _mm256_sub_pd(p0h, p1l));
-        f_psi2 = _mm256_mul_pd(k, _mm256_add_pd(p0h, p1l));
+        f_psi1 = _mm256_blendv_pd(_mm256_mul_pd(k, _mm256_sub_pd(p0h, p1l)), s_psi1, series_mask);
+        f_psi2 = _mm256_blendv_pd(_mm256_mul_pd(k, _mm256_add_pd(p0h, p1l)), s_psi2, series_mask);
         if (far_bits == 0xF) {
             psi1 = f_psi1;
             psi2 = f_psi2;
             return;
         }
+    } else {
+        f_psi1 = s_psi1;
+        f_psi2 = s_psi2;
     }
 
     const __m256d b = _mm256_sub_pd(xi, len);
@@ -323,20 +379,57 @@ inline void avx2_eval_vel_linear_global(
     __m256d& g2y) noexcept {
     const __m256d half = _mm256_set1_pd(0.5);
     const __m256d k = _mm256_set1_pd(laplace2d_inv_2pi<double>());
-    const __m256d t2 = _mm256_sub_pd(xi, len);
+    const __m256d nk = _mm256_set1_pd(-laplace2d_inv_2pi<double>());
     const __m256d e2 = _mm256_mul_pd(eta, eta);
-    const __m256d r1 = _mm256_fmadd_pd(xi, xi, e2);
-    const __m256d r2 = _mm256_fmadd_pd(t2, t2, e2);
-    const __m256d i0 = _mm256_sub_pd(avx2_atan2_pd(eta, t2), avx2_atan2_pd(eta, xi));
-    const __m256d j0 = _mm256_mul_pd(half, avx2_log_pd(_mm256_div_pd(r1, r2)));
-    const __m256d i1 = _mm256_fnmadd_pd(eta, j0, _mm256_mul_pd(xi, i0));
-    const __m256d j1 = _mm256_fmadd_pd(eta, i0, _mm256_fmsub_pd(xi, j0, len));
-    const __m256d i1l = _mm256_mul_pd(i1, inv_len);
-    const __m256d j1l = _mm256_mul_pd(j1, inv_len);
-    const __m256d u1 = _mm256_mul_pd(k, _mm256_sub_pd(i0, i1l));
-    const __m256d u2 = _mm256_mul_pd(k, i1l);
-    const __m256d v1 = _mm256_mul_pd(k, _mm256_sub_pd(j1l, j0));
-    const __m256d v2 = _mm256_mul_pd(_mm256_sub_pd(_mm256_setzero_pd(), k), j1l);
+    const __m256d xc = _mm256_fnmadd_pd(half, len, xi);
+    const __m256d rmid2 = _mm256_fmadd_pd(xc, xc, e2);
+    const __m256d series_mask = _mm256_cmp_pd(
+        rmid2, _mm256_mul_pd(_mm256_set1_pd(laplace2d_far_radius2<double>()), _mm256_mul_pd(len, len)),
+        _CMP_GT_OQ);
+    const int series_bits = _mm256_movemask_pd(series_mask);
+    __m256d s_u1 = _mm256_setzero_pd();
+    __m256d s_u2 = _mm256_setzero_pd();
+    __m256d s_v1 = _mm256_setzero_pd();
+    __m256d s_v2 = _mm256_setzero_pd();
+    if (series_bits != 0) {
+        constexpr int nt = laplace2d_far_terms<double>();
+        __m256d wr, wi, qr, qi;
+        avx2_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+        __m256d br = _mm256_set1_pd(laplace2d_far_coef_s<double>(nt - 1));
+        __m256d bi = _mm256_setzero_pd();
+        for (int j = nt - 2; j >= 0; --j) {
+            avx2_far_horner_step(laplace2d_far_coef_s<double>(j), qr, qi, br, bi);
+        }
+        const __m256d sr = _mm256_fmsub_pd(br, qr, _mm256_mul_pd(bi, qi));
+        const __m256d si = _mm256_fmadd_pd(br, qi, _mm256_mul_pd(bi, qr));
+        const __m256d one_sr = _mm256_add_pd(_mm256_set1_pd(1.0), sr);
+        const __m256d i0h = _mm256_sub_pd(
+            _mm256_setzero_pd(), _mm256_fmadd_pd(wr, si, _mm256_mul_pd(wi, one_sr)));
+        const __m256d j0h = _mm256_fmsub_pd(wr, one_sr, _mm256_mul_pd(wi, si));
+        s_u1 = _mm256_mul_pd(k, _mm256_add_pd(i0h, si));
+        s_u2 = _mm256_mul_pd(k, _mm256_sub_pd(i0h, si));
+        s_v1 = _mm256_mul_pd(nk, _mm256_sub_pd(j0h, sr));
+        s_v2 = _mm256_mul_pd(nk, _mm256_add_pd(j0h, sr));
+    }
+    __m256d u1 = s_u1;
+    __m256d u2 = s_u2;
+    __m256d v1 = s_v1;
+    __m256d v2 = s_v2;
+    if (series_bits != 0xF) {
+        const __m256d t2 = _mm256_sub_pd(xi, len);
+        const __m256d r1 = _mm256_fmadd_pd(xi, xi, e2);
+        const __m256d r2 = _mm256_fmadd_pd(t2, t2, e2);
+        const __m256d i0 = _mm256_sub_pd(avx2_atan2_pd(eta, t2), avx2_atan2_pd(eta, xi));
+        const __m256d j0 = _mm256_mul_pd(half, avx2_log_pd(_mm256_div_pd(r1, r2)));
+        const __m256d i1 = _mm256_fnmadd_pd(eta, j0, _mm256_mul_pd(xi, i0));
+        const __m256d j1 = _mm256_fmadd_pd(eta, i0, _mm256_fmsub_pd(xi, j0, len));
+        const __m256d i1l = _mm256_mul_pd(i1, inv_len);
+        const __m256d j1l = _mm256_mul_pd(j1, inv_len);
+        u1 = _mm256_blendv_pd(_mm256_mul_pd(k, _mm256_sub_pd(i0, i1l)), s_u1, series_mask);
+        u2 = _mm256_blendv_pd(_mm256_mul_pd(k, i1l), s_u2, series_mask);
+        v1 = _mm256_blendv_pd(_mm256_mul_pd(k, _mm256_sub_pd(j1l, j0)), s_v1, series_mask);
+        v2 = _mm256_blendv_pd(_mm256_mul_pd(nk, j1l), s_v2, series_mask);
+    }
     g1x = _mm256_fnmadd_pd(v1, ty, _mm256_mul_pd(u1, tx));
     g1y = _mm256_fmadd_pd(v1, tx, _mm256_mul_pd(u1, ty));
     g2x = _mm256_fnmadd_pd(v2, ty, _mm256_mul_pd(u2, tx));

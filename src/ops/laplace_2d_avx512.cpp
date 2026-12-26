@@ -122,6 +122,25 @@ inline __m512d avx512_abs_pd(__m512d x) noexcept {
     return _mm512_andnot_pd(_mm512_set1_pd(-0.0), x);
 }
 
+// Far-field series helpers. See the far-field notes in laplace_2d.cuh.
+inline void avx512_far_wq(
+    __m512d xc, __m512d eta, __m512d rmid2, __m512d len,
+    __m512d& wr, __m512d& wi, __m512d& qr, __m512d& qi) noexcept {
+    const __m512d s = _mm512_div_pd(_mm512_mul_pd(_mm512_set1_pd(0.5), len), rmid2);
+    wr = _mm512_mul_pd(s, xc);
+    wi = _mm512_sub_pd(_mm512_setzero_pd(), _mm512_mul_pd(s, eta));
+    qr = _mm512_fmsub_pd(wr, wr, _mm512_mul_pd(wi, wi));
+    qi = _mm512_mul_pd(_mm512_set1_pd(2.0), _mm512_mul_pd(wr, wi));
+}
+
+// Complex Horner step: (ar + i ai) = c + (ar + i ai) (qr + i qi).
+inline void avx512_far_horner_step(
+    double c, __m512d qr, __m512d qi, __m512d& ar, __m512d& ai) noexcept {
+    const __m512d tr = _mm512_fmsub_pd(ar, qr, _mm512_mul_pd(ai, qi));
+    ai = _mm512_fmadd_pd(ar, qi, _mm512_mul_pd(ai, qr));
+    ar = _mm512_add_pd(_mm512_set1_pd(c), tr);
+}
+
 inline __m512d avx512_clean_eta_pd(__m512d eta, __m512d len, __m512d tol) noexcept {
     const __mmask8 mask =
         _mm512_cmp_pd_mask(avx512_abs_pd(eta), _mm512_mul_pd(tol, len), _CMP_LE_OQ);
@@ -174,9 +193,42 @@ inline void avx512_eval_stream_linear_local(
     const __mmask8 far_mask =
         _mm512_cmp_pd_mask(rmid2, _mm512_mul_pd(four, _mm512_mul_pd(len, len)), _CMP_GT_OQ);
 
+    const __mmask8 series_mask = _mm512_cmp_pd_mask(
+        rmid2, _mm512_mul_pd(_mm512_set1_pd(laplace2d_far_radius2<double>()), _mm512_mul_pd(len, len)),
+        _CMP_GT_OQ);
+    __m512d s_psi1 = _mm512_setzero_pd();
+    __m512d s_psi2 = _mm512_setzero_pd();
+    if (series_mask != 0U) {
+        constexpr int nt = laplace2d_far_terms<double>();
+        __m512d wr, wi, qr, qi;
+        avx512_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+        __m512d cr = _mm512_set1_pd(laplace2d_far_coef_t<double>(nt - 1));
+        __m512d ci = _mm512_setzero_pd();
+        for (int j = nt - 2; j >= 0; --j) {
+            avx512_far_horner_step(laplace2d_far_coef_t<double>(j), qr, qi, cr, ci);
+        }
+        __m512d ur = _mm512_set1_pd(laplace2d_far_coef_u<double>(nt));
+        __m512d ui = _mm512_setzero_pd();
+        for (int j = nt - 1; j >= 0; --j) {
+            avx512_far_horner_step(laplace2d_far_coef_u<double>(j), qr, qi, ur, ui);
+        }
+        const __m512d t_re = _mm512_fmsub_pd(cr, qr, _mm512_mul_pd(ci, qi));
+        const __m512d p0 = _mm512_mul_pd(len, _mm512_fnmadd_pd(two, t_re, avx512_log_pd(rmid2)));
+        const __m512d p1l = _mm512_mul_pd(
+            _mm512_sub_pd(_mm512_setzero_pd(), len), _mm512_fmsub_pd(wr, ur, _mm512_mul_pd(wi, ui)));
+        const __m512d p0h = _mm512_mul_pd(half, p0);
+        s_psi1 = _mm512_mul_pd(k, _mm512_sub_pd(p0h, p1l));
+        s_psi2 = _mm512_mul_pd(k, _mm512_add_pd(p0h, p1l));
+        if (series_mask == 0xFFU) {
+            psi1 = s_psi1;
+            psi2 = s_psi2;
+            return;
+        }
+    }
+
     __m512d f_psi1 = _mm512_setzero_pd();
     __m512d f_psi2 = _mm512_setzero_pd();
-    if (far_mask != 0U) {
+    if ((far_mask & static_cast<__mmask8>(~series_mask)) != 0U) {
         const __m512d b = _mm512_sub_pd(xi, len);
         const __m512d rb2 = _mm512_max_pd(_mm512_fmadd_pd(b, b, _mm512_mul_pd(eta, eta)), tiny);
         const __m512d ra2 = _mm512_max_pd(_mm512_fmadd_pd(xi, xi, _mm512_mul_pd(eta, eta)), tiny);
@@ -200,13 +252,16 @@ inline void avx512_eval_stream_linear_local(
             _mm512_fnmadd_pd(xc, len, _mm512_mul_pd(_mm512_mul_pd(half, lam), coeff)));
         const __m512d p0h = _mm512_mul_pd(half, p0);
         const __m512d p1l = _mm512_mul_pd(p1, inv_len);
-        f_psi1 = _mm512_mul_pd(k, _mm512_sub_pd(p0h, p1l));
-        f_psi2 = _mm512_mul_pd(k, _mm512_add_pd(p0h, p1l));
+        f_psi1 = _mm512_mask_blend_pd(series_mask, _mm512_mul_pd(k, _mm512_sub_pd(p0h, p1l)), s_psi1);
+        f_psi2 = _mm512_mask_blend_pd(series_mask, _mm512_mul_pd(k, _mm512_add_pd(p0h, p1l)), s_psi2);
         if (far_mask == 0xFFU) {
             psi1 = f_psi1;
             psi2 = f_psi2;
             return;
         }
+    } else {
+        f_psi1 = s_psi1;
+        f_psi2 = s_psi2;
     }
 
     const __m512d b = _mm512_sub_pd(xi, len);
@@ -329,20 +384,56 @@ inline void avx512_eval_vel_linear_global(
     __m512d& g2y) noexcept {
     const __m512d half = _mm512_set1_pd(0.5);
     const __m512d k = _mm512_set1_pd(laplace2d_inv_2pi<double>());
-    const __m512d t2 = _mm512_sub_pd(xi, len);
+    const __m512d nk = _mm512_set1_pd(-laplace2d_inv_2pi<double>());
     const __m512d e2 = _mm512_mul_pd(eta, eta);
-    const __m512d r1 = _mm512_fmadd_pd(xi, xi, e2);
-    const __m512d r2 = _mm512_fmadd_pd(t2, t2, e2);
-    const __m512d i0 = _mm512_sub_pd(avx512_atan2_pd(eta, t2), avx512_atan2_pd(eta, xi));
-    const __m512d j0 = _mm512_mul_pd(half, avx512_log_pd(_mm512_div_pd(r1, r2)));
-    const __m512d i1 = _mm512_fnmadd_pd(eta, j0, _mm512_mul_pd(xi, i0));
-    const __m512d j1 = _mm512_fmadd_pd(eta, i0, _mm512_fmsub_pd(xi, j0, len));
-    const __m512d i1l = _mm512_mul_pd(i1, inv_len);
-    const __m512d j1l = _mm512_mul_pd(j1, inv_len);
-    const __m512d u1 = _mm512_mul_pd(k, _mm512_sub_pd(i0, i1l));
-    const __m512d u2 = _mm512_mul_pd(k, i1l);
-    const __m512d v1 = _mm512_mul_pd(k, _mm512_sub_pd(j1l, j0));
-    const __m512d v2 = _mm512_mul_pd(_mm512_sub_pd(_mm512_setzero_pd(), k), j1l);
+    const __m512d xc = _mm512_fnmadd_pd(half, len, xi);
+    const __m512d rmid2 = _mm512_fmadd_pd(xc, xc, e2);
+    const __mmask8 series_mask = _mm512_cmp_pd_mask(
+        rmid2, _mm512_mul_pd(_mm512_set1_pd(laplace2d_far_radius2<double>()), _mm512_mul_pd(len, len)),
+        _CMP_GT_OQ);
+    __m512d s_u1 = _mm512_setzero_pd();
+    __m512d s_u2 = _mm512_setzero_pd();
+    __m512d s_v1 = _mm512_setzero_pd();
+    __m512d s_v2 = _mm512_setzero_pd();
+    if (series_mask != 0U) {
+        constexpr int nt = laplace2d_far_terms<double>();
+        __m512d wr, wi, qr, qi;
+        avx512_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+        __m512d br = _mm512_set1_pd(laplace2d_far_coef_s<double>(nt - 1));
+        __m512d bi = _mm512_setzero_pd();
+        for (int j = nt - 2; j >= 0; --j) {
+            avx512_far_horner_step(laplace2d_far_coef_s<double>(j), qr, qi, br, bi);
+        }
+        const __m512d sr = _mm512_fmsub_pd(br, qr, _mm512_mul_pd(bi, qi));
+        const __m512d si = _mm512_fmadd_pd(br, qi, _mm512_mul_pd(bi, qr));
+        const __m512d one_sr = _mm512_add_pd(_mm512_set1_pd(1.0), sr);
+        const __m512d i0h = _mm512_sub_pd(
+            _mm512_setzero_pd(), _mm512_fmadd_pd(wr, si, _mm512_mul_pd(wi, one_sr)));
+        const __m512d j0h = _mm512_fmsub_pd(wr, one_sr, _mm512_mul_pd(wi, si));
+        s_u1 = _mm512_mul_pd(k, _mm512_add_pd(i0h, si));
+        s_u2 = _mm512_mul_pd(k, _mm512_sub_pd(i0h, si));
+        s_v1 = _mm512_mul_pd(nk, _mm512_sub_pd(j0h, sr));
+        s_v2 = _mm512_mul_pd(nk, _mm512_add_pd(j0h, sr));
+    }
+    __m512d u1 = s_u1;
+    __m512d u2 = s_u2;
+    __m512d v1 = s_v1;
+    __m512d v2 = s_v2;
+    if (series_mask != 0xFFU) {
+        const __m512d t2 = _mm512_sub_pd(xi, len);
+        const __m512d r1 = _mm512_fmadd_pd(xi, xi, e2);
+        const __m512d r2 = _mm512_fmadd_pd(t2, t2, e2);
+        const __m512d i0 = _mm512_sub_pd(avx512_atan2_pd(eta, t2), avx512_atan2_pd(eta, xi));
+        const __m512d j0 = _mm512_mul_pd(half, avx512_log_pd(_mm512_div_pd(r1, r2)));
+        const __m512d i1 = _mm512_fnmadd_pd(eta, j0, _mm512_mul_pd(xi, i0));
+        const __m512d j1 = _mm512_fmadd_pd(eta, i0, _mm512_fmsub_pd(xi, j0, len));
+        const __m512d i1l = _mm512_mul_pd(i1, inv_len);
+        const __m512d j1l = _mm512_mul_pd(j1, inv_len);
+        u1 = _mm512_mask_blend_pd(series_mask, _mm512_mul_pd(k, _mm512_sub_pd(i0, i1l)), s_u1);
+        u2 = _mm512_mask_blend_pd(series_mask, _mm512_mul_pd(k, i1l), s_u2);
+        v1 = _mm512_mask_blend_pd(series_mask, _mm512_mul_pd(k, _mm512_sub_pd(j1l, j0)), s_v1);
+        v2 = _mm512_mask_blend_pd(series_mask, _mm512_mul_pd(nk, j1l), s_v2);
+    }
     g1x = _mm512_fnmadd_pd(v1, ty, _mm512_mul_pd(u1, tx));
     g1y = _mm512_fmadd_pd(v1, tx, _mm512_mul_pd(u1, ty));
     g2x = _mm512_fnmadd_pd(v2, ty, _mm512_mul_pd(u2, tx));

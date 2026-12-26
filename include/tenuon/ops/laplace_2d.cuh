@@ -5,14 +5,17 @@
 //
 // Evaluates exact closed-form stream-function and velocity Green's integrals
 // over 2D line segments with linear or constant density, using local-frame
-// antiderivatives in the near field and cancellation-free regrouped forms
-// beyond two segment lengths from the segment midpoint.
+// antiderivatives in the near field, regrouped forms beyond two segment
+// lengths from the segment midpoint, and cancellation-free multipole series
+// in powers of (len / (2 z))^2 beyond four segment lengths.
 //
 // References:
 //   - J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., Cambridge
 //     University Press, 2001, chapters 10 and 11.
 //   - M. Drela, XFOIL: An analysis and design system for low Reynolds number
 //     airfoils, Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
+//   - M. Abramowitz and I. A. Stegun, Handbook of Mathematical Functions,
+//     Dover, 1964, sections 4.1 and 4.6 (series of log(1 + x) and atanh(x)).
 
 #include <cmath>
 #include <cstdint>
@@ -106,6 +109,70 @@ TENUON_HD TENUON_FORCEINLINE Real laplace2d_round(Real x) noexcept {
     return std::round(x);
 }
 
+// Far-field series (|z| > 4 len, with z the target position relative to the
+// segment midpoint in the local frame). Let h = len / 2, w = h / z and
+// q = w * w. Then |q| <= 1/64 and, from the Taylor series of log(1 - s / z):
+//   F = int_{-h}^{h} dsigma / (z - sigma)   = 2 w (1 + S),
+//   int_{-h}^{h} sigma dsigma / (z - sigma) = len S,
+//   int_{-h}^{h} log(z - sigma) dsigma      = len (log z - T),
+//   int_{-h}^{h} sigma log(z - sigma) dsigma = -h len w U,
+// with S = sum_{k>=1} q^k / (2k + 1), T = sum_{k>=1} q^k / (2k (2k + 1)) and
+// U = sum_{k>=0} q^k / ((2k + 1) (2k + 3)). These forms have no cancellation.
+// The closed forms subtract O(len) terms to get a much smaller result, and lose
+// a factor |z| / len (stream function) or (|z| / len)^2 (velocity) of precision.
+// The term count gives a truncation error below the unit roundoff of Real.
+
+/// Squared far-field radius in units of the segment length.
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE constexpr Real laplace2d_far_radius2() noexcept {
+    return Real(16);
+}
+
+/// Number of series terms for the far-field forms.
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE constexpr int laplace2d_far_terms() noexcept {
+    return std::is_same_v<Real, double> ? 9 : 4;
+}
+
+/// Coefficient k of S / q: 1 / (2k + 3).
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE constexpr Real laplace2d_far_coef_s(int k) noexcept {
+    return Real(1) / Real(2 * k + 3);
+}
+
+/// Coefficient k of T / q: 1 / ((2k + 2) (2k + 3)).
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE constexpr Real laplace2d_far_coef_t(int k) noexcept {
+    return Real(1) / Real((2 * k + 2) * (2 * k + 3));
+}
+
+/// Coefficient k of U: 1 / ((2k + 1) (2k + 3)).
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE constexpr Real laplace2d_far_coef_u(int k) noexcept {
+    return Real(1) / Real((2 * k + 1) * (2 * k + 3));
+}
+
+/// Computes w = h / z and q = w * w for z = xc + i eta, with rmid2 = |z|^2.
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE void laplace2d_far_wq(
+    Real xc, Real eta, Real rmid2, Real len, Real& wr, Real& wi, Real& qr, Real& qi) noexcept {
+    const Real s = Real(0.5) * len / rmid2;
+    wr = s * xc;
+    wi = -s * eta;
+    qr = tenuon::core::Math<Real>::mul_add(wr, wr, -(wi * wi));
+    qi = Real(2) * wr * wi;
+}
+
+/// One complex Horner step b = coef + b * q of the far-field series (coef is real).
+template <typename Real>
+TENUON_HD TENUON_FORCEINLINE void laplace2d_horner_step(
+    Real& br, Real& bi, Real qr, Real qi, Real coef) noexcept {
+    using M = tenuon::core::Math<Real>;
+    const Real re = M::mul_add(br, qr, M::mul_add(-bi, qi, coef));
+    bi = M::mul_add(br, qi, bi * qr);
+    br = re;
+}
+
 template <typename Real>
 TENUON_HD TENUON_FORCEINLINE Segment2DGeom<Real> make_segment_2d_geom(
     Real sx, Real sy, Real ex, Real ey) noexcept {
@@ -146,7 +213,32 @@ TENUON_HD TENUON_FORCEINLINE void eval_stream_linear_local(
     Real xi, Real eta, Real len, Real inv_len, Real& psi1, Real& psi2) noexcept {
     const Real k = laplace2d_inv_4pi<Real>();
     const Real xc = xi - Real(0.5) * len;
-    if (xc * xc + eta * eta > Real(4) * len * len) {
+    const Real rmid2 = xc * xc + eta * eta;
+    if (rmid2 > laplace2d_far_radius2<Real>() * len * len) {
+        constexpr int nt = laplace2d_far_terms<Real>();
+        Real wr = Real(0);
+        Real wi = Real(0);
+        Real qr = Real(0);
+        Real qi = Real(0);
+        laplace2d_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+        Real cr = laplace2d_far_coef_t<Real>(nt - 1);
+        Real ci = Real(0);
+        TENUON_UNROLL
+        for (int j = nt - 2; j >= 0; --j) {
+            laplace2d_horner_step(cr, ci, qr, qi, laplace2d_far_coef_t<Real>(j));
+        }
+        Real ur = laplace2d_far_coef_u<Real>(nt);
+        Real ui = Real(0);
+        TENUON_UNROLL
+        for (int j = nt - 1; j >= 0; --j) {
+            laplace2d_horner_step(ur, ui, qr, qi, laplace2d_far_coef_u<Real>(j));
+        }
+        const Real t_re = cr * qr - ci * qi;
+        const Real p0 = len * (laplace2d_log(rmid2) - Real(2) * t_re);
+        const Real p1_over_l = -len * (wr * ur - wi * ui);
+        psi1 = k * (Real(0.5) * p0 - p1_over_l);
+        psi2 = k * (Real(0.5) * p0 + p1_over_l);
+    } else if (rmid2 > Real(4) * len * len) {
         const Real tiny = laplace2d_tiny<Real>();
         const Real b = xi - len;
         Real rb2 = b * b + eta * eta;
@@ -306,6 +398,42 @@ TENUON_HD TENUON_FORCEINLINE void eval_vel_linear_global(
             g2x = u2 * tx - v2 * ty;
             g2y = u2 * ty + v2 * tx;
             (void)inv_len;
+            return;
+        }
+    } else {
+        // In float64 the closed form loses a factor (r / len)^2 of precision. The
+        // series has no cancellation. With F and S as in the notes above:
+        // i0 = -Im F, j0 = Re F, i1 / len = i0 / 2 - Im S, j1 / len = j0 / 2 + Re S.
+        using M = tenuon::core::Math<Real>;
+        const Real xc = xi - Real(0.5) * len;
+        const Real rmid2 = M::mul_add(xc, xc, eta * eta);
+        if (rmid2 > laplace2d_far_radius2<Real>() * len * len) {
+            constexpr int nt = laplace2d_far_terms<Real>();
+            Real wr = Real(0);
+            Real wi = Real(0);
+            Real qr = Real(0);
+            Real qi = Real(0);
+            laplace2d_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+            Real br = laplace2d_far_coef_s<Real>(nt - 1);
+            Real bi = Real(0);
+            TENUON_UNROLL
+            for (int j = nt - 2; j >= 0; --j) {
+                laplace2d_horner_step(br, bi, qr, qi, laplace2d_far_coef_s<Real>(j));
+            }
+            const Real sr = M::mul_add(br, qr, -(bi * qi));
+            const Real si = M::mul_add(br, qi, bi * qr);
+            const Real one_sr = Real(1) + sr;
+            const Real i0h = -M::mul_add(wr, si, wi * one_sr);
+            const Real j0h = M::mul_add(wr, one_sr, -(wi * si));
+            const Real k = laplace2d_inv_2pi<Real>();
+            const Real u1 = k * (i0h + si);
+            const Real u2 = k * (i0h - si);
+            const Real v1 = -k * (j0h - sr);
+            const Real v2 = -k * (j0h + sr);
+            g1x = u1 * tx - v1 * ty;
+            g1y = u1 * ty + v1 * tx;
+            g2x = u2 * tx - v2 * ty;
+            g2y = u2 * ty + v2 * tx;
             return;
         }
     }
