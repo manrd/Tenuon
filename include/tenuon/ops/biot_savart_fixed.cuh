@@ -354,14 +354,17 @@ __global__ void __launch_bounds__(4 * kLanes) biot_savart_2d_proj_fixed_kernel(
 
 /// Launch biot_savart_2d_proj_fixed_kernel. A wave evaluates two targets, or eight targets when
 /// the problem then still fills the device. The waves of a block share the sources, because
-/// short waves finish at almost the same time.
-inline void biot_savart_2d_proj_fixed_rocm(
-    const OrientedTargetView<double>& targets,
-    const Line2DSourceView<double>& sources,
-    const tenuon::core::Vec3<double>& axis,
-    const TargetCoreView<double>& target_core,
-    double* TENUON_RESTRICT out,
+/// short waves finish at almost the same time. The function is a template, so that only a
+/// translation unit that calls it compiles the kernels.
+template <typename Real>
+void biot_savart_2d_proj_fixed_rocm(
+    const OrientedTargetView<Real>& targets,
+    const Line2DSourceView<Real>& sources,
+    const tenuon::core::Vec3<Real>& axis,
+    const TargetCoreView<Real>& target_core,
+    Real* TENUON_RESTRICT out,
     const tenuon::core::Stream& stream) {
+    static_assert(std::is_same_v<Real, double>);
     constexpr int kBlock = 4 * kLanes;
     const bool cross = target_core.use_cross_group && target_core.target_rc2 != nullptr &&
                        (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
