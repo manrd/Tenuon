@@ -466,9 +466,10 @@ TENUON_HD FormResult evaluate_fixed(
         const int k = (index / 4) % 8;
         const double size = ::fmax(::fmax(::fabs(xp.x), ::fabs(xp.y)), ::fabs(xp.z));
         const int scale = td::fixed_scale(static_cast<float>(size)) + ((k == 7) ? 12 : (k % 4));
+        td::FixedFarSource source{};
         td::FixedFarPanel p{};
-        const bool ok = opt.ratio >= td::kMinFixedFarRatio &&
-                        td::make_fixed_far_panel(e, opt.mode == FarFieldMode::Quadrupole, scale, p) &&
+        td::make_fixed_far_source(e, opt.mode == FarFieldMode::Quadrupole, source);
+        const bool ok = opt.ratio >= td::kMinFixedFarRatio && td::place_fixed_far_panel(source, scale, p) &&
                         td::eval_fixed_far_panel<kWhat>(p, td::fixed_point(xp, scale), r.value);
         r.field = ok ? 1 : 3;
     } else {

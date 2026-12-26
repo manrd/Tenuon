@@ -39,9 +39,9 @@ inline constexpr double kMinFixedFarRatio = 4.0;
 inline constexpr int kNoFixedScale = 1000;
 
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE int fixed_scale(float size) noexcept {
-    const int e = static_cast<int>(__builtin_bit_cast(std::uint32_t, size) >> 23) - 126;
-    // Zero, infinity and NaN are outside of the limits.
-    return (size > 0x1p-100F && size < 0x1p100F) ? e : kNoFixedScale;
+    const float s = ::fmaxf(size, 0x1p-99F);
+    const int e = static_cast<int>(__builtin_bit_cast(std::uint32_t, s) >> 23) - 126;
+    return (s < 0x1p100F) ? e : kNoFixedScale;
 }
 
 /// Coordinates in units of 2^(e - 61).
@@ -63,34 +63,44 @@ struct FloatDigits {
     return {h, static_cast<float>(h), static_cast<float>(static_cast<std::int32_t>(low_word(u)))};
 }
 
-/// Polygon data for the far field in fixed-point numbers.
-struct FixedFarPanel {
-    FixedPoint center;       // 2^(S - 61)
-    std::uint32_t shift;     // S - E for the scale E of the targets.
+/// Shape of a polygon for the far field in fixed-point numbers. 2^D is above its diameter.
+struct FixedFarShape {
     FloatDigits u[3], v[3];  // u and v of the header comment divided by 2^D, 2^-61.
     FloatDigits n[3];        // Unit normal, 2^-61.
     std::uint64_t area;      // Mantissa of A / (4 pi), 2^-63.
     std::int64_t hs, hd;     // 1/2 - h / 4^D and 1/2 - 3 h / 4^D, 2^-56.
-    int size;                // S + 1 - D.
+};
+
+/// Polygon data without a relation to the scale of the targets.
+struct FixedFarSource {
+    FixedFarShape shape;
+    tenuon::core::Vec3<double> center;
+    int scale;     // Exponent for the coordinates of the center.
+    int diameter;  // D
+    int exponent;  // A / (4 pi) = area 2^(exponent - 63).
+    int valid;     // Zero when the fixed-point functions do not apply.
+};
+
+/// Polygon data for targets with a given scale.
+struct FixedFarPanel {
+    FixedFarShape shape;
+    FixedPoint center;    // 2^(S - 61)
+    std::uint32_t shift;  // S - E for the scale E of the targets.
+    int size;             // S + 1 - D.
     int exponent_s, exponent_d;
 };
 
-/// Derive the far-field data for targets with the scale `e_target`. The return value is false when
-/// the fixed-point functions do not apply.
+/// Derive the far-field data of a polygon.
 template <class Element>
-[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool make_fixed_far_panel(
-    const Element& elem, bool quadrupole, int e_target, FixedFarPanel& p) noexcept {
+TENUON_HD TENUON_FORCEINLINE void make_fixed_far_source(
+    const Element& elem, bool quadrupole, FixedFarSource& p) noexcept {
     constexpr double kInv4Pi = 0.07957747154594766788444188168626;
     const tenuon::core::Vec3<double>& c = elem.far_center;
-    const float size = ::fmaxf(::fmaxf(::fabsf(static_cast<float>(c.x)), ::fabsf(static_cast<float>(c.y))),
-                               ::fabsf(static_cast<float>(c.z)));
-    const int e_center = static_cast<int>(__builtin_bit_cast(std::uint32_t, size) >> 23) - 126;
-    const int s = e_center > e_target ? e_center : e_target;
-    p.center = fixed_point(c, s);
-    p.shift = static_cast<std::uint32_t>(s - e_target < 63 ? s - e_target : 63);
-    // 2^D is above the diameter.
+    p.center = c;
+    p.scale = fixed_scale(::fmaxf(
+        ::fmaxf(::fabsf(static_cast<float>(c.x)), ::fabsf(static_cast<float>(c.y))), ::fabsf(static_cast<float>(c.z))));
     const std::uint32_t eb = (high_bits_f64(elem.diameter) >> 20) & 0x7FFU;
-    const int d = static_cast<int>(eb) - 1022;
+    p.diameter = static_cast<int>(eb) - 1022;
     const double inv_d = f64_of_bits(static_cast<std::uint64_t>((2045U - eb) & 0x7FFU) << 52);
     const double inv_a = scaled_reciprocal_f64(elem.area, inv_d * inv_d);
     const bool positive = elem.q_xx > 0.0;
@@ -106,24 +116,34 @@ template <class Element>
         out[1] = float_digits(fixed_from_f64(a.y, 1024U));
         out[2] = float_digits(fixed_from_f64(a.z, 1024U));
     };
-    digits((elem.e1 + elem.e2 * m) * su, p.u);
-    digits(elem.e2 * sv, p.v);
-    digits(elem.normal, p.n);
+    digits((elem.e1 + elem.e2 * m) * su, p.shape.u);
+    digits(elem.e2 * sv, p.shape.v);
+    digits(elem.normal, p.shape.n);
     const double h = quadrupole ? 0.5 * inv_a * (elem.q_xx + elem.q_yy) : 0.0;
     const std::int64_t hf = fixed_from_f64(h, 1029U);
-    p.hs = (std::int64_t{1} << 55) - hf;
-    p.hd = (std::int64_t{1} << 55) - 3 * hf;
+    p.shape.hs = (std::int64_t{1} << 55) - hf;
+    p.shape.hd = (std::int64_t{1} << 55) - 3 * hf;
     const std::uint64_t ab = bits_of_f64(kInv4Pi * elem.area);
     const std::uint32_t ea = static_cast<std::uint32_t>(ab >> 52);
-    p.area = ((ab & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL) << 10;
-    const int exponent = static_cast<int>(ea) - 1022;  // A / (4 pi) = area 2^(exponent - 63)
-    p.size = s + 1 - d;
-    p.exponent_s = exponent - (s + 1) - 59;
-    p.exponent_d = exponent - 2 * (s + 1) - 57;
-    const int limit = 300;
-    return (e_target != kNoFixedScale) & (size < 0x1p100F) & (eb > 1023U - 100U) & (eb < 1023U + 100U) &
-           (ea > 1023U - 300U) & (ea < 1023U + 300U) & (s > -limit) & positive & (w >= -1.0e-13 * elem.q_xx) &
-           (h < 0.125);
+    p.shape.area = ((ab & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL) << 10;
+    p.exponent = static_cast<int>(ea) - 1022;
+    const bool valid = (p.scale != kNoFixedScale) & (eb > 1023U - 100U) & (eb < 1023U + 100U) &
+                       (ea > 1023U - 300U) & (ea < 1023U + 300U) & positive & (w >= -1.0e-13 * elem.q_xx) & (h < 0.125);
+    p.valid = valid ? 1 : 0;
+}
+
+/// Relate the data of a polygon to targets with the scale `e_target`. The return value is false when
+/// the fixed-point functions do not apply.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool place_fixed_far_panel(
+    const FixedFarSource& source, int e_target, FixedFarPanel& p) noexcept {
+    const int s = source.scale > e_target ? source.scale : e_target;
+    p.shape = source.shape;
+    p.center = fixed_point(source.center, s);
+    p.shift = static_cast<std::uint32_t>(s - e_target < 63 ? s - e_target : 63);
+    p.size = s + 1 - source.diameter;
+    p.exponent_s = source.exponent - (s + 1) - 59;
+    p.exponent_d = source.exponent - 2 * (s + 1) - 57;
+    return (source.valid != 0) & (e_target != kNoFixedScale);
 }
 
 /// (a 2^left) 2^-right for a signed number.
@@ -197,26 +217,26 @@ template <int kWhat>
     const auto upper = [](std::int64_t a) {
         return float_digits(static_cast<std::int64_t>(static_cast<std::uint64_t>(a) << 3));
     };
-    const FloatDigits xu = upper(dot_digits(r, p.u));
-    const FloatDigits xv = upper(dot_digits(r, p.v));
+    const FloatDigits xu = upper(dot_digits(r, p.shape.u));
+    const FloatDigits xv = upper(dot_digits(r, p.shape.v));
     std::int64_t form = wide_product_signed(xu.h, xu.h);
     form += wide_product_signed(xv.h, xv.h);
     form += static_cast<std::int32_t>(::fmaf(xu.hf, xu.lf, xv.hf * xv.lf) * 0x1p-31F);  // 2^-60
     const std::uint64_t a = mul_high_fixed(static_cast<std::uint64_t>(form), t);        // 2^-56
     const std::uint32_t down = static_cast<std::uint32_t>(2 * j - 2) & 63U;
-    const std::uint64_t scale = mul_high_fixed(scale_fixed(p.area, q << 16), root) << 1;  // 2^-61
+    const std::uint64_t scale = mul_high_fixed(scale_fixed(p.shape.area, q << 16), root) << 1;  // 2^-61
     if constexpr ((kWhat & kPanelSingle) != 0) {
         // The offset 1/2 makes the factor positive.
-        const std::uint64_t g = (a + static_cast<std::uint64_t>(p.hs)) << 6;
+        const std::uint64_t g = (a + static_cast<std::uint64_t>(p.shape.hs)) << 6;
         const std::int64_t c = static_cast<std::int64_t>(mul_high_fixed(g, t) - (t >> 3));  // 2^-58
         const std::uint64_t sum = (1ULL << 62) + static_cast<std::uint64_t>(scaled_right(c, 2U, down));
         out.phi_s = -f64_from_fixed(mul_high_fixed(scale, sum), p.exponent_s + k);
     }
     if constexpr ((kWhat & kPanelDouble) != 0) {
-        const std::uint64_t g = (5U * a + static_cast<std::uint64_t>(p.hd)) << 5;
+        const std::uint64_t g = (5U * a + static_cast<std::uint64_t>(p.shape.hd)) << 5;
         const std::int64_t c = static_cast<std::int64_t>(mul_high_fixed(g, t) - (t >> 4));  // 2^-57
         const std::uint64_t sum = (1ULL << 62) + static_cast<std::uint64_t>(scaled_right(c, 3U, down));
-        const std::int64_t zn = dot_digits(r, p.n);
+        const std::int64_t zn = dot_digits(r, p.shape.n);
         const std::int64_t sign = zn >> 63;
         const std::uint64_t za = static_cast<std::uint64_t>((zn ^ sign) - sign) << 3;  // 2^-62
         const std::uint64_t cube = mul_high_fixed(mul_high_fixed(scale, sum) << 2, t) << 2;  // 2^-59

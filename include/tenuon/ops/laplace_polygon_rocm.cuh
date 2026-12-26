@@ -47,6 +47,14 @@ struct PanelOptions {
     return opt;
 }
 
+/// Weighted polygon sets of one kernel launch.
+struct PanelSets {
+    static constexpr int kMax = 4;
+    const Polygon3DElement<double>* elems[kMax];
+    double weight[kMax];
+    int count;
+};
+
 /// Target in shared memory: float64 coordinates, their float32 values and their fixed-point
 /// values in units of 2^(E - 61) with the common exponent E of the block.
 struct PanelTarget {
@@ -118,6 +126,12 @@ __device__ __forceinline__ void eval_panel_reference(
     }
 }
 
+}  // namespace tenuon::ops::detail
+
+#include "tenuon/ops/laplace_polygon_sum_rocm.cuh"
+
+namespace tenuon::ops::detail {
+
 /// Evaluate one polygon for `count` targets (at most 64) and call store(index, values). `scale` is
 /// the exponent of the fixed-point coordinates.
 template <int kWhat, class Store>
@@ -171,9 +185,10 @@ __device__ __forceinline__ void sweep_panel(
             }
         }
         if ((far != 0U) & (scale != kNoFixedScale) & (opt.far_field_ratio >= kMinFixedFarRatio)) {
+            FixedFarSource source;
             FixedFarPanel panel;
-            const bool quadrupole = opt.far_mode == FarFieldMode::Quadrupole;
-            std::uint64_t todo = make_fixed_far_panel(elem, quadrupole, scale, panel) ? far : 0U;
+            make_fixed_far_source(elem, opt.far_mode == FarFieldMode::Quadrupole, source);
+            std::uint64_t todo = place_fixed_far_panel(source, scale, panel) ? far : 0U;
             while (todo != 0U) {
                 const int t = __ffsll(static_cast<long long>(todo)) - 1;
                 const std::uint64_t bit = todo & (~todo + 1U);
@@ -277,14 +292,6 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_matrix_kerne
         }
     });
 }
-
-/// Weighted polygon sets of one kernel launch.
-struct PanelSets {
-    static constexpr int kMax = 4;
-    const Polygon3DElement<double>* elems[kMax];
-    double weight[kMax];
-    int count;
-};
 
 /// Kernel for the weighted sum of double-layer matrices. The blocks are those of the matrix kernel.
 /// The first set writes the output, or adds to it with `accumulate`. The other sets add to it.
@@ -542,7 +549,7 @@ void launch_panel_sets(
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
-/// Launch the sum kernel.
+/// Launch the sum kernel, or the kernels for prepared polygons when they apply.
 template <int kSum, bool kMatrix, typename OutReal>
 void launch_panel_sum(
     tenuon::core::ConstVec3AoS<double> targets,
@@ -554,6 +561,13 @@ void launch_panel_sum(
     const tenuon::core::MatrixView<OutReal>& matrix,
     double* out_sum,
     const tenuon::core::Stream& stream) {
+    if constexpr (!kMatrix) {
+        const PanelOptions prepared = with_panel_spread(opt);
+        if (panel_part_sum_applies(targets.size, sets, n_polys, n_cols, prepared)) {
+            launch_panel_part_sum<kSum>(targets, sets, n_polys, prepared, density, n_cols, out_sum, stream);
+            return;
+        }
+    }
     constexpr int kBlock = 128;
     constexpr int kMaxGroup = 16;
     const int group = panel_block_targets(targets.size, kMaxGroup);

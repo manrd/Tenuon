@@ -224,6 +224,40 @@ def test_products_match_cpu(dtype, n_t, n_s):
                     _assert_same(got[1], ref[1], "float64", f"pair system sum {layout} {what}")
 
 
+@pytest.mark.parametrize("n_t,n_s", [(950, 900), (6300, 130), (130, 6300)])
+def test_large_products_match_cpu(n_t, n_s):
+    """Products with many pairs use prepared polygons. They agree with the CPU backend and are
+    repeatable, also for undefined targets and for blocks with very different coordinates."""
+    torch = _torch_gpu()
+    targets, host, _, dev = _geometry(torch, n_t, n_s)
+    _, host_b, _, dev_b = _geometry(torch, n_t, n_s, seed=23)
+    targets[5, 1] = np.nan
+    targets[70, 2] = np.inf
+    targets[-1] = (4.0e5, -3.0, 2.0)
+    dev_targets = _device(torch, targets)[0]
+    rng = np.random.default_rng(9)
+    for options in ({}, {"far_field_mode": "monopole", "far_field_ratio": 4.0}, {"far_field_ratio": 20.0}):
+        order = {
+            "far_field_ratio": options.get("far_field_ratio", 5.0),
+            "far_field_order": options.get("far_field_mode", "quadrupole"),
+        }
+        for columns in (1, 6, 8):
+            density = rng.normal(size=(n_s, columns) if columns > 1 else n_s)
+            dev_density = _device(torch, density)[0]
+            what = f"{columns} columns {options}"
+            ref = ops.laplace_polygon_single_matvec(targets, host, density, **options)
+            got = ops.laplace_polygon_single_matvec(dev_targets, dev, dev_density, **options)
+            again = ops.laplace_polygon_single_matvec(dev_targets, dev, dev_density, **options)
+            assert np.array_equal(_to_numpy(got), _to_numpy(again), equal_nan=True)
+            _assert_same(got, ref, "float64", f"single {what}")
+            ref = ops.laplace_polygon_double_matvec(targets, host, density, **order)
+            got = ops.laplace_polygon_double_matvec(dev_targets, dev, dev_density, **order)
+            _assert_same(got, ref, "float64", f"double {what}")
+            ref = ops.laplace_polygon_pair_matvec(targets, host, host_b, -0.7, density, **order)
+            got = ops.laplace_polygon_pair_matvec(dev_targets, dev, dev_b, -0.7, dev_density, **order)
+            _assert_same(got, ref, "float64", f"pair {what}")
+
+
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_double_sets_match_cpu(dtype):
     """The weighted sum of double-layer matrices agrees with the CPU backend for 1 to 5 sets."""
