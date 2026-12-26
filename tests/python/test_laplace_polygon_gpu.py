@@ -306,6 +306,33 @@ def test_eval_matches_cpu(n_t, n_s):
                     _assert_same(g, r, "float64", f"{name} {use} {reg_radius} {options}")
 
 
+@pytest.mark.parametrize("n_t,n_s", [(950, 900), (6300, 130), (130, 6300)])
+def test_large_eval_matches_cpu(n_t, n_s):
+    """The evaluation with many pairs uses prepared polygons. It agrees with the CPU backend and is
+    repeatable, also for undefined targets."""
+    torch = _torch_gpu()
+    targets, host, _, dev = _geometry(torch, n_t, n_s)
+    targets[5, 1] = np.nan
+    targets[70, 2] = np.inf
+    targets[-1] = (4.0e5, -3.0, 2.0)
+    dev_targets = _device(torch, targets)[0]
+    single, double = np.random.default_rng(14).normal(size=(2, n_s))
+    dev_single, dev_double = _device(torch, single, double)
+    for options in _OPTIONS:
+        for use in ((True, True), (True, False), (False, True)):
+            arg = [a if u else None for a, u in zip((single, double), use)]
+            dev_arg = [a if u else None for a, u in zip((dev_single, dev_double), use)]
+            ref = ops.laplace_polygon_eval(targets, host, *arg, **options)
+            got = ops.laplace_polygon_eval(dev_targets, dev, *dev_arg, **options)
+            again = ops.laplace_polygon_eval(dev_targets, dev, *dev_arg, **options)
+            # Without a far field, the potential at the last target is a difference of values that are
+            # 1e11 times larger. No backend has correct digits there, so the comparison omits it.
+            rows = slice(None, -1) if options.get("far_field_ratio") == float("inf") else slice(None)
+            for name, g, a, r in zip(("potential", "gradient"), got, again, ref):
+                assert np.array_equal(_to_numpy(g), _to_numpy(a), equal_nan=True)
+                _assert_same(g[rows], r[rows], "float64", f"{name} {use} {options}")
+
+
 def test_far_field_limit_is_exact():
     """Targets at the exact far-field radius get the field that the CPU backend selects."""
     torch = _torch_gpu()

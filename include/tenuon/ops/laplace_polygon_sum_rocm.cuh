@@ -7,7 +7,8 @@
 // a wave have different targets and the same polygon at the same time (laplace_partial_sums.hpp).
 // So the data of the far field are in scalar registers, and each thread adds its products directly
 // to its own sums. The near pairs of 32 polygons go to a bit mask, and each thread evaluates its
-// near pairs in a separate loop.
+// near pairs in a separate loop. The matrix products use fixed-point numbers, and the evaluation
+// with gradients uses float64.
 //
 // laplace_polygon_rocm.cuh includes this file.
 
@@ -231,16 +232,21 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
     }
 }
 
-/// True when the kernels for prepared polygons apply. For a small number of pairs, the setup kernel
-/// costs more than it saves, and a small number of targets does not fill the waves.
+/// Size limit for prepared polygons. For a small number of pairs, the setup kernel costs more than it
+/// saves, and a small number of targets does not fill the waves.
+[[nodiscard]] inline bool enough_panel_pairs(tenuon::core::Index n_t, tenuon::core::Index n_polys) noexcept {
+    return n_t >= 128 && static_cast<std::int64_t>(n_t) * n_polys >= 900 * 900;
+}
+
+/// True when the sum kernel for prepared polygons applies.
 [[nodiscard]] inline bool panel_part_sum_applies(
     tenuon::core::Index n_t,
     const PanelSets& sets,
     tenuon::core::Index n_polys,
     tenuon::core::Index n_cols,
     const PanelOptions& opt) noexcept {
-    return n_t >= 128 && static_cast<std::int64_t>(n_t) * n_polys >= 900 * 900 && sets.count <= 2 &&
-           n_cols <= PanelSumStorage::kMaxCols && opt.spread >= 0 && opt.far_field_ratio >= kMinFixedFarRatio;
+    return enough_panel_pairs(n_t, n_polys) && sets.count <= 2 && n_cols <= PanelSumStorage::kMaxCols &&
+           opt.spread >= 0 && opt.far_field_ratio >= kMinFixedFarRatio;
 }
 
 /// Launch the kernels for prepared polygons.
@@ -279,6 +285,162 @@ void launch_panel_part_sum(
                 targets, sets, n_polys, opt, density, cols, size, store, matrix, out_sum);
     }
     TENUON_GPU_CHECK(cudaGetLastError());
+}
+
+/// Data of a polygon for the selection of the field and for the far field in float64.
+struct PanelEvalSource {
+    PanelRange range;
+    FarPanel far;
+    std::int64_t far_ok;  // Zero when the compact far field does not apply.
+};
+
+/// Prepared polygons and partial sums for the evaluation in one allocation.
+struct PanelEvalStorage {
+    static constexpr int kValues = 4;  // The potential and its gradient.
+
+    std::byte* base;
+    std::int64_t n_sources;
+    std::int64_t n_t;
+    int parts;
+
+    [[nodiscard]] TENUON_HD PanelEvalSource* sources() const noexcept {
+        return reinterpret_cast<PanelEvalSource*>(base);
+    }
+    [[nodiscard]] TENUON_HD NearPanel* near_panels() const noexcept {
+        return reinterpret_cast<NearPanel*>(sources() + n_sources);
+    }
+    [[nodiscard]] TENUON_HD PartialSums<double, kValues> partial() const noexcept {
+        return {reinterpret_cast<double*>(near_panels() + n_sources), n_t, parts};
+    }
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return static_cast<std::size_t>(n_sources) * (sizeof(PanelEvalSource) + sizeof(NearPanel)) +
+               partial().bytes();
+    }
+};
+
+/// Set up the polygons, and set the counters to zero.
+template <int BLOCK_SIZE>
+__global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_eval_source_kernel(
+    const Polygon3DElement<double>* TENUON_RESTRICT elems, PanelOptions opt, PanelEvalStorage store) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + threadIdx.x;
+    if (i < store.n_sources) {
+        PanelEvalSource source;
+        source.range = make_panel_range(elems[i], opt.far_field_ratio);
+        source.far_ok = make_far_panel(elems[i], opt.far_mode == FarFieldMode::Quadrupole, source.far) ? 1 : 0;
+        store.sources()[i] = source;
+        NearPanel near;
+        if (!make_near_panel(elems[i], near)) {
+            near.z_min = __builtin_inff();  // All near pairs go to the reference function.
+        }
+        store.near_panels()[i] = near;
+    }
+    if (i < store.n_t) {
+        store.partial().finished()[i] = 0;
+    }
+}
+
+/// Evaluation kernel for prepared polygons: total potential and its gradient. Block (x, y) evaluates
+/// part y of the polygons for the target group x.
+template <int BLOCK_SIZE>
+__global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_part_eval_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    WeightedPolygon3DView<double> polys,
+    PanelOptions opt,
+    int part_size,
+    PanelEvalStorage store,
+    PotentialAndGradOutputView<double> out) {
+    constexpr int kWhat = kPanelDouble | kPanelSingle | kPanelSingleGrad | kPanelDoubleGrad;
+    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + threadIdx.x;
+    if (t >= store.n_t) {
+        return;
+    }
+    const tenuon::core::Vec3<double> xp = targets.load(static_cast<tenuon::core::Index>(t));
+    const float xf = static_cast<float>(xp.x);
+    const float yf = static_cast<float>(xp.y);
+    const float zf = static_cast<float>(xp.z);
+    double acc[PanelEvalStorage::kValues] = {};
+    const auto add = [&](std::int64_t j, const PanelValues& v) {
+        const double ws = (polys.single_density != nullptr) ? polys.single_density[j] : 0.0;
+        const double wd = (polys.double_density != nullptr) ? polys.double_density[j] : 0.0;
+        acc[0] = ::fma(ws, v.phi_s, ::fma(wd, v.phi_d, acc[0]));
+        acc[1] = ::fma(ws, v.grad_s.x, ::fma(wd, v.grad_d.x, acc[1]));
+        acc[2] = ::fma(ws, v.grad_s.y, ::fma(wd, v.grad_d.y, acc[2]));
+        acc[3] = ::fma(ws, v.grad_s.z, ::fma(wd, v.grad_d.z, acc[3]));
+    };
+    constexpr int kRun = 32;
+    const std::int64_t begin = static_cast<std::int64_t>(blockIdx.y) * part_size;
+    const std::int64_t end = (begin + part_size < polys.size) ? begin + part_size : polys.size;
+    for (std::int64_t start = begin; start < end; start += kRun) {
+        const int count = (end - start < kRun) ? static_cast<int>(end - start) : kRun;
+        std::uint32_t near = 0U;
+        std::uint32_t rest = 0U;
+        for (int i = 0; i < count; ++i) {
+            const PanelEvalSource& source = store.sources()[start + i];
+            const int field = select_panel_field(source.range, xf, yf, zf);
+            const bool is_far = (field == 1) & (source.far_ok != 0);
+            near |= (field == 0) ? (1U << i) : 0U;
+            rest |= ((field != 0) & !is_far) ? (1U << i) : 0U;
+            if (is_far) {
+                PanelValues v;
+                eval_far_panel<kWhat>(source.far, xp, v);
+                add(start + i, v);
+            }
+        }
+        while (near != 0U) {
+            const int i = __ffs(static_cast<int>(near)) - 1;
+            near &= near - 1U;
+            PanelValues v;
+            if (eval_near_panel<kWhat>(store.near_panels()[start + i], xp, v)) {
+                add(start + i, v);
+            } else {
+                rest |= 1U << i;
+            }
+        }
+        while (rest != 0U) {
+            const int i = __ffs(static_cast<int>(rest)) - 1;
+            rest &= rest - 1U;
+            PanelValues v;
+            eval_panel_reference<kWhat>(polys.elems[start + i], xp, opt, v);
+            add(start + i, v);
+        }
+    }
+    if (store.partial().combine(blockIdx.y, t, acc)) {
+        if (out.phi != nullptr) {
+            out.phi[t] = acc[0];
+        }
+        out.grad[3 * t] = acc[1];
+        out.grad[3 * t + 1] = acc[2];
+        out.grad[3 * t + 2] = acc[3];
+    }
+}
+
+/// Launch the evaluation of the potential and its gradient for prepared polygons. The return value is
+/// false when these kernels do not apply. Then no kernel starts.
+[[nodiscard]] inline bool launch_panel_part_eval(
+    tenuon::core::ConstVec3AoS<double> targets,
+    WeightedPolygon3DView<double> polys,
+    const PanelOptions& opt,
+    const PotentialAndGradOutputView<double>& out,
+    const tenuon::core::Stream& stream) {
+    if (!enough_panel_pairs(targets.size, polys.size) || opt.reg_radius > 0.0 ||
+        !(opt.far_field_ratio <= 131072.0)) {
+        return false;
+    }
+    const std::int64_t part_size = source_part_size(targets.size, polys.size, 32);
+    PanelEvalStorage store{
+        nullptr, polys.size, targets.size, static_cast<int>((polys.size + part_size - 1) / part_size)};
+    const tenuon::core::ScratchArena arena(stream.backend());
+    auto memory = arena.allocate<std::byte>(store.bytes(), stream);
+    store.base = memory.data();
+    const std::int64_t entries = (store.n_sources > store.n_t) ? store.n_sources : store.n_t;
+    laplace_polygon_eval_source_kernel<kPartBlock>
+        <<<part_blocks(entries), kPartBlock, 0, stream.native_handle()>>>(polys.elems, opt, store);
+    TENUON_GPU_CHECK(cudaGetLastError());
+    const dim3 grid(part_blocks(store.n_t), static_cast<unsigned int>(store.parts));
+    laplace_polygon_part_eval_kernel<kPartBlock><<<grid, kPartBlock, 0, stream.native_handle()>>>(
+        targets, polys, opt, static_cast<int>(part_size), store, out);
+    TENUON_GPU_CHECK(cudaGetLastError());
+    return true;
 }
 
 }  // namespace tenuon::ops::detail

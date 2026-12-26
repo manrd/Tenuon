@@ -586,6 +586,9 @@ inline void launch_panel_eval(
     const tenuon::core::Stream& stream) {
     constexpr int kBlock = 128;
     if (out.grad != nullptr) {
+        if (launch_panel_part_eval(targets, polys, opt, out, stream)) {
+            return;
+        }
         constexpr int kMaxGroup = 8;
         const int group = panel_block_targets(targets.size, kMaxGroup);
         laplace_polygon_panel_eval_kernel<true, kBlock, kMaxGroup>
