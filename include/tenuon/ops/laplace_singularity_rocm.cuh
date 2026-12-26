@@ -3,9 +3,12 @@
 
 // ROCm kernel of the line-singularity evaluation.
 //
-// A block serves a group of targets, and several threads share the sources of one target when
-// the number of targets is small. The sources go through shared memory in tiles. The kernel
-// adds the partial sums of a target in a fixed order, so the result is repeatable.
+// There are two versions:
+//   - Small numbers of pairs: a block serves a group of targets, and several threads share the
+//     sources of one target. The sources go through shared memory in tiles.
+//   - Large numbers of pairs: the threads of a wave have different targets and the same source,
+//     see laplace_partial_sums.hpp.
+// The kernels add the partial sums of a target in a fixed order, so the result is repeatable.
 //
 // laplace_singularity.cuh includes this file after its common functions.
 
@@ -13,7 +16,9 @@
 #include <limits>
 #include <type_traits>
 
+#include "tenuon/core/scratch_arena.hpp"
 #include "tenuon/ops/laplace_gpu_math.hpp"
+#include "tenuon/ops/laplace_partial_sums.hpp"
 
 namespace tenuon::ops::detail {
 
@@ -171,7 +176,63 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_line_singularity_kernel(
     }
 }
 
-/// Launch the evaluation kernel. The number of blocks is several times the number of compute
+/// Evaluation kernel for large numbers of pairs. Block (x, y) evaluates part y of the sources for
+/// the target group x. All its threads have the same source at the same time.
+template <typename Real>
+__global__ void __launch_bounds__(kPartBlock) laplace_line_singularity_part_kernel(
+    const Real* TENUON_RESTRICT targets,
+    const Real* TENUON_RESTRICT sources,
+    const Real* TENUON_RESTRICT monopole,
+    const Real* TENUON_RESTRICT dipole,
+    tenuon::core::Index n_s,
+    std::int64_t part_size,
+    PartialSums<Real, 3> partial,
+    Real* TENUON_RESTRICT out) {
+    constexpr int kUnroll = std::is_same_v<Real, double> ? 2 : 4;
+    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * kPartBlock + threadIdx.x;
+    if (t >= partial.n_t) {
+        return;
+    }
+    const Real tx = targets[3 * t];
+    const Real ty = targets[3 * t + 1];
+    const Real tz = targets[3 * t + 2];
+    const std::int64_t begin = static_cast<std::int64_t>(blockIdx.y) * part_size;
+    const std::int64_t end = (begin + part_size < n_s) ? begin + part_size : n_s;
+    Real u[3] = {Real(0), Real(0), Real(0)};
+    bool ok = true;
+    std::int64_t j = begin;
+    for (; j + kUnroll <= end; j += kUnroll) {
+        SingularitySource<Real> s[kUnroll];
+        TENUON_UNROLL
+        for (int k = 0; k < kUnroll; ++k) {
+            s[k] = load_singularity(sources, monopole, dipole, static_cast<tenuon::core::Index>(j + k));
+        }
+        TENUON_UNROLL
+        for (int k = 0; k < kUnroll; ++k) {
+            const bool good = add_singularity(s[k], tx, ty, tz, u);
+            ok = ok & good;
+        }
+    }
+    for (; j < end; ++j) {
+        const bool good = add_singularity(
+            load_singularity(sources, monopole, dipole, static_cast<tenuon::core::Index>(j)), tx, ty, tz, u);
+        ok = ok & good;
+    }
+    if (!ok || !::isfinite(u[0] + u[1] + u[2])) {
+        u[0] = u[1] = u[2] = Real(0);
+        for (j = begin; j < end; ++j) {
+            add_singularity_checked(
+                load_singularity(sources, monopole, dipole, static_cast<tenuon::core::Index>(j)), tx, ty, tz, u);
+        }
+    }
+    if (partial.combine(blockIdx.y, t, u)) {
+        out[3 * t] = u[0] * laplace_singularity_inv_4pi<Real>();
+        out[3 * t + 1] = u[1] * laplace_singularity_inv_4pi<Real>();
+        out[3 * t + 2] = u[2] * laplace_singularity_inv_4pi<Real>();
+    }
+}
+
+/// Launch the evaluation. The number of blocks is several times the number of compute
 /// units when there are enough targets, so that all units finish at about the same time.
 template <typename Real>
 void launch_line_singularity(
@@ -183,6 +244,22 @@ void launch_line_singularity(
     tenuon::core::Index n_s,
     Real* out,
     const tenuon::core::Stream& stream) {
+    constexpr std::int64_t kMinPairs = std::int64_t{2000} * 2000;
+    if (static_cast<std::int64_t>(n_t) * n_s >= kMinPairs) {
+        const std::int64_t part_size = source_part_size(n_t, n_s);
+        PartialSums<Real, 3> partial{nullptr, n_t, static_cast<int>((n_s + part_size - 1) / part_size)};
+        const tenuon::core::ScratchArena arena(stream.backend());
+        auto memory = arena.allocate<Real>(partial.bytes() / sizeof(Real) + 1U, stream);
+        partial.values = memory.data();
+        laplace_clear_counters_kernel<int><<<part_blocks(n_t), kPartBlock, 0, stream.native_handle()>>>(
+            partial.finished(), n_t);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        const dim3 grid(part_blocks(n_t), static_cast<unsigned int>(partial.parts));
+        laplace_line_singularity_part_kernel<Real><<<grid, kPartBlock, 0, stream.native_handle()>>>(
+            targets, sources, monopole, dipole, n_s, part_size, partial, out);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        return;
+    }
     constexpr int kBlock = 128;
     constexpr int kMaxGroup = std::is_same_v<Real, double> ? 8 : kBlock;
     const std::int64_t blocks = static_cast<std::int64_t>(tenuon::core::current_device_sm_count()) * 8;

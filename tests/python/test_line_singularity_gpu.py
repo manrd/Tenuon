@@ -30,29 +30,39 @@ def _case(n_t: int, n_s: int, dtype: str):
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 @pytest.mark.parametrize(
-    "n_t,n_s", [(1, 1), (5, 200), (300, 7), (300, 1000), (129, 129), (1900, 130), (3600, 40), (30001, 3)])
+    "n_t,n_s", [(1, 1), (5, 200), (300, 7), (300, 1000), (129, 129), (1900, 130), (3600, 40), (30001, 3),
+                (70, 60001), (2049, 2000)])
 def test_line_singularity_gpu_matches_direct_sum(dtype, n_t, n_s):
-    """The GPU result matches an independent float64 sum of the documented formula."""
+    """The GPU result matches an independent float64 sum of the documented formula.
+
+    The ROCm backend has different kernels for small and for large numbers of pairs.
+    """
     torch = _torch_gpu()
     targets, sources, mono, dip = _case(n_t, n_s, dtype)
     got = ops.laplace_line_singularity_eval(*(torch.as_tensor(a, device="cuda") for a in (targets, sources, mono, dip)))
     t, s, m, d = (a.astype(np.float64) for a in (targets, sources, mono, dip))
-    r = t[:, None, :] - s[None, :, :]
-    r2 = np.sum(r * r, axis=-1)
-    radial = m[None, :] - 3.0 * np.einsum("ijk,jk->ij", r, d) / r2
-    ref = np.sum((radial[..., None] * r + d[None, :, :]) / (r2 * np.sqrt(r2))[..., None], axis=1) / (4.0 * np.pi)
+    ref = np.empty_like(t)
+    step = max(1, 100000 // n_s)
+    for i in range(0, n_t, step):
+        r = t[i:i + step, None, :] - s[None, :, :]
+        r2 = np.sum(r * r, axis=-1)
+        radial = m[None, :] - 3.0 * np.einsum("ijk,jk->ij", r, d) / r2
+        ref[i:i + step] = np.sum((radial[..., None] * r + d) / (r2 * np.sqrt(r2))[..., None], axis=1) / (4.0 * np.pi)
     err = np.max(np.abs(got.cpu().numpy().astype(np.float64) - ref)) / np.max(np.abs(ref))
     assert err <= _TOL[dtype], f"relative error {err:.2e}"
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_line_singularity_gpu_coincident_target_and_no_sources(dtype):
+@pytest.mark.parametrize("n_t,n_s", [(200, 500), (2100, 2000)])
+def test_line_singularity_gpu_coincident_target_and_no_sources(dtype, n_t, n_s):
     """A target on a source gets NaN, the other targets stay finite, and no source gives zero."""
     torch = _torch_gpu()
-    targets, sources, mono, dip = _case(200, 500, dtype)
+    targets, sources, mono, dip = _case(n_t, n_s, dtype)
     targets[137] = sources[401]
     dev = [torch.as_tensor(a, device="cuda") for a in (targets, sources, mono, dip)]
     out = ops.laplace_line_singularity_eval(*dev).cpu().numpy()
+    again = ops.laplace_line_singularity_eval(*dev).cpu().numpy()
+    assert np.array_equal(out, again, equal_nan=True)
     assert np.all(np.isnan(out[137]))
     assert np.all(np.isfinite(np.delete(out, 137, axis=0)))
     empty = [dev[0], dev[1][:0], dev[2][:0], dev[3][:0]]

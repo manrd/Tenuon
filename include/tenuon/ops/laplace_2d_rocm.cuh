@@ -27,6 +27,7 @@
 
 #include "tenuon/core/scratch_arena.hpp"
 #include "tenuon/ops/laplace_gpu_launch.hpp"
+#include "tenuon/ops/laplace_partial_sums.hpp"
 #include "tenuon/ops/laplace_segment_forms.hpp"
 #include "tenuon/ops/laplace_segment_forms_f32.hpp"
 #include "tenuon/ops/laplace_segment_sum.hpp"
@@ -708,9 +709,6 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_2d_velocity_tile_kernel(
     }
 }
 
-/// Number of threads in the blocks of the kernels for prepared sources.
-inline constexpr int kSegmentBlock = 64;
-
 /// Prepared sources and partial sums of a velocity evaluation in one allocation. Source i is
 /// segment i, and source n_s + i is its mirror image.
 template <typename Real>
@@ -727,27 +725,22 @@ struct SegmentSumStorage {
     [[nodiscard]] TENUON_HD Near* near_sources() const noexcept {
         return reinterpret_cast<Near*>(far_sources() + n_sources);
     }
-    /// (x, y) for each part of the sources and each target.
-    [[nodiscard]] TENUON_HD Real* partial(std::int64_t part, std::int64_t t) const noexcept {
-        return reinterpret_cast<Real*>(near_sources() + n_sources) + 2 * (part * n_t + t);
+    [[nodiscard]] TENUON_HD PartialSums<Real, 2> partial() const noexcept {
+        return {reinterpret_cast<Real*>(near_sources() + n_sources), n_t, parts};
     }
-    /// Number of finished parts for each target.
-    [[nodiscard]] TENUON_HD int* finished() const noexcept { return reinterpret_cast<int*>(partial(parts, 0)); }
-
     [[nodiscard]] std::size_t bytes() const noexcept {
-        return static_cast<std::size_t>(n_sources) * (sizeof(Far) + sizeof(Near)) +
-               static_cast<std::size_t>(n_t) * (static_cast<std::size_t>(parts) * 2U * sizeof(Real) + sizeof(int));
+        return static_cast<std::size_t>(n_sources) * (sizeof(Far) + sizeof(Near)) + partial().bytes();
     }
 };
 
 /// Set up all sources, and set the counters to zero.
 template <typename Real>
-__global__ void __launch_bounds__(kSegmentBlock) laplace_2d_segment_source_kernel(
+__global__ void __launch_bounds__(kPartBlock) laplace_2d_segment_source_kernel(
     SegmentPoints<Real> segs,
     SegmentDensities<Real> density,
     SegmentOptions<Real> opt,
     SegmentSumStorage<Real> store) {
-    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * kSegmentBlock + threadIdx.x;
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * kPartBlock + threadIdx.x;
     if (i < store.n_sources) {
         const bool mirrored = i >= segs.size;
         const typename SegmentSumTypes<Real>::Source s = load_segment_source(
@@ -756,7 +749,7 @@ __global__ void __launch_bounds__(kSegmentBlock) laplace_2d_segment_source_kerne
         store.near_sources()[i] = s;
     }
     if (i < store.n_t) {
-        store.finished()[i] = 0;
+        store.partial().finished()[i] = 0;
     }
 }
 
@@ -805,12 +798,10 @@ __device__ __forceinline__ void add_segment_run(
     add_close_segments(view, start, close, p, sum, reference);
 }
 
-/// Velocity kernel for prepared sources. Block (x, y) evaluates part y of the sources for the
-/// target group x. All its threads have the same source at the same time, so the data of the
-/// source stay in scalar registers. The last thread of each target adds the partial sums in a
-/// fixed order.
+/// Velocity kernel for prepared sources (see laplace_partial_sums.hpp). Block (x, y) evaluates
+/// part y of the sources for the target group x.
 template <typename Real>
-__global__ void __launch_bounds__(kSegmentBlock) laplace_2d_velocity_part_kernel(
+__global__ void __launch_bounds__(kPartBlock) laplace_2d_velocity_part_kernel(
     const Real* TENUON_RESTRICT targets,
     SegmentPoints<Real> segs,
     SegmentDensities<Real> density,
@@ -818,7 +809,7 @@ __global__ void __launch_bounds__(kSegmentBlock) laplace_2d_velocity_part_kernel
     std::int64_t part_size,
     SegmentSumStorage<Real> store,
     Real* TENUON_RESTRICT out) {
-    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * kSegmentBlock + threadIdx.x;
+    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * kPartBlock + threadIdx.x;
     if (t >= store.n_t) {
         return;
     }
@@ -841,25 +832,10 @@ __global__ void __launch_bounds__(kSegmentBlock) laplace_2d_velocity_part_kernel
     }
     Real v[2];
     finish_segment_sum(sum, v);
-    if (store.parts > 1) {
-        Real* const mine = store.partial(blockIdx.y, t);
-        mine[0] = v[0];
-        mine[1] = v[1];
-        const int before =
-            __hip_atomic_fetch_add(store.finished() + t, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        if (before + 1 != store.parts) {
-            return;
-        }
-        v[0] = Real(0);
-        v[1] = Real(0);
-        for (int k = 0; k < store.parts; ++k) {
-            const Real* const p = store.partial(k, t);
-            v[0] += p[0];
-            v[1] += p[1];
-        }
+    if (store.partial().combine(blockIdx.y, t, v)) {
+        out[2 * t] = v[0];
+        out[2 * t + 1] = v[1];
     }
-    out[2 * t] = v[0];
-    out[2 * t + 1] = v[1];
 }
 
 /// Launch the matrix kernel of the operator Op.
@@ -890,17 +866,6 @@ void launch_segment_matrix(
     return (group < least) ? least : group;
 }
 
-/// Number of sources in a part for the part kernel, a multiple of 4. There are about 80 waves of
-/// 32 threads for each SIMD unit, so that all units finish at about the same time. A part has at
-/// least 32 sources.
-[[nodiscard]] inline std::int64_t segment_part_size(tenuon::core::Index n_t, std::int64_t n_sources) {
-    const std::int64_t units = static_cast<std::int64_t>(tenuon::core::current_device_sm_count()) * 4;
-    const std::int64_t waves = 2 * ((static_cast<std::int64_t>(n_t) + kSegmentBlock - 1) / kSegmentBlock);
-    const std::int64_t size = n_sources * waves / (80 * units);
-    const std::int64_t limited = (size < 32) ? 32 : ((size > n_sources) ? n_sources : size);
-    return (limited + 3) / 4 * 4;
-}
-
 /// Launch the velocity evaluation.
 template <typename Real>
 void launch_segment_velocity_sum(
@@ -925,20 +890,18 @@ void launch_segment_velocity_sum(
     const bool linear = density.linear_1 != nullptr && density.linear_2 != nullptr && opt.mirror_linear != Real(0);
     const bool constant = density.constant != nullptr && opt.mirror_const != Real(0);
     const std::int64_t n_sources = static_cast<std::int64_t>(segs.size) * ((linear || constant) ? 2 : 1);
-    const std::int64_t part_size = segment_part_size(n_t, n_sources);
+    const std::int64_t part_size = source_part_size(n_t, n_sources);
     SegmentSumStorage<Real> store{
         nullptr, n_sources, n_t, static_cast<int>((n_sources + part_size - 1) / part_size)};
     const tenuon::core::ScratchArena arena(stream.backend());
     auto memory = arena.allocate<std::byte>(store.bytes(), stream);
     store.base = memory.data();
     const std::int64_t entries = (n_sources > n_t) ? n_sources : n_t;
-    laplace_2d_segment_source_kernel<Real>
-        <<<static_cast<unsigned int>((entries + kSegmentBlock - 1) / kSegmentBlock), kSegmentBlock, 0,
-           stream.native_handle()>>>(segs, density, opt, store);
+    laplace_2d_segment_source_kernel<Real><<<part_blocks(entries), kPartBlock, 0, stream.native_handle()>>>(
+        segs, density, opt, store);
     TENUON_GPU_CHECK(cudaGetLastError());
-    const dim3 grid(static_cast<unsigned int>((n_t + kSegmentBlock - 1) / kSegmentBlock),
-                    static_cast<unsigned int>(store.parts));
-    laplace_2d_velocity_part_kernel<Real><<<grid, kSegmentBlock, 0, stream.native_handle()>>>(
+    const dim3 grid(part_blocks(n_t), static_cast<unsigned int>(store.parts));
+    laplace_2d_velocity_part_kernel<Real><<<grid, kPartBlock, 0, stream.native_handle()>>>(
         targets, segs, density, opt, part_size, store, out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
