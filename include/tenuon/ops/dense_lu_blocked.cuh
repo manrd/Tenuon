@@ -17,6 +17,16 @@
 // All systems of a batch use the same launches, so a batch needs few more launches than one
 // system.
 //
+// Two sizes use other methods:
+//   - Up to kLuSmallRows rows, one kernel does the complete factorization. The starts of
+//     several kernels need more time than the work of such a small system.
+//   - Above kLuInnerRows rows, one block cannot keep a panel. The steps then stay inside an
+//     outer block of kLuOuter columns, with panels of up to twice as many threads. After each
+//     outer block, one kernel applies its interchanges to the columns on the right and
+//     computes the rows of U, and one matrix product updates the rest. The caller supplies
+//     the matrix product. The last kLuInnerRows rows use the normal steps.
+// No kernel waits for another block of threads, and all kernels run in the order of the stream.
+//
 // The panel factorization keeps the rows of the panel in registers. In each column, every
 // group of 32 threads writes its best pivot row to shared memory, and all threads read the
 // best of these rows after one barrier. The update moves each row by one column to the
@@ -32,6 +42,9 @@
 //     chapters 8, 9 and 13.
 //   - P. E. Strazdins, "A comparison of lookahead and algorithmic blocking techniques for
 //     parallel matrix factorization", Australian National University, TR-CS-98-07, 1998.
+//   - J. J. Dongarra, J. Du Croz, S. Hammarling and I. Duff, "A set of level 3 basic linear
+//     algebra subprograms", ACM Transactions on Mathematical Software 16(1), 1990 (matrix
+//     product after an outer block).
 
 #include <cstddef>
 #include <type_traits>
