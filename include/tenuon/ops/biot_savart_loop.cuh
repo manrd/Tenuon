@@ -243,6 +243,37 @@ template <typename Real>
     using V3 = tenuon::core::Vec3<Real>;
     const Real eps = M::eps_floor();
 
+#if TENUON_FIXED_POINT_F64
+    if constexpr (std::is_same_v<Real, double>) {
+        // Nodes in order: c0, c1, right side nodes, c2, c3, left side nodes, c0.
+        const bool sides = loops.has_side_nodes();
+        const tenuon::core::Index right = sides ? loops.load_side_count(j, 0) : 0;
+        const tenuon::core::Index left = sides ? loops.load_side_count(j, 1) : 0;
+        const V3 first = loops.load_corner(j, 0);
+        V3 v = first;
+        fixed::Path path(xp - v, rc2);
+        #pragma unroll 1
+        for (tenuon::core::Index m = 1; m <= 4 + right + left; ++m) {
+            V3 next = first;
+            if (m == 1) {
+                next = loops.load_corner(j, 1);
+            } else if (m <= 1 + right) {
+                next = loops.load_side_node(j, 0, m - 2);
+            } else if (m <= 3 + right) {
+                next = loops.load_corner(j, m - right);
+            } else if (m <= 3 + right + left) {
+                next = loops.load_side_node(j, 1, m - right - 4);
+            }
+            path.segment(xp - next, next - v);
+            v = next;
+            if ((m & 63) == 0) {
+                path.settle();
+            }
+        }
+        return path.result(M::inv_4pi());
+    }
+#endif
+
     const V3 c0 = loops.load_corner(j, 0);
     const V3 c1 = loops.load_corner(j, 1);
     const V3 c2 = loops.load_corner(j, 2);
@@ -323,6 +354,12 @@ template <typename Real>
     if (nn <= 0) {
         return V3::zero();
     }
+#if TENUON_FIXED_POINT_F64
+    if constexpr (std::is_same_v<Real, double>) {
+        auto load_v = [&](tenuon::core::Index m) -> V3 { return src.load_node(p, m); };
+        return eval_open_path_fixed(xp, load_v, nn, src.direction, rc2, true, true);
+    }
+#endif
     V3 a = src.load_node(p, 0);
     V3 ra = xp - a;
     Real na = M::sqrt(tenuon::core::dot(ra, ra) + eps);

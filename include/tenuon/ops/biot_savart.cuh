@@ -35,6 +35,7 @@
 #include "tenuon/core/views.hpp"
 #include "tenuon/interact/tiled_assemble.cuh"
 #include "tenuon/interact/tiled_reduce.cuh"
+#include "tenuon/ops/biot_savart_fixed.hpp"
 
 namespace tenuon::ops {
 
@@ -271,6 +272,14 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     const Real w = src.a_w.w;
     const Real rc2 = src.b_reg.w;
 
+#if TENUON_FIXED_POINT_F64
+    if constexpr (std::is_same_v<Real, double> && Reg == Regularization::FiniteScully) {
+        fixed::Path path(xp - xa, rc2);
+        path.segment(xp - xb, xb - xa);
+        return path.result(w);
+    }
+#endif
+
     const V3 r1 = xp - xa;
     const V3 r2 = xp - xb;
     const V3 r0 = xb - xa;
@@ -359,6 +368,14 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     const V3 d = src.d_reg.xyz();
     const Real w = src.a_w.w;
     const Real rc2 = src.d_reg.w;
+
+#if TENUON_FIXED_POINT_F64
+    if constexpr (std::is_same_v<Real, double> && Reg == Regularization::FiniteScully) {
+        fixed::Path path(xp - xa, rc2);
+        path.template ray<false>(d);
+        return path.result(w);
+    }
+#endif
 
     const V3 r = xp - xa;
     const V3 c = tenuon::core::cross(d, r);
@@ -862,6 +879,44 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     }
 }
 
+#if TENUON_FIXED_POINT_F64
+/// Unit-weight velocity of one open polyline in fixed-point arithmetic. The function object
+/// load(m) returns vertex m. The rays start at the first vertex (-) and the last vertex (+).
+template <typename Load>
+[[nodiscard]] TENUON_DEVICE TENUON_FORCEINLINE tenuon::core::Vec3<double> eval_open_path_fixed(
+    const tenuon::core::Vec3<double>& xp,
+    const Load& load,
+    tenuon::core::Index n_verts,
+    const tenuon::core::Vec3<double>& ray_dir,
+    double rc2,
+    bool include_segments,
+    bool include_rays) noexcept {
+    using V3 = tenuon::core::Vec3<double>;
+    V3 v = load(tenuon::core::Index{0});
+    fixed::Path path(xp - v, rc2);
+    if (include_rays) {
+        path.template ray<true>(ray_dir);
+    }
+    if (include_segments) {
+        #pragma unroll 1
+        for (tenuon::core::Index m = 1; m < n_verts; ++m) {
+            const V3 next = load(m);
+            path.segment(xp - next, next - v);
+            v = next;
+            if ((m & 63) == 0) {
+                path.settle();
+            }
+        }
+    } else {
+        path.move(xp - load(n_verts - 1));
+    }
+    if (include_rays) {
+        path.template ray<false>(ray_dir);
+    }
+    return path.result(tenuon::core::Math<double>::inv_4pi());
+}
+#endif
+
 /// Evaluate unit-weight Biot-Savart velocity of one open polyline with optional
 /// semi-infinite end rays (-ray at v[0], +ray at v[n_verts - 1]).
 /// Reuses vertex displacements and norms across adjacent legs via a sliding window.
@@ -885,6 +940,11 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
         const std::size_t off = static_cast<std::size_t>(m) * 3U;
         return {verts_j[off], verts_j[off + 1U], verts_j[off + 2U]};
     };
+#if TENUON_FIXED_POINT_F64
+    if constexpr (std::is_same_v<Real, double> && Reg == Regularization::FiniteScully) {
+        return eval_open_path_fixed(xp, load_v, n_verts, ray_dir_j, rc2_eff, include_segments, include_rays);
+    }
+#endif
     auto vertex_norm = [](Real d2_raw) -> Real {
         if constexpr (Reg == Regularization::FiniteScully) {
             return M::sqrt(d2_raw + M::eps_floor());
@@ -957,6 +1017,12 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     if ((!include_segments && !include_rays) || n_verts < 2) {
         return V3::zero();
     }
+#if TENUON_FIXED_POINT_F64
+    if constexpr (std::is_same_v<Real, double> && Reg == Regularization::FiniteScully) {
+        auto load_v = [&](tenuon::core::Index m) -> V3 { return sources.load_vertex(j, m); };
+        return eval_open_path_fixed(xp, load_v, n_verts, ray_dir_j, rc2_eff, include_segments, include_rays);
+    }
+#endif
 
     auto vertex_norm = [](Real d2_raw) -> Real {
         if constexpr (Reg == Regularization::FiniteScully) {
