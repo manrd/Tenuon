@@ -11,6 +11,7 @@
 //
 // laplace_polygon.cuh includes this file after the reference functions.
 
+#include "tenuon/ops/laplace_gpu_launch.hpp"
 #include "tenuon/ops/laplace_polygon_panel.hpp"
 
 namespace tenuon::ops::detail {
@@ -372,22 +373,6 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_eval_kernel(
             out.grad[static_cast<std::int64_t>(i) * 3 + comp - 1] = acc;
         }
     }
-}
-
-/// Number of targets for each thread: enough waves for every compute unit first, then
-/// larger groups, so that the setup of a polygon costs less.
-[[nodiscard]] inline int panel_target_group(std::int64_t pairs, int max_group) {
-    const std::int64_t threads =
-        static_cast<std::int64_t>(tenuon::core::current_device_sm_count()) * 4 * 32 * 8;
-    const std::int64_t g = pairs / threads;
-    return static_cast<int>(g < 1 ? 1 : (g > max_group ? max_group : g));
-}
-
-/// Number of targets for each block of a kernel in which every block visits all polygons.
-[[nodiscard]] inline int panel_block_targets(tenuon::core::Index n_targets, int max_group) {
-    const tenuon::core::Index blocks = tenuon::core::current_device_sm_count() * 4;
-    const tenuon::core::Index g = (n_targets + blocks - 1) / blocks;
-    return static_cast<int>(g > max_group ? max_group : g);
 }
 
 /// Launch the matrix kernel for the quantities kWhat.

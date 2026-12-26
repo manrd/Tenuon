@@ -978,6 +978,14 @@ __global__ void laplace_2d_vel_eval_kernel(
 
 }  // namespace detail
 
+#if TENUON_ROCM_ENABLED
+}  // namespace tenuon::ops
+
+#include "tenuon/ops/laplace_2d_rocm.cuh"
+
+namespace tenuon::ops {
+#endif
+
 template <typename Real>
 inline void laplace_2d_segment_stream_linear_cuda(
     const Real* targets,
@@ -993,6 +1001,11 @@ inline void laplace_2d_segment_stream_linear_cuda(
     if (n_t == 0 || n_s == 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_segment_matrix<detail::SegmentStreamLinearOp<Real>>(
+        targets, n_t, {seg_start, seg_end, n_s},
+        {mirror_y_sign, Real(0), clean_eta_tol, StreamBranch2D::NegNormal, false}, out_1, out_2, stream);
+#else
     const dim3 block(16, 16);
     const dim3 grid(
         static_cast<unsigned int>((n_s + block.x - 1) / block.x),
@@ -1001,6 +1014,7 @@ inline void laplace_2d_segment_stream_linear_cuda(
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 template <typename Real>
@@ -1019,6 +1033,11 @@ inline void laplace_2d_segment_stream_const_cuda(
     if (n_t == 0 || n_s == 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_segment_matrix<detail::SegmentStreamConstOp<Real>>(
+        targets, n_t, {seg_start, seg_end, n_s},
+        {mirror_y_sign, Real(0), clean_eta_tol, branch, include_theta}, out, nullptr, stream);
+#else
     const dim3 block(16, 16);
     const dim3 grid(
         static_cast<unsigned int>((n_s + block.x - 1) / block.x),
@@ -1028,6 +1047,7 @@ inline void laplace_2d_segment_stream_const_cuda(
             targets, n_t, seg_start, seg_end, n_s, branch, include_theta,
             mirror_y_sign, clean_eta_tol, out);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 template <typename Real>
@@ -1045,6 +1065,11 @@ inline void laplace_2d_segment_velocity_linear_cuda(
     if (n_t == 0 || n_s == 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_segment_matrix<detail::SegmentVelocityLinearOp<Real>>(
+        targets, n_t, {seg_start, seg_end, n_s},
+        {mirror_y_sign, Real(0), clean_eta_tol, StreamBranch2D::NegNormal, false}, out_1, out_2, stream);
+#else
     const dim3 block(16, 16);
     const dim3 grid(
         static_cast<unsigned int>((n_s + block.x - 1) / block.x),
@@ -1053,6 +1078,7 @@ inline void laplace_2d_segment_velocity_linear_cuda(
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 template <typename Real>
@@ -1069,6 +1095,11 @@ inline void laplace_2d_segment_velocity_const_cuda(
     if (n_t == 0 || n_s == 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_segment_matrix<detail::SegmentVelocityConstOp<Real>>(
+        targets, n_t, {seg_start, seg_end, n_s},
+        {mirror_y_sign, Real(0), clean_eta_tol, StreamBranch2D::NegNormal, false}, out, nullptr, stream);
+#else
     const dim3 block(16, 16);
     const dim3 grid(
         static_cast<unsigned int>((n_s + block.x - 1) / block.x),
@@ -1077,6 +1108,7 @@ inline void laplace_2d_segment_velocity_const_cuda(
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 template <typename Real>
@@ -1097,6 +1129,12 @@ inline void laplace_2d_segment_velocity_eval_cuda(
     if (n_t == 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_segment_velocity_sum<Real>(
+        targets, n_t, {seg_start, seg_end, n_s}, {strength_1, strength_2, const_strength},
+        {mirror_y_linear_sign, mirror_y_const_sign, clean_eta_tol, StreamBranch2D::NegNormal, false}, out,
+        stream);
+#else
     constexpr int kBlock = 128;
     const unsigned int grid = static_cast<unsigned int>((n_t + kBlock - 1) / kBlock);
     detail::laplace_2d_vel_eval_kernel<Real>
@@ -1105,6 +1143,7 @@ inline void laplace_2d_segment_velocity_eval_cuda(
             strength_1, strength_2, const_strength,
             mirror_y_linear_sign, mirror_y_const_sign, clean_eta_tol, out);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 #endif

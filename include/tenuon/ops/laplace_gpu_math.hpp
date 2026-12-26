@@ -135,6 +135,45 @@ namespace tenuon::ops::detail {
     return y * root_factor_f64(::fma(-(x * y), y, 2.0));
 }
 
+/// s / x for 2^-100 < x < 2^100.
+///
+/// The start value r of 1 / x is two units above the hardware estimate, so 2 - x r = 1 + e has a
+/// residual e between -2^-21 and -2^-24. An integer addition to its low word adds e^2, which
+/// gives 1 / (1 - e) with an error below 2^-62.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double scaled_reciprocal_f64(double x, double s) noexcept {
+    const float r32 = reciprocal_seed_f32(f32_from_pos_f64(x));
+    const double r = f64_from_pos_f32(__builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, r32) + 2U));
+    const std::uint32_t low = static_cast<std::uint32_t>(bits_of_f64(::fma(-x, r, 2.0)));
+    const float a = static_cast<float>(0U - low);  // -e 2^53
+    const std::uint32_t sum = low + static_cast<std::uint32_t>(::fmaf(a * 0x1p-53F, a, 0.5F));
+    return (s * r) * f64_of_bits(0x3FEFFFFF00000000ULL | sum);
+}
+
+/// ln(x) / 2 for 2^-1000 < x < 2^1000, with an absolute error below 2^-50.
+///
+/// With x = 2^k m and c just above 1 / (1 + j / 256) for the leading 8 bits j of the fraction,
+/// ln(x) = k ln 2 - ln c + ln(1 + r), where r = m c - 1 is between 0 and 2^-8. The series is
+/// ln(1 + r) / 2 = r / 2 - r^2 (1/4 + s), s = -r / 6 + r^2 / 8 - r^3 / 10. Float32 instructions
+/// give s, and an integer subtraction adds it to the bits of 1/4.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double half_log_f64(double x) noexcept {
+    constexpr double kHalfLn2 = 0.34657359027997265470861606072909;
+    const std::uint64_t b = bits_of_f64(x);
+    const std::uint32_t h = static_cast<std::uint32_t>(b >> 32);
+    const std::uint32_t j = (h >> 12) & 255U;
+    const float k = static_cast<float>(static_cast<std::int32_t>(h >> 20) - 1023);
+    const std::uint32_t kb = __builtin_bit_cast(std::uint32_t, k);
+    // Float64 value of k. Zero becomes 2^-127, which does not change the result.
+    const double kd = f64_of_bits(
+        static_cast<std::uint64_t>((((kb & 0x7FFFFFFFU) >> 3) + 0x38000000U) | (kb & 0x80000000U)) << 32);
+    const double m = f64_of_bits((b & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL);
+    const double r = ::fma(m, f64_from_pos_f32(kLogReciprocal[j]), -1.0);
+    const float r32 = f32_from_f64(r);
+    const float s = r32 * ::fmaf(r32, ::fmaf(r32, 0.1F, -0.125F), 1.0F / 6.0F);
+    const std::uint64_t units = static_cast<std::uint64_t>(static_cast<std::uint32_t>(s * 0x1p41F)) << 14;
+    const double g = f64_of_bits(0x3FD0000000000000ULL - units);
+    return ::fma(-(r * r), g, ::fma(0.5, r, ::fma(kd, kHalfLn2, kHalfLogTable[j])));
+}
+
 /// base + atanh(n / d) (kSign = 1) or base + atan(n / d) (kSign = -1) for |n / d| < 1/127 and
 /// 2^-100 < d < 2^100.
 ///
