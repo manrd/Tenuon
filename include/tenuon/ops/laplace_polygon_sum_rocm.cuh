@@ -80,9 +80,13 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_source_kernel(
     }
 }
 
-/// Sum kernel for prepared polygons: matrix products with the potential kSum of kSets weighted sets.
-/// Block (x, y) evaluates part y of the polygons for the target group x.
-template <int kSum, int kSets>
+/// Sum kernel for prepared polygons: matrix products with the potential kSum of kSets weighted sets,
+/// and optionally the matrix of the double-layer potential. Block (x, y) evaluates part y of the
+/// polygons for the target group x.
+///
+/// The matrix entries of 32 polygons stay in shared memory until all fields are ready. Then each
+/// thread writes them to consecutive columns.
+template <int kSum, bool kMatrix, int kSets, typename OutReal>
 __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
     tenuon::core::ConstVec3AoS<double> targets,
     PanelSets sets,
@@ -92,10 +96,15 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
     int n_cols,
     int part_size,
     PanelSumStorage store,
+    PanelMatrixOut<OutReal> out,
     double* TENUON_RESTRICT out_sum) {
     using V3 = tenuon::core::Vec3<double>;
+    constexpr int kWhat = kSum | (kMatrix ? kPanelDouble : 0);
     constexpr int kCols = PanelSumStorage::kMaxCols;
+    constexpr int kRun = 32;  // Polygons of a bit mask.
+    static_assert(kSets == 1 || kSets == 2);
     __shared__ float sh_size[kPartBlock];
+    __shared__ double sh_row[kMatrix ? kPartBlock : 1][kRun];
     const int lane = static_cast<int>(threadIdx.x);
     const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * kPartBlock + lane;
     const bool active = t < store.n_t;
@@ -127,10 +136,23 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
             }
         }
     };
+    // Potential for the sum. The double-layer potential also goes to the matrix row.
+    const auto weighted = [&](int i, double w, const PanelValues& v) {
+        if constexpr (kMatrix) {
+            sh_row[lane][i] = ::fma(w, v.phi_d, sh_row[lane][i]);
+        }
+        return w * ((kSum == kPanelDouble) ? v.phi_d : v.phi_s);
+    };
     const std::int64_t begin = static_cast<std::int64_t>(blockIdx.y) * part_size;
     const std::int64_t end = (begin + part_size < n_polys) ? begin + part_size : n_polys;
-    for (std::int64_t start = begin; start < end; start += 32) {
-        const int count = (end - start < 32) ? static_cast<int>(end - start) : 32;
+    for (std::int64_t start = begin; start < end; start += kRun) {
+        const int count = (end - start < kRun) ? static_cast<int>(end - start) : kRun;
+        if constexpr (kMatrix) {
+            TENUON_UNROLL
+            for (int i = 0; i < kRun; ++i) {
+                sh_row[lane][i] = 0.0;
+            }
+        }
         std::uint32_t near[kSets] = {};
         std::uint32_t rest[kSets] = {};
         for (int i = 0; i < count; ++i) {
@@ -148,9 +170,9 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
                     FixedFarPanel panel;
                     ok = place_fixed_far_panel(source.far, scale, panel);
                     PanelValues v;
-                    ok = eval_fixed_far_panel<kSum>(panel, target, v) & ok;
+                    ok = eval_fixed_far_panel<kWhat>(panel, target, v) & ok;
                     if (ok) {
-                        phi = ::fma(sets.weight[s], (kSum == kPanelDouble) ? v.phi_d : v.phi_s, phi);
+                        phi += weighted(i, sets.weight[s], v);
                     }
                 }
                 hit = hit | ok;
@@ -160,15 +182,15 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
                 add(j, phi);
             }
         }
-        TENUON_UNROLL
-        for (int s = 0; s < kSets; ++s) {
+        // The near pairs of a set, and the pairs for the reference function.
+        const auto finish_set = [&](int s) __attribute__((always_inline)) {
             while (near[s] != 0U) {
                 const int i = __ffs(static_cast<int>(near[s])) - 1;
                 near[s] &= near[s] - 1U;
                 const std::int64_t j = start + i;
                 PanelValues v;
-                if (eval_fixed_panel<kSum>(store.near_panels()[s * static_cast<std::int64_t>(n_polys) + j], xp, v)) {
-                    add(j, sets.weight[s] * ((kSum == kPanelDouble) ? v.phi_d : v.phi_s));
+                if (eval_fixed_panel<kWhat>(store.near_panels()[s * static_cast<std::int64_t>(n_polys) + j], xp, v)) {
+                    add(j, weighted(i, sets.weight[s], v));
                 } else {
                     rest[s] |= 1U << i;
                 }
@@ -177,8 +199,25 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
                 const int i = __ffs(static_cast<int>(rest[s])) - 1;
                 rest[s] &= rest[s] - 1U;
                 PanelValues v;
-                eval_panel_reference<kSum>(sets.elems[s][start + i], xp, opt, v);
-                add(start + i, sets.weight[s] * ((kSum == kPanelDouble) ? v.phi_d : v.phi_s));
+                eval_panel_reference<kWhat>(sets.elems[s][start + i], xp, opt, v);
+                add(start + i, weighted(i, sets.weight[s], v));
+            }
+        };
+        finish_set(0);
+        if constexpr (kSets == 2) {
+            finish_set(1);
+        }
+        if constexpr (kMatrix) {
+            OutReal* const row = out.phi_d + (t * out.row_step + start * out.col_step);
+            if (count == kRun && out.col_step == 1) {
+                TENUON_UNROLL
+                for (int i = 0; i < kRun; ++i) {
+                    row[i] = static_cast<OutReal>(sh_row[lane][i]);
+                }
+            } else {
+                for (int i = 0; i < count; ++i) {
+                    row[i * out.col_step] = static_cast<OutReal>(sh_row[lane][i]);
+                }
             }
         }
     }
@@ -205,7 +244,7 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
 }
 
 /// Launch the kernels for prepared polygons.
-template <int kSum>
+template <int kSum, bool kMatrix, typename OutReal>
 void launch_panel_part_sum(
     tenuon::core::ConstVec3AoS<double> targets,
     const PanelSets& sets,
@@ -213,6 +252,7 @@ void launch_panel_part_sum(
     const PanelOptions& opt,
     const double* density,
     tenuon::core::Index n_cols,
+    const PanelMatrixOut<OutReal>& matrix,
     double* out_sum,
     const tenuon::core::Stream& stream) {
     const std::int64_t part_size = source_part_size(targets.size, n_polys, 32);
@@ -227,14 +267,16 @@ void launch_panel_part_sum(
         <<<part_blocks(entries), kPartBlock, 0, stream.native_handle()>>>(sets, n_polys, opt, store);
     TENUON_GPU_CHECK(cudaGetLastError());
     const dim3 grid(part_blocks(store.n_t), static_cast<unsigned int>(store.parts));
+    const int cols = static_cast<int>(n_cols);
+    const int size = static_cast<int>(part_size);
     if (sets.count == 1) {
-        laplace_polygon_part_sum_kernel<kSum, 1><<<grid, kPartBlock, 0, stream.native_handle()>>>(
-            targets, sets, n_polys, opt, density, static_cast<int>(n_cols), static_cast<int>(part_size), store,
-            out_sum);
+        laplace_polygon_part_sum_kernel<kSum, kMatrix, 1, OutReal>
+            <<<grid, kPartBlock, 0, stream.native_handle()>>>(
+                targets, sets, n_polys, opt, density, cols, size, store, matrix, out_sum);
     } else {
-        laplace_polygon_part_sum_kernel<kSum, 2><<<grid, kPartBlock, 0, stream.native_handle()>>>(
-            targets, sets, n_polys, opt, density, static_cast<int>(n_cols), static_cast<int>(part_size), store,
-            out_sum);
+        laplace_polygon_part_sum_kernel<kSum, kMatrix, 2, OutReal>
+            <<<grid, kPartBlock, 0, stream.native_handle()>>>(
+                targets, sets, n_polys, opt, density, cols, size, store, matrix, out_sum);
     }
     TENUON_GPU_CHECK(cudaGetLastError());
 }

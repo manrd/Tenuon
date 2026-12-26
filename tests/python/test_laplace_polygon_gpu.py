@@ -256,6 +256,17 @@ def test_large_products_match_cpu(n_t, n_s):
             ref = ops.laplace_polygon_pair_matvec(targets, host, host_b, -0.7, density, **order)
             got = ops.laplace_polygon_pair_matvec(dev_targets, dev, dev_b, -0.7, dev_density, **order)
             _assert_same(got, ref, "float64", f"pair {what}")
+            for second, dev_second, dtype, layout in (
+                (host_b, dev_b, "float64", "row_major"),
+                (host_b, dev_b, "float32", "col_major"),
+                (None, None, "float32", "row_major"),
+                (None, None, "float64", "col_major"),
+            ):
+                kwargs = {"layout": layout, "out_dtype": dtype, **options}
+                ref = ops.laplace_polygon_pair_system(targets, host, second, 0.3, density, **kwargs)
+                got = ops.laplace_polygon_pair_system(dev_targets, dev, dev_second, 0.3, dev_density, **kwargs)
+                _assert_same(got[0], ref[0], dtype, f"pair system matrix {layout} {what}")
+                _assert_same(got[1], ref[1], "float64", f"pair system sum {layout} {what}")
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])

@@ -55,6 +55,17 @@ struct PanelSets {
     int count;
 };
 
+/// Dense output of the polygon kernels: entry (i, j) is at i row_step + j col_step, and a
+/// gradient has three values for each entry. Unused pointers are null.
+template <typename OutReal>
+struct PanelMatrixOut {
+    OutReal* phi_d;
+    OutReal* phi_s;
+    OutReal* grad;
+    std::int64_t row_step;
+    std::int64_t col_step;
+};
+
 /// Target in shared memory: float64 coordinates, their float32 values and their fixed-point
 /// values in units of 2^(E - 61) with the common exponent E of the block.
 struct PanelTarget {
@@ -244,17 +255,6 @@ __device__ __forceinline__ void sweep_panel(
         store(t, val);
     }
 }
-
-/// Dense output of the polygon kernels: entry (i, j) is at i row_step + j col_step, and a
-/// gradient has three values for each entry. Unused pointers are null.
-template <typename OutReal>
-struct PanelMatrixOut {
-    OutReal* phi_d;
-    OutReal* phi_s;
-    OutReal* grad;
-    std::int64_t row_step;
-    std::int64_t col_step;
-};
 
 /// Matrix kernel. Block (x, y) holds the polygons of column block x and the target group y.
 template <int kWhat, typename OutReal, int BLOCK_SIZE, int MAX_GROUP>
@@ -561,12 +561,11 @@ void launch_panel_sum(
     const tenuon::core::MatrixView<OutReal>& matrix,
     double* out_sum,
     const tenuon::core::Stream& stream) {
-    if constexpr (!kMatrix) {
-        const PanelOptions prepared = with_panel_spread(opt);
-        if (panel_part_sum_applies(targets.size, sets, n_polys, n_cols, prepared)) {
-            launch_panel_part_sum<kSum>(targets, sets, n_polys, prepared, density, n_cols, out_sum, stream);
-            return;
-        }
+    const PanelOptions options = with_panel_spread(opt);
+    if (panel_part_sum_applies(targets.size, sets, n_polys, n_cols, options)) {
+        launch_panel_part_sum<kSum, kMatrix>(
+            targets, sets, n_polys, options, density, n_cols, panel_matrix_out(matrix), out_sum, stream);
+        return;
     }
     constexpr int kBlock = 128;
     constexpr int kMaxGroup = 16;
@@ -574,8 +573,7 @@ void launch_panel_sum(
     const int grid = static_cast<int>((targets.size + group - 1) / group);
     laplace_polygon_panel_sum_kernel<kSum, kMatrix, OutReal, kBlock, kMaxGroup>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
-            targets, sets, n_polys, group, with_panel_spread(opt), density, n_cols,
-            panel_matrix_out(matrix), out_sum);
+            targets, sets, n_polys, group, options, density, n_cols, panel_matrix_out(matrix), out_sum);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
