@@ -365,10 +365,10 @@ void check_fixed_functions(
     std::cout << "\n";
 }
 
-/// Planar polygons: convex, non-convex, a triangle, thin, tilted, small and large ones, and
-/// a quadrilateral with a very short edge.
+/// Planar polygons: convex, non-convex, a triangle, thin, tilted, small and large ones, a
+/// quadrilateral with a very short edge, and one far away from the origin.
 std::vector<Element> make_elements() {
-    const double quads[8][12] = {
+    const double quads[9][12] = {
         {0.0, 0.0, 0.0, 1.2, 0.0, 0.0, 0.9, 0.8, 0.0, 0.1, 0.7, 0.0},
         {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.25, 0.25, 0.0, 0.0, 1.0, 0.0},
         {0.0, 0.0, 0.0, 1.0, 0.2, 0.0, 0.3, 0.9, 0.0, 0.3, 0.9, 0.0},
@@ -377,8 +377,9 @@ std::vector<Element> make_elements() {
         {1.0e-3, 2.0e-3, 0.0, 1.5e-3, 2.1e-3, 1.0e-4, 1.4e-3, 2.6e-3, 2.0e-4, 0.9e-3, 2.5e-3, 1.0e-4},
         {900.0, 0.0, 50.0, 900.0, 400.0, 50.0, 500.0, 450.0, 80.0, 450.0, 10.0, 90.0},
         {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0e-3, 0.0, 0.0, 1.0, 0.0},
+        {1.0e4, -3.0e3, 500.0, 1.0001e4, -3.0e3, 500.0, 1.0001e4, -2.999e3, 500.0, 1.0e4, -2.999e3, 500.0},
     };
-    std::vector<Element> elems(8);
+    std::vector<Element> elems(9);
     for (std::size_t k = 0; k < elems.size(); ++k) {
         tenuon::ops::precompute_polygons_3d_from_corners_cpu<double>(quads[k], 1, &elems[k]);
     }
@@ -456,21 +457,22 @@ struct FixedOptions {
 };
 
 /// Potentials in fixed-point arithmetic. The fields 2 (near) and 3 (far) mean that the caller has to
-/// use the float64 functions. The number `index` of the pair selects the scale of the coordinates
-/// for the far field. A larger scale represents another target of the block with larger coordinates.
+/// use the float64 functions. The number `index` of the pair selects the origin and the scale of the
+/// coordinates for the far field. A larger scale represents another target of the block that is
+/// far away from the origin.
 TENUON_HD FormResult evaluate_fixed(
     const Element& e, const V3& xp, const FixedOptions& opt, int spread, int index) {
     constexpr int kWhat = td::kPanelDouble | td::kPanelSingle;
     FormResult r{};
     if (td::is_far_panel(e, xp, opt.ratio)) {
         const int k = (index / 4) % 8;
-        const double size = ::fmax(::fmax(::fabs(xp.x), ::fabs(xp.y)), ::fabs(xp.z));
-        const int scale = td::fixed_scale(static_cast<float>(size)) + ((k == 7) ? 12 : (k % 4));
+        const V3 origin = ((index & 32) != 0) ? V3{0.0, 0.0, 0.0} : e.corners_proj[1];
+        const int scale = td::fixed_scale(td::relative_size(xp, origin)) + ((k == 7) ? 12 : (k % 4));
         td::FixedFarSource source{};
         td::FixedFarPanel p{};
-        td::make_fixed_far_source(e, opt.mode == FarFieldMode::Quadrupole, source);
+        td::make_fixed_far_source(e, opt.mode == FarFieldMode::Quadrupole, origin, source);
         const bool ok = opt.ratio >= td::kMinFixedFarRatio && td::place_fixed_far_panel(source, scale, p) &&
-                        td::eval_fixed_far_panel<kWhat>(p, td::fixed_point(xp, scale), r.value);
+                        td::eval_fixed_far_panel<kWhat>(p, td::fixed_point(xp, origin, scale), r.value);
         r.field = ok ? 1 : 3;
     } else {
         td::FixedPanel p{};

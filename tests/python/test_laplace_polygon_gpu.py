@@ -269,6 +269,19 @@ def test_large_products_match_cpu(n_t, n_s):
                 _assert_same(got[1], ref[1], "float64", f"pair system sum {layout} {what}")
 
 
+def test_large_products_far_from_the_origin():
+    """Large coordinates do not change the accuracy or the selected functions."""
+    torch = _torch_gpu()
+    targets, host, dev_targets, dev = _geometry(torch, 950, 900, offset=1000.0)
+    density = np.random.default_rng(11).normal(size=(900, 6))
+    dev_density = _device(torch, density)[0]
+    for name in ("single", "double"):
+        ref = getattr(ops, f"laplace_polygon_{name}_matvec")(targets, host, density)
+        got = _to_numpy(getattr(ops, f"laplace_polygon_{name}_matvec")(dev_targets, dev, dev_density))
+        # Both backends work with coordinates that have a rounding error of 1e-13.
+        assert np.max(np.abs(got - ref)) <= 1e-9 * np.max(np.abs(ref))
+
+
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_double_sets_match_cpu(dtype):
     """The weighted sum of double-layer matrices agrees with the CPU backend for 1 to 5 sets."""

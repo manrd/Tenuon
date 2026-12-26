@@ -53,6 +53,11 @@ struct PanelSumStorage {
     }
 };
 
+/// Origin of the fixed-point coordinates: the center of the first polygon.
+[[nodiscard]] __device__ __forceinline__ tenuon::core::Vec3<double> panel_sum_origin(const PanelSets& sets) noexcept {
+    return usable_origin(sets.elems[0][0].far_center);
+}
+
 /// Set up the polygons of all sets, and set the counters to zero.
 template <int BLOCK_SIZE>
 __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_source_kernel(
@@ -68,7 +73,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_source_kernel(
         const Polygon3DElement<double>& elem = sets.elems[s][j];
         PanelSumSource source;
         source.range = make_panel_range(elem, opt.far_field_ratio);
-        make_fixed_far_source(elem, opt.far_mode == FarFieldMode::Quadrupole, source.far);
+        make_fixed_far_source(elem, opt.far_mode == FarFieldMode::Quadrupole, panel_sum_origin(sets), source.far);
         store.sources()[i] = source;
         FixedPanel near;
         if (!make_fixed_panel(elem, opt.spread, near)) {
@@ -115,7 +120,8 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
     const float zf = static_cast<float>(xp.z);
     // Common scale of the targets of the block. All threads get the same value, so it can be in a
     // scalar register.
-    sh_size[lane] = ::fmaxf(::fmaxf(::fabsf(xf), ::fabsf(yf)), ::fabsf(zf));
+    const V3 origin = panel_sum_origin(sets);
+    sh_size[lane] = active ? relative_size(xp, origin) : 0.0F;
     __syncthreads();
     float size = 0.0F;
     for (int k = 0; k < kPartBlock; ++k) {
@@ -125,7 +131,7 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
         return;
     }
     const int scale = __builtin_amdgcn_readfirstlane(fixed_scale(size));
-    const FixedPoint target = fixed_point(xp, scale);
+    const FixedPoint target = fixed_point(xp, origin, scale);
 
     double acc[kCols] = {};
     const auto add = [&](std::int64_t j, double phi) {

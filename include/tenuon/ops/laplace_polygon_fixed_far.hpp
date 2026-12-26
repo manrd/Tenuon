@@ -10,9 +10,10 @@
 //   phi_s = -A / (4 pi |r|) (1 + t (a - h)),
 //   phi_d = -A (r n) / (4 pi |r|^3) (1 + t (5 a - 3 h)).
 //
-// Targets and polygon centers are fixed-point numbers with a common scale, so their difference
-// is exact. Each pair then shifts r, so that its largest component is between 1/2 and 1. The
-// terms with a and h are below 1/8 of the first term, so they need fewer bits. Float32
+// Targets and polygon centers are fixed-point numbers with a common origin and a common scale, so
+// their difference is exact. The origin is near the geometry, which keeps the resolution when all
+// coordinates are large. Each pair then shifts r, so that its largest component is between 1/2
+// and 1. The terms with a and h are below 1/8 of the first term, so they need fewer bits. Float32
 // instructions evaluate the products of the high words with the low words where this is
 // sufficient. All results have an error near the rounding error of float64 numbers.
 
@@ -44,11 +45,32 @@ inline constexpr int kNoFixedScale = 1000;
     return (s < 0x1p100F) ? e : kNoFixedScale;
 }
 
-/// Coordinates in units of 2^(e - 61).
+/// Coordinates relative to `origin` in units of 2^(e - 61). The rounded difference d and its error
+/// have the exact sum p - origin (Knuth, vol. 2, section 4.2.2). Each of them loses less than one unit.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE FixedPoint fixed_point(
-    const tenuon::core::Vec3<double>& p, int e) noexcept {
+    const tenuon::core::Vec3<double>& p, const tenuon::core::Vec3<double>& origin, int e) noexcept {
     const std::uint32_t top = static_cast<std::uint32_t>(1024 + e);
-    return {fixed_from_f64(p.x, top), fixed_from_f64(p.y, top), fixed_from_f64(p.z, top)};
+    const auto convert = [top](double a, double b) {
+        const double d = a - b;
+        const double c = d - a;
+        const double error = (a - (d - c)) - (b + c);
+        return fixed_from_f64(d, top) + fixed_from_f64(error, top);
+    };
+    return {convert(p.x, origin.x), convert(p.y, origin.y), convert(p.z, origin.z)};
+}
+
+/// Largest coordinate of p relative to `origin`.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float relative_size(
+    const tenuon::core::Vec3<double>& p, const tenuon::core::Vec3<double>& origin) noexcept {
+    return ::fmaxf(::fmaxf(::fabsf(static_cast<float>(p.x - origin.x)), ::fabsf(static_cast<float>(p.y - origin.y))),
+                   ::fabsf(static_cast<float>(p.z - origin.z)));
+}
+
+/// The point p, or zero when a coordinate is infinite or undefined.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<double> usable_origin(
+    const tenuon::core::Vec3<double>& p) noexcept {
+    const bool number = ::fabs(p.x + p.y + p.z) <= 0x1p1000;
+    return number ? p : tenuon::core::Vec3<double>{0.0, 0.0, 0.0};
 }
 
 /// Signed digits of a number h 2^32 + l with |l| <= 2^31, and the float32 values of the digits.
@@ -74,11 +96,11 @@ struct FixedFarShape {
 /// Polygon data without a relation to the scale of the targets.
 struct FixedFarSource {
     FixedFarShape shape;
-    tenuon::core::Vec3<double> center;
-    int scale;     // Exponent for the coordinates of the center.
-    int diameter;  // D
-    int exponent;  // A / (4 pi) = area 2^(exponent - 63).
-    int valid;     // Zero when the fixed-point functions do not apply.
+    FixedPoint center;  // 2^(scale - 61)
+    int scale;          // Exponent for the coordinates of the center.
+    int diameter;       // D
+    int exponent;       // A / (4 pi) = area 2^(exponent - 63).
+    int valid;          // Zero when the fixed-point functions do not apply.
 };
 
 /// Polygon data for targets with a given scale.
@@ -90,15 +112,13 @@ struct FixedFarPanel {
     int exponent_s, exponent_d;
 };
 
-/// Derive the far-field data of a polygon.
+/// Derive the far-field data of a polygon for coordinates relative to `origin`.
 template <class Element>
 TENUON_HD TENUON_FORCEINLINE void make_fixed_far_source(
-    const Element& elem, bool quadrupole, FixedFarSource& p) noexcept {
+    const Element& elem, bool quadrupole, const tenuon::core::Vec3<double>& origin, FixedFarSource& p) noexcept {
     constexpr double kInv4Pi = 0.07957747154594766788444188168626;
-    const tenuon::core::Vec3<double>& c = elem.far_center;
-    p.center = c;
-    p.scale = fixed_scale(::fmaxf(
-        ::fmaxf(::fabsf(static_cast<float>(c.x)), ::fabsf(static_cast<float>(c.y))), ::fabsf(static_cast<float>(c.z))));
+    p.scale = fixed_scale(relative_size(elem.far_center, origin));
+    p.center = fixed_point(elem.far_center, origin, p.scale);
     const std::uint32_t eb = (high_bits_f64(elem.diameter) >> 20) & 0x7FFU;
     p.diameter = static_cast<int>(eb) - 1022;
     const double inv_d = f64_of_bits(static_cast<std::uint64_t>((2045U - eb) & 0x7FFU) << 52);
@@ -138,7 +158,8 @@ TENUON_HD TENUON_FORCEINLINE void make_fixed_far_source(
     const FixedFarSource& source, int e_target, FixedFarPanel& p) noexcept {
     const int s = source.scale > e_target ? source.scale : e_target;
     p.shape = source.shape;
-    p.center = fixed_point(source.center, s);
+    const std::uint32_t right = static_cast<std::uint32_t>(s - source.scale < 63 ? s - source.scale : 63);
+    p.center = {source.center.x >> right, source.center.y >> right, source.center.z >> right};
     p.shift = static_cast<std::uint32_t>(s - e_target < 63 ? s - e_target : 63);
     p.size = s + 1 - source.diameter;
     p.exponent_s = source.exponent - (s + 1) - 59;

@@ -67,13 +67,19 @@ struct PanelMatrixOut {
 };
 
 /// Target in shared memory: float64 coordinates, their float32 values and their fixed-point
-/// values in units of 2^(E - 61) with the common exponent E of the block.
+/// values in units of 2^(E - 61) with the common exponent E of the block. The origin of the
+/// fixed-point values is the first target of the block.
 struct PanelTarget {
     double x, y, z;
     float xf, yf, zf;
-    float pad;
+    float size;  // Largest coordinate relative to the origin.
     FixedPoint fixed;
 };
+
+/// Origin of the fixed-point coordinates of a block.
+[[nodiscard]] __device__ __forceinline__ tenuon::core::Vec3<double> block_origin(const PanelTarget* targets) noexcept {
+    return usable_origin(tenuon::core::Vec3<double>{targets[0].x, targets[0].y, targets[0].z});
+}
 
 /// Load the `count` targets of a block that start at `first`. The result is the exponent E of the
 /// fixed-point values, or kNoFixedScale when the kernel does not use them.
@@ -96,14 +102,19 @@ __device__ __forceinline__ int load_panel_targets(
     __syncthreads();
     int scale = kNoFixedScale;
     if constexpr (kFixedPotentials<kWhat>) {
+        using V3 = tenuon::core::Vec3<double>;
+        const V3 origin = block_origin(out);
+        for (int t = lane; t < count; t += BLOCK_SIZE) {
+            out[t].size = relative_size(V3{out[t].x, out[t].y, out[t].z}, origin);
+        }
+        __syncthreads();
         float size = 0.0F;
         for (int t = 0; t < count; ++t) {
-            const PanelTarget& p = out[t];
-            size = ::fmaxf(size, ::fmaxf(::fmaxf(::fabsf(p.xf), ::fabsf(p.yf)), ::fabsf(p.zf)));
+            size = ::fmaxf(size, out[t].size);
         }
         scale = fixed_scale(size);
         for (int t = lane; t < count; t += BLOCK_SIZE) {
-            out[t].fixed = fixed_point(tenuon::core::Vec3<double>{out[t].x, out[t].y, out[t].z}, scale);
+            out[t].fixed = fixed_point(V3{out[t].x, out[t].y, out[t].z}, origin, scale);
         }
         __syncthreads();
     }
@@ -198,7 +209,7 @@ __device__ __forceinline__ void sweep_panel(
         if ((far != 0U) & (scale != kNoFixedScale) & (opt.far_field_ratio >= kMinFixedFarRatio)) {
             FixedFarSource source;
             FixedFarPanel panel;
-            make_fixed_far_source(elem, opt.far_mode == FarFieldMode::Quadrupole, source);
+            make_fixed_far_source(elem, opt.far_mode == FarFieldMode::Quadrupole, block_origin(targets), source);
             std::uint64_t todo = place_fixed_far_panel(source, scale, panel) ? far : 0U;
             while (todo != 0U) {
                 const int t = __ffsll(static_cast<long long>(todo)) - 1;
