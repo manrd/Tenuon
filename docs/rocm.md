@@ -1,0 +1,123 @@
+# AMD ROCm/HIP backend: build and run
+
+This page gives the build and run rules of the ROCm/HIP backend. Measured numbers are in the generated reports (`docs/v0.9_rocm_benchmark_report.md`, `docs/v0.9_gpu_gate_report.md`).
+
+## Requirements
+
+- ROCm 6.x or newer with `hip`, `rocblas` and `rocsolver` (rocBLAS and rocSOLVER are needed only for `DenseLU` and `dense_lu_batch_solve`).
+- CMake 3.22 or newer and Ninja.
+- The ROCm Clang as both the HIP compiler and the host C++ compiler (see below).
+
+## Compilers
+
+Use the ROCm Clang, not the `hipcc` wrapper. CMake refuses `hipcc` as `CMAKE_HIP_COMPILER`.
+
+Use the same Clang for host C++. Clang assumes that a caller extends 8-bit and 16-bit integer arguments to 32 bits. GCC does not do this, and the x86-64 System V ABI does not require it. A caller from GCC can therefore pass a `Backend` value (an 8-bit enum) with garbage in the upper bits to HIP code from Clang. When a ROCm build gets no C++ compiler, CMake selects the HIP compiler before `project()`. A ROCm build with another C++ compiler stops at configure time with this explanation.
+
+```bash
+cmake -S . -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_ARCHITECTURES=<gfx target> \
+  -DTENUON_ENABLE_ROCM=ON -DTENUON_ENABLE_ROCSOLVER=ON \
+  -DTENUON_HIP_SPILL_VERBOSE=ON -DTENUON_WARNINGS_AS_ERRORS=ON
+```
+
+For the Python wheel, scikit-build-core sets its own C++ compiler. Give the ROCm Clang in `CMAKE_ARGS`:
+
+```bash
+CMAKE_ARGS="-DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_ARCHITECTURES=<gfx target> -DTENUON_ENABLE_ROCM=ON -DTENUON_ENABLE_ROCSOLVER=ON" \
+  pip install --no-deps --force-reinstall .
+```
+
+## Environment variables
+
+| Variable | Default on ROCm | Effect |
+|---|---|---|
+| `TENUON_GPU_ALLOCATOR` | `pool` | `pool` or `async`, see "GPU memory allocator". |
+| `TENUON_GPU_PRELOAD` | `1` | `0` switches the preload at import off, see "First call". |
+| `TENUON_DLL_DIRS` | empty | Additional folders for DLL files on native Windows. |
+
+## Floating-point policy
+
+HIP code compiles with `-ffp-contract=off`, the same policy as the CPU SIMD sources. The Clang default for HIP (`-ffp-contract=fast-honor-pragmas`) joins a multiplication and an addition of different statements. Cross products with a small result then round differently from the CPU reference, and the float64 results do not agree within `1e-12`. Kernels can call `fma()` explicitly where an accuracy argument exists.
+
+## Integer arithmetic in float64 kernels
+
+RDNA GPUs run a float64 instruction at 1/16 to 1/32 of the float32 rate. A 32-bit integer multiply-add with a 64-bit sum is about eight times faster than a float64 instruction. Some float64 kernels therefore use 64-bit fixed-point numbers with a common exponent for each vector. The headers `fixed_point.hpp`, `biot_savart_fixed.hpp`, `laplace_fixed_math.hpp` and `laplace_polygon_fixed.hpp` give the methods and the error bounds. The results have float64 accuracy, and the tests compare them with values of a higher precision.
+
+These kernels run only on RDNA GPUs (gfx10, gfx11 and gfx12). CDNA GPUs have a fast float64 unit and use the float64 kernels. Pairs outside the range of the fixed-point forms go to the float64 reference functions. Infinite and NaN operands do this too.
+
+## GPU memory allocator
+
+`DeviceBuffer` and the work memory of the operators use the allocator that `TENUON_GPU_ALLOCATOR` selects at run time:
+
+- `pool` (default on ROCm): a Tenuon stream-ordered caching pool on top of `hipMalloc`. The same stream can reuse a freed block at once. Another stream can reuse it only after the work that was queued before the free is complete.
+- `async` (default on CUDA): the allocator of the runtime (`hipMallocAsync` or `cudaMallocAsync`).
+
+With ROCm 7.2 under WSL2, one `hipMallocAsync`, `hipFreeAsync` and synchronization of the stream costs about 6 ms. So the pool is the default for ROCm. `tenuon.gpu_allocator()` and `tenuon.gpu_pool_stats()` report the allocator and the counters of the pool.
+
+## First call
+
+The HIP runtime loads a code object at the first launch of one of its kernels. The first memory allocation of a process is also slow (about 0.5 ms with ROCm 7.2 under WSL2). `import tenuon` starts one empty kernel of each translation unit and puts three blocks of 2 MiB into the pool. So the first operator calls do not wait for this work. Set `TENUON_GPU_PRELOAD=0` to keep the import free of GPU work.
+
+## OpenMP
+
+HIP translation units compile with `-fopenmp`, and the ROCm Clang emits calls into the LLVM OpenMP runtime (`libomp`). CMake finds the `libomp` of the HIP compiler and links it to the HIP targets. The installed Python module keeps its folder in the RPATH.
+
+## Spill audit
+
+Build with `-DTENUON_HIP_SPILL_VERBOSE=ON`, save the build log, and run:
+
+```bash
+python scripts/check_hip_spills.py <build log> --table
+```
+
+The ROCm Clang prints the resources of each kernel with `-Rpass-analysis=kernel-resource-usage`. The audit fails when the log has no kernel record, or when a kernel uses scratch memory, a dynamic stack, or spills of scalar or vector registers.
+
+The build switches one compiler pass off for device code (`-mllvm=-disable-machine-licm`). This pass moves 64-bit constants out of the loops of a kernel. Each constant then holds two scalar registers for the full loop, and this causes most of the scalar spills in float64 kernels.
+
+The result depends on the compiler release and on the GPU target. Run the audit for the compiler and for the targets that you ship.
+
+## Streams
+
+Every operator accepts `stream=`. Without this argument, the operator uses the default stream of the calling thread, as PyTorch does. An operator with work memory gives the memory back on its stream, so it does not wait for the GPU.
+
+## WSL2
+
+ROCm under WSL2 uses the `librocdxg` runtime library. Set `HSA_ENABLE_DXG_DETECTION=1` for ROCm releases before 7.13. The profiler (`rocprofv3`) and the debugger agent do not run under WSL2, so hardware counters are not available there. ROCm under WSL2 supports RDNA 3 and newer GPUs only. For older GPUs, use a native Windows build.
+
+A small operator call takes 0.08 to 0.10 ms under WSL2, because the start of a kernel and the wait for its end go through the host driver. The kernel itself often needs less than 0.01 ms of this time.
+
+## Native Windows
+
+AMD ships the ROCm SDK for Windows as Python packages, one index for each GPU family (`https://repo.amd.com/rocm/whl/<family>/`, for example `gfx103X-all` for RDNA 2). `rocm[libraries]` gives the runtime, and `rocm[devel]` gives the build files.
+
+Build rules:
+
+- Run the build in an MSVC developer environment (`vcvars64.bat`). The ROCm Clang uses the headers and libraries of MSVC.
+- Give the ROCm Clang as `CMAKE_HIP_COMPILER`. With no C++ compiler from the user, CMake uses it for C++ too. CMake does not mix this GNU-like Clang with MSVC in one project.
+- Set `HIP_PLATFORM=amd`. Do not set `ROCM_PATH` or `HIP_PATH` to the SDK root, because the Clang then looks for the device libraries in the wrong folder.
+- The SDK can come without the LLVM OpenMP runtime. Then the HIP units compile without OpenMP, and CMake prints a status message. To build all units without OpenMP, give `-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON`.
+
+```bat
+set HIP_PLATFORM=amd
+cmake -S . -B build-rocm-win -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_HIP_COMPILER=<SDK root>\lib\llvm\bin\clang++.exe ^
+  -DCMAKE_HIP_ARCHITECTURES=gfx1032;gfx1034 -DCMAKE_PREFIX_PATH=<SDK root> ^
+  -DTENUON_ENABLE_ROCM=ON -DTENUON_ENABLE_ROCSOLVER=ON ^
+  -DTENUON_HIP_SPILL_VERBOSE=ON -DTENUON_WARNINGS_AS_ERRORS=ON ^
+  -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON
+```
+
+At run time, the C++ executables need the `bin` folders of the `_rocm_sdk_core` and `_rocm_sdk_libraries_<family>` packages on `PATH`. The Python package finds these folders itself. Before it loads `_tenuon`, it adds these folders to the DLL search path: the folders in `TENUON_DLL_DIRS`, the `bin` folders of `HIP_PATH` and `ROCM_PATH`, and the `bin` folders of the `_rocm_sdk_*` packages in `sys.path`. For tests with PyTorch, use the ROCm PyTorch package of the same index.
+
+### Event records and copies to pageable host memory
+
+HIP on native Windows has this fault (measured with ROCm 7.13 on RDNA 2): when the last command of a stream is an event record, a following copy to pageable host memory on that stream can return old device data in place of the results of the kernels before the event. The fault occurs when the kernels get their device pointers inside by-value structs, as all Tenuon views do. The event flags do not change it.
+
+Tenuon records its own events with `tenuon::core::detail::gpu_record_event`, which adds an empty kernel after the record on Windows ROCm. If your code records an event after a Tenuon operation and then copies a result to pageable host memory, synchronize the event or the stream before the copy, or copy to pinned host memory.
+
+## Wave size
+
+RDNA GPUs run the kernels with waves of 32 lanes, and CDNA GPUs run them with waves of 64 lanes. The kernels of the RDNA headers (`*_rocm.cuh`) that exchange values between the lanes of a wave need 32 lanes, and a CDNA GPU does not start them. The other cooperative kernels use a shuffle width of 32 lanes, which is correct for both sizes.
