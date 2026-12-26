@@ -1020,6 +1020,41 @@ bool uses_blocked_kernels(Index n, Index ld) noexcept {
     return n <= detail::kLuMaxRows<Real> && ld <= detail::kLuMaxStride;
 }
 
+/// Launch result -= left * right for all systems of a batch, see lu_factorize_blocked.
+template <typename Real>
+void launch_multiply(
+    rocblas_handle handle, int m, int k, const Real* left, const Real* right, Real* result, Index ld,
+    const detail::LuBatch& batch) {
+    const Real minus_one = Real(-1);
+    const Real one = Real(1);
+    constexpr rocblas_operation none = rocblas_operation_none;
+    if constexpr (std::is_same_v<Real, float>) {
+        check_rocblas(
+            rocblas_sgemm_strided_batched(
+                handle, none, none, m, m, k, &minus_one, left, ld, batch.matrix, right, ld, batch.matrix, &one,
+                result, ld, batch.matrix, batch.count),
+            "rocblas_sgemm_strided_batched");
+    } else {
+        check_rocblas(
+            rocblas_dgemm_strided_batched(
+                handle, none, none, m, m, k, &minus_one, left, ld, batch.matrix, right, ld, batch.matrix, &one,
+                result, ld, batch.matrix, batch.count),
+            "rocblas_dgemm_strided_batched");
+    }
+}
+
+/// Launch the blocked factorization of a batch. Only large systems need the library handle.
+template <typename Real>
+void factorize_blocked(
+    rocblas_handle& handle, Real* a, Index ld, Index n, int* ipiv, int* work, int* info_out, const Stream& stream,
+    const detail::LuBatch& batch = {}) {
+    const rocblas_handle h = (n > detail::kLuInnerRows<Real>) ? library_handle(handle, stream) : nullptr;
+    const auto multiply = [&](int m, int k, const Real* left, const Real* right, Real* result) {
+        launch_multiply<Real>(h, m, k, left, right, result, ld, batch);
+    };
+    detail::lu_factorize_blocked<Real>(a, ld, n, ipiv, work, info_out, multiply, stream, batch);
+}
+
 /// LU factorization of the n x n matrix a in place. ipiv receives the one-based row
 /// interchanges. `work` keeps the data that solve_factored needs. The GPU writes the status
 /// code to host_info.
@@ -1030,8 +1065,8 @@ void factorize_in_place(
     ipiv.resize(static_cast<std::size_t>(n), stream);
     if (uses_blocked_kernels<Real>(n, ld)) {
         work.resize(detail::lu_workspace_ints(n) * sizeof(int), stream);
-        detail::lu_factorize_blocked<Real>(
-            a, ld, n, ipiv.data(), reinterpret_cast<int*>(work.data()), host_info, stream);
+        factorize_blocked<Real>(
+            handle, a, ld, n, ipiv.data(), reinterpret_cast<int*>(work.data()), host_info, stream);
         return;
     }
     const rocblas_handle h = library_handle(handle, stream);
@@ -1460,6 +1495,14 @@ void dense_lu_batch_solve(
         throw std::invalid_argument("dense_lu_batch_solve received a null device pointer");
     }
 
+    struct BatchHandle {
+        rocblas_handle handle = nullptr;
+        ~BatchHandle() noexcept {
+            if (handle != nullptr) {
+                (void)rocblas_destroy_handle(handle);
+            }
+        }
+    } context;
     detail::LuBatch layout;
     layout.count = static_cast<int>(batch);
     layout.matrix = static_cast<long long>(n) * n;
@@ -1470,21 +1513,14 @@ void dense_lu_batch_solve(
         layout.work = static_cast<long long>(ints);
         DeviceBuffer<int> work(static_cast<std::size_t>(batch) * ints + pivots, stream, Backend::Rocm);
         int* const ipiv = work.data() + static_cast<std::size_t>(batch) * ints;
-        detail::lu_factorize_blocked<Real>(matrices, n, n, ipiv, work.data(), dev_info_out, stream, layout);
+        factorize_blocked<Real>(
+            context.handle, matrices, n, n, ipiv, work.data(), dev_info_out, stream, layout);
         detail::lu_solve_blocked<Real>(matrices, n, n, work.data(), rhs, n, nrhs, trans, stream, layout);
         work.clear_and_free(stream);
         return;
     }
 
     // Large systems use the batched library functions.
-    struct BatchHandle {
-        rocblas_handle handle = nullptr;
-        ~BatchHandle() noexcept {
-            if (handle != nullptr) {
-                (void)rocblas_destroy_handle(handle);
-            }
-        }
-    } context;
     const rocblas_handle h = library_handle(context.handle, stream);
     const rocblas_operation op = trans ? rocblas_operation_transpose : rocblas_operation_none;
     DeviceBuffer<rocblas_int> ipiv(pivots, stream, Backend::Rocm);

@@ -61,10 +61,18 @@ inline constexpr int kLuTileRows = std::is_same_v<Real, double> ? 4 : 8;
 template <typename Real>
 inline constexpr int kLuTileBatch = std::is_same_v<Real, double> ? 4 : 8;
 
+/// Largest system without outer blocks: one block of kLuThreads threads keeps each panel.
+template <typename Real>
+inline constexpr int kLuInnerRows = kLuMaxSlots<Real> * kLuThreads;
+
+/// Columns and panels of one outer block.
+inline constexpr int kLuOuter = 128;
+inline constexpr int kLuOuterPanels = kLuOuter / kLuPanel;
+
 /// Largest system of the blocked kernels, and largest leading dimension. The kernels
 /// address kLuGroup columns with 32-bit byte offsets.
 template <typename Real>
-inline constexpr int kLuMaxRows = kLuMaxSlots<Real> * kLuThreads;
+inline constexpr int kLuMaxRows = std::is_same_v<Real, double> ? kLuInnerRows<Real> : 2 * kLuInnerRows<Real>;
 inline constexpr long long kLuMaxStride = 1LL << 23;
 
 /// Interchange record of one panel: the source rows of the kLuPanel top rows, the target
@@ -76,11 +84,18 @@ inline constexpr int kLuMoveCount = 3 * kLuPanel;
 inline constexpr int kLuMoveTotal = 3 * kLuPanel + 1;
 inline constexpr int kLuMoveInts = 3 * kLuPanel + 2;
 
+/// Interchange record of one outer block, with the same order: the source rows of its
+/// kLuOuter top rows, the targets, the sources and the number of the displaced rows.
+inline constexpr int kLuOuterCount = 3 * kLuOuter;
+inline constexpr int kLuOuterInts = 3 * kLuOuter + 1;
+
 /// Integers of device workspace for lu_factorize_blocked. The first n values are the row
-/// permutation that lu_solve_blocked reads. The next value is the status code.
+/// permutation that lu_solve_blocked reads. The next values are the status code, the records
+/// of all panels and the record of the current outer block.
 [[nodiscard]] constexpr std::size_t lu_workspace_ints(int n) noexcept {
     return static_cast<std::size_t>(n) + 1U +
-           static_cast<std::size_t>((n + kLuPanel - 1) / kLuPanel) * static_cast<std::size_t>(kLuMoveInts);
+           static_cast<std::size_t>((n + kLuPanel - 1) / kLuPanel) * static_cast<std::size_t>(kLuMoveInts) +
+           static_cast<std::size_t>((n > kLuInnerRows<double>) ? kLuOuterInts : 0);
 }
 
 /// Batch of systems with the same size. The distances are the numbers of values between two
@@ -248,11 +263,11 @@ __device__ TENUON_FORCEINLINE unsigned int lu_larger(unsigned int a, unsigned in
     return (a > b) ? a : b;
 }
 
-/// Largest value of v in the first LANES threads (8 or 32) of the group of the calling
+/// Largest value of v in the first LANES threads (8, 16 or 32) of the group of the calling
 /// thread.
 template <int LANES>
 __device__ TENUON_FORCEINLINE unsigned int lu_group_max(unsigned int v) noexcept {
-    static_assert(LANES == 8 || LANES == kLuGroup);
+    static_assert(LANES == 8 || LANES == 16 || LANES == kLuGroup);
 #if defined(__HIP_DEVICE_COMPILE__)
     // Lane patterns of the DPP control: swap pairs, swap pairs of pairs, mirror 8 lanes,
     // mirror 16 lanes.
@@ -263,7 +278,8 @@ __device__ TENUON_FORCEINLINE unsigned int lu_group_max(unsigned int v) noexcept
         return lu_from_lane(v, 0);
     } else {
         v = lu_larger(v, __builtin_amdgcn_update_dpp(v, v, 0x140, 0xF, 0xF, true));
-        return lu_larger(lu_from_lane(v, 0), lu_from_lane(v, 16));
+        const unsigned int low = lu_from_lane(v, 0);
+        return (LANES == 16) ? low : lu_larger(low, lu_from_lane(v, 16));
     }
 #elif defined(__CUDA_ARCH__)
     for (int d = 1; d < LANES; d *= 2) {
@@ -289,7 +305,7 @@ __device__ TENUON_FORCEINLINE unsigned int lu_group_mask(bool v) noexcept {
 #endif
 }
 
-/// Thread with the largest magnitude in the first LANES threads (8 or 32) of a group. The
+/// Thread with the largest magnitude in the first LANES threads (8, 16 or 32) of a group. The
 /// lower thread wins between equal magnitudes. Most columns need only the upper parts.
 template <typename Real, int LANES>
 __device__ TENUON_FORCEINLINE int lu_best_lane(LuMagnitude m) noexcept {
@@ -453,26 +469,27 @@ __device__ TENUON_FORCEINLINE void lu_update_columns(
 /// Shared memory for one column of the panel: the pivot candidate of each group, and the
 /// row that the pivot row replaces. The threads of a group read consecutive values, so the
 /// reads do not wait for the same memory bank.
-template <typename Real>
+template <typename Real, int GROUPS>
 struct LuPivotRows {
-    Real values[kLuGroups][kLuPanel];
+    Real values[GROUPS][kLuPanel];
     Real replaced[kLuPanel];
-    Real inverse[kLuGroups];           // reciprocal of the first value of the candidate
-    LuMagnitude magnitude[kLuGroups];  // of the first value of the candidate
-    int index[kLuGroups];              // row of the panel
-    int origin[kLuGroups + 1];         // row of the panel before the interchanges
+    Real inverse[GROUPS];           // reciprocal of the first value of the candidate
+    LuMagnitude magnitude[GROUPS];  // of the first value of the candidate
+    int index[GROUPS];              // row of the panel
+    int origin[GROUPS + 1];         // row of the panel before the interchanges
 };
 
 /// Factor the panel of w columns at the diagonal entry j0 with partial pivoting. Thread t
-/// keeps the rows t, t + kLuThreads, ... of the panel in registers. The columns use the two
+/// of the THREADS threads keeps the rows t, t + THREADS, ... of the panel in registers. The columns use the two
 /// parts of `exchange` in turn, so one barrier per column is sufficient. A panel with
 /// w < kLuPanel is the last one and has w rows.
-template <int SLOTS, typename Real>
+template <int SLOTS, int THREADS, typename Real>
 __device__ TENUON_FORCEINLINE void lu_factor_panel(
     Real* TENUON_RESTRICT a, long long ld, int n, int j0, int w,
     int* TENUON_RESTRICT ipiv, int* TENUON_RESTRICT moves, int* TENUON_RESTRICT info,
-    LuPivotRows<Real>* exchange, int* counts) noexcept {
+    LuPivotRows<Real, THREADS / kLuGroup>* exchange, int* counts) noexcept {
     using M = tenuon::core::Math<Real>;
+    constexpr int kGroups = THREADS / kLuGroup;
     const int t = static_cast<int>(threadIdx.x);
     const int lane = t % kLuGroup;
     const int group = t / kLuGroup;
@@ -484,7 +501,7 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
     TENUON_UNROLL
     for (int s = 0; s < SLOTS; ++s) {
         // Rows that do not exist have the values of the last row. No result uses them.
-        const int i = t + s * kLuThreads;
+        const int i = t + s * THREADS;
         const unsigned int row = lu_row_bytes<Real>(min(i, rows - 1));
         origin[s] = i;
         TENUON_UNROLL
@@ -501,7 +518,7 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
 
     TENUON_NO_UNROLL
     for (int j = 0; j < w; ++j) {
-        LuPivotRows<Real>& shared = exchange[j % 2];
+        LuPivotRows<Real, kGroups>& shared = exchange[j % 2];
 
         // Best row of this thread, then of its group. The candidates compute their
         // reciprocals while the search runs.
@@ -509,7 +526,7 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
         Real candidate = Real(0);
         TENUON_UNROLL
         for (int s = 0; s < SLOTS; ++s) {
-            const int i = t + s * kLuThreads;
+            const int i = t + s * THREADS;
             const bool better = (i >= j) & (i < rows) & ((slot < 0) | (M::abs(r[s][0]) > M::abs(candidate)));
             slot = better ? s : slot;
             candidate = better ? r[s][0] : candidate;
@@ -530,14 +547,14 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
             }
             shared.magnitude[group] = magnitude;
             shared.inverse[group] = reciprocal;
-            shared.index[group] = t + slot * kLuThreads;
+            shared.index[group] = t + slot * THREADS;
         }
         if (t == j) {
             TENUON_UNROLL
             for (int c = 0; c < kLuPanel; ++c) {
                 shared.replaced[c] = r[0][c];
             }
-            shared.origin[kLuGroups] = origin[0];
+            shared.origin[kGroups] = origin[0];
         }
         lu_shared_barrier();
 
@@ -546,10 +563,10 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
         // empty statement keeps the reads together. Without it, the compiler moves each read
         // to the first use of its value, and the reads wait for each other.
         const int position = lane % kLuPanel;
-        const int g = lane % kLuGroups;
-        Real part[kLuGroups];
+        const int g = lane % kGroups;
+        Real part[kGroups];
         TENUON_UNROLL
-        for (int q = 0; q < kLuGroups; ++q) {
+        for (int q = 0; q < kGroups; ++q) {
             part[q] = shared.values[q][position];
         }
         const Real old_value = shared.replaced[position];
@@ -557,22 +574,30 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
         const LuMagnitude group_magnitude = shared.magnitude[g];
         const int group_index = shared.index[g];
         const int group_origin = shared.origin[g];
-        const int old_origin = shared.origin[kLuGroups];
+        const int old_origin = shared.origin[kGroups];
 #if defined(__HIP_DEVICE_COMPILE__)
-        static_assert(kLuGroups == 8);
-        __asm__ volatile("" : : "v"(part[0]), "v"(part[1]), "v"(part[2]), "v"(part[3]), "v"(part[4]), "v"(part[5]),
-                         "v"(part[6]), "v"(part[7]), "v"(old_value), "v"(group_inverse),
-                         "v"(group_magnitude.upper), "v"(group_magnitude.lower), "v"(group_index),
-                         "v"(group_origin), "v"(old_origin));
+        static_assert(kGroups == 8 || kGroups == 16);
+        if constexpr (kGroups == 16) {
+            __asm__ volatile("" : : "v"(part[0]), "v"(part[1]), "v"(part[2]), "v"(part[3]), "v"(part[4]),
+                             "v"(part[5]), "v"(part[6]), "v"(part[7]), "v"(part[8]), "v"(part[9]), "v"(part[10]),
+                             "v"(part[11]), "v"(part[12]), "v"(part[13]), "v"(part[14]), "v"(part[15]),
+                             "v"(old_value), "v"(group_inverse), "v"(group_magnitude.upper),
+                             "v"(group_magnitude.lower), "v"(group_index), "v"(group_origin), "v"(old_origin));
+        } else {
+            __asm__ volatile("" : : "v"(part[0]), "v"(part[1]), "v"(part[2]), "v"(part[3]), "v"(part[4]),
+                             "v"(part[5]), "v"(part[6]), "v"(part[7]), "v"(old_value), "v"(group_inverse),
+                             "v"(group_magnitude.upper), "v"(group_magnitude.lower), "v"(group_index),
+                             "v"(group_origin), "v"(old_origin));
+        }
 #endif
 
         // Best row of the block.
-        const int winner = lu_best_lane<Real, kLuGroups>(group_magnitude);
+        const int winner = lu_best_lane<Real, kGroups>(group_magnitude);
         const int pivot = lu_from_lane(group_index, winner);
         const Real inv = lu_from_lane(group_inverse, winner);
         Real value = part[0];
         TENUON_UNROLL
-        for (int q = 1; q < kLuGroups; ++q) {
+        for (int q = 1; q < kGroups; ++q) {
             value = (winner == q) ? part[q] : value;
         }
 
@@ -585,7 +610,7 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
             }
             TENUON_UNROLL
             for (int s = 0; s < SLOTS; ++s) {
-                if (t + s * kLuThreads == pivot) {
+                if (t + s * THREADS == pivot) {
                     TENUON_UNROLL
                     for (int c = 0; c < kLuPanel; ++c) {
                         r[s][c] = old[c];
@@ -639,7 +664,7 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
         Real last[SLOTS];
         TENUON_UNROLL
         for (int s = 0; s < SLOTS; ++s) {
-            const int i = t + s * kLuThreads;
+            const int i = t + s * THREADS;
             const bool below = (i > j) & (i < rows);
             last[s] = below ? l[s] : r[s][0];
             l[s] = below ? l[s] : Real(0);
@@ -679,7 +704,7 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
     // position c of the rows holds column (c + w) % kLuPanel.
     TENUON_UNROLL
     for (int s = 0; s < SLOTS; ++s) {
-        const int i = t + s * kLuThreads;
+        const int i = t + s * THREADS;
         if (i < rows) {
             TENUON_UNROLL
             for (int c = 0; c < kLuPanel; ++c) {
@@ -715,13 +740,13 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
 /// One step of the factorization, see the top of this file. k is the first column of the
 /// factored panel. A launch without moves_in only factors the next panel, and the first step
 /// (k = -kLuPanel) is such a launch. A launch with SLOTS = 0 only updates. The next panel has
-/// at most SLOTS * kLuThreads rows. Block (s, b) works on block b of system s, so the panels of
+/// at most SLOTS * THREADS rows. Block (s, b) works on block b of system s, so the panels of
 /// all systems start first.
-template <typename Real, int SLOTS>
-__global__ void __launch_bounds__(kLuThreads) lu_step_kernel(
+template <typename Real, int SLOTS, int THREADS>
+__global__ void __launch_bounds__(THREADS) lu_step_kernel(
     Real* TENUON_RESTRICT matrices, long long ld, int n, int k, int* TENUON_RESTRICT ipiv,
     const int* TENUON_RESTRICT moves_in, int* TENUON_RESTRICT moves_out, int* TENUON_RESTRICT info, LuBatch batch) {
-    __shared__ LuPivotRows<Real> exchange[2];
+    __shared__ LuPivotRows<Real, THREADS / kLuGroup> exchange[2];
     __shared__ int counts[2];
     const long long system = blockIdx.x;
     const long long work = system * batch.work;
@@ -738,20 +763,239 @@ __global__ void __launch_bounds__(kLuThreads) lu_step_kernel(
     if constexpr (SLOTS > 0) {
         if (blockIdx.y == 0) {
             __syncthreads();
-            lu_factor_panel<SLOTS, Real>(
+            lu_factor_panel<SLOTS, THREADS, Real>(
                 a, ld, n, c0, nc, ipiv + system * n, moves_out + work, info + work, exchange, counts);
+        }
+    }
+}
+
+/// Interchange record of one panel for one thread: the source row of its target row. Threads 0
+/// to 15 have the top rows of the panel at row j0, and the next 16 threads the displaced rows.
+/// Without a move, both rows are -1.
+__device__ TENUON_FORCEINLINE void lu_read_move(
+    const int* TENUON_RESTRICT record, int t, int n, int j0, int& target, int& source) noexcept {
+    target = -1;
+    source = -1;
+    if (t < min(kLuPanel, n - j0)) {
+        target = j0 + t;
+        source = record[t];
+    } else if (t >= kLuMoveTargets && t < kLuMoveTargets + record[kLuMoveCount]) {
+        target = record[t];
+        source = record[kLuMoveSources - kLuMoveTargets + t];
+    }
+}
+
+/// Apply the interchanges of the panels p0 to p1 - 1 to `order`. Its entry i belongs to row
+/// first + i. The function starts and ends with a barrier.
+__device__ TENUON_FORCEINLINE void lu_compose_moves(
+    const int* TENUON_RESTRICT moves, int n, int p0, int p1, int first, int* order) noexcept {
+    __syncthreads();
+    TENUON_NO_UNROLL
+    for (int p = p0; p < p1; ++p) {
+        const int* const record = moves + p * kLuMoveInts;
+        if (record[kLuMoveTotal] == 0) {
+            continue;
+        }
+        int target = -1;
+        int source = -1;
+        lu_read_move(record, static_cast<int>(threadIdx.x), n, p * kLuPanel, target, source);
+        const int value = (target != source) ? order[source - first] : 0;
+        __syncthreads();
+        if (target != source) {
+            order[target - first] = value;
+        }
+        __syncthreads();
+    }
+}
+
+/// Prepare the matrix product after an outer block, which starts at column `first`. Block
+/// (s, p) applies the interchanges of the later panels of the outer block to panel p. The last
+/// block writes one record with all interchanges of the outer block.
+template <typename Real>
+__global__ void __launch_bounds__(kLuThreads) lu_outer_moves_kernel(
+    Real* TENUON_RESTRICT matrices, long long ld, int n, int first, const int* TENUON_RESTRICT all_moves,
+    int* TENUON_RESTRICT outer_moves, LuBatch batch) {
+    __shared__ int order[kLuMaxRows<Real>];
+    __shared__ int count;
+    const long long system = blockIdx.x;
+    const int* const moves = all_moves + system * batch.work;
+    const int t = static_cast<int>(threadIdx.x);
+    const int panel = first / kLuPanel + static_cast<int>(blockIdx.y);
+    const int end = first / kLuPanel + kLuOuterPanels;
+    if (panel + 1 < end) {
+        const unsigned int step = lu_column_bytes<Real>(ld);
+        Real* const columns = matrices + system * batch.matrix + static_cast<long long>(panel) * kLuPanel * ld;
+        const unsigned int column = static_cast<unsigned int>((t / kLuGroup) * kLuGroupCols) * step;
+        TENUON_NO_UNROLL
+        for (int p = panel + 1; p < end; ++p) {
+            int target = -1;
+            int source = -1;
+            lu_read_move(moves + p * kLuMoveInts, t % kLuGroup, n, p * kLuPanel, target, source);
+            const int from = max(source, 0);
+            Real v[kLuGroupCols];
+            TENUON_UNROLL
+            for (int c = 0; c < kLuGroupCols; ++c) {
+                v[c] = *lu_at(columns, column + static_cast<unsigned int>(c) * step + lu_row_bytes<Real>(from));
+            }
+            __syncthreads();
+            if (target != source) {
+                TENUON_UNROLL
+                for (int c = 0; c < kLuGroupCols; ++c) {
+                    *lu_at(columns, column + static_cast<unsigned int>(c) * step + lu_row_bytes<Real>(target)) = v[c];
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+    const int rows = n - first;
+    for (int i = t; i < rows; i += kLuThreads) {
+        order[i] = i;
+    }
+    if (t == 0) {
+        count = 0;
+    }
+    lu_compose_moves(moves, n, first / kLuPanel, end, first, order);
+    int* const record = outer_moves + system * batch.work;
+    for (int i = t; i < rows; i += kLuThreads) {
+        const int from = first + order[i];
+        if (i < kLuOuter) {
+            record[i] = from;
+        } else if (from != first + i) {
+            const int q = atomicAdd(&count, 1);
+            record[kLuOuter + q] = first + i;
+            record[2 * kLuOuter + q] = from;
+        }
+    }
+    __syncthreads();
+    if (t == 0) {
+        record[kLuOuterCount] = count;
+    }
+}
+
+/// Columns on the right of an outer block that one group of threads changes in
+/// lu_outer_rows_kernel.
+inline constexpr int kLuOuterCols = 8;
+
+/// Apply the interchanges of an outer block to the columns on its right, and solve with its
+/// unit lower triangle. Thread i of a group has the rows i, i + kLuGroup, ... of the outer block
+/// for all columns of the group.
+template <typename Real>
+__global__ void __launch_bounds__(kLuThreads) lu_outer_rows_kernel(
+    Real* TENUON_RESTRICT matrices, long long ld, int n, int first, const int* TENUON_RESTRICT outer_moves,
+    LuBatch batch) {
+    using M = tenuon::core::Math<Real>;
+    constexpr int kSlots = kLuOuter / kLuGroup;
+    constexpr int kBatch = 8;
+    const long long system = blockIdx.x;
+    const int* const record = outer_moves + system * batch.work;
+    Real* const a = matrices + system * batch.matrix;
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t % kLuGroup;
+    const int c0 = first + kLuOuter + (static_cast<int>(blockIdx.y) * kLuGroups + t / kLuGroup) * kLuOuterCols;
+    const int count = record[kLuOuterCount];
+
+    // Read all values that move before the first write.
+    Real* columns[kLuOuterCols];
+    TENUON_UNROLL
+    for (int c = 0; c < kLuOuterCols; ++c) {
+        columns[c] = a + static_cast<long long>(min(c0 + c, n - 1)) * ld;
+    }
+    int target[kSlots];
+    Real x[kLuOuterCols][kSlots];
+    Real moved[kLuOuterCols][kSlots];
+    TENUON_UNROLL
+    for (int s = 0; s < kSlots; ++s) {
+        const int i = lane + s * kLuGroup;
+        const int source = record[i];
+        const int displaced_source = record[2 * kLuOuter + i];
+        const int displaced_target = record[kLuOuter + i];
+        const int from = (i < count) ? displaced_source : first;
+        target[s] = (i < count) ? displaced_target : -1;
+        TENUON_UNROLL
+        for (int c = 0; c < kLuOuterCols; ++c) {
+            x[c][s] = columns[c][source];
+            moved[c][s] = columns[c][from];
+        }
+    }
+    __syncthreads();
+    if (c0 >= n) {
+        return;
+    }
+    TENUON_UNROLL
+    for (int s = 0; s < kSlots; ++s) {
+        if (target[s] >= 0) {
+            TENUON_UNROLL
+            for (int c = 0; c < kLuOuterCols; ++c) {
+                if (c0 + c < n) {
+                    columns[c][target[s]] = moved[c][s];
+                }
+            }
+        }
+    }
+
+    // The rows of the diagonal position are always in slot 0: the slots rotate after kLuGroup
+    // columns of the triangle.
+    TENUON_NO_UNROLL
+    for (int r = 0; r < kSlots; ++r) {
+        TENUON_NO_UNROLL
+        for (int q0 = 0; q0 < kLuGroup; q0 += kBatch) {
+            const int j = r * kLuGroup + q0;
+            const Real* const block = a + first + static_cast<long long>(first + j) * ld;
+            Real l[kBatch][kSlots];
+            TENUON_UNROLL
+            for (int q = 0; q < kBatch; ++q) {
+                TENUON_UNROLL
+                for (int s = 0; s < kSlots; ++s) {
+                    const int row = lane + ((s + r) % kSlots) * kLuGroup;
+                    const Real v =
+                        *lu_at(block, lu_row_bytes<Real>(row) + static_cast<unsigned int>(q) * lu_column_bytes<Real>(ld));
+                    l[q][s] = (row > j + q) ? v : Real(0);
+                }
+            }
+            TENUON_UNROLL
+            for (int q = 0; q < kBatch; ++q) {
+                TENUON_UNROLL
+                for (int c = 0; c < kLuOuterCols; ++c) {
+                    const Real u = lu_from_lane(x[c][0], q0 + q);
+                    TENUON_UNROLL
+                    for (int s = 0; s < kSlots; ++s) {
+                        x[c][s] = M::fma(-l[q][s], u, x[c][s]);
+                    }
+                }
+            }
+        }
+        TENUON_UNROLL
+        for (int c = 0; c < kLuOuterCols; ++c) {
+            const Real done = x[c][0];
+            TENUON_UNROLL
+            for (int s = 0; s + 1 < kSlots; ++s) {
+                x[c][s] = x[c][s + 1];
+            }
+            x[c][kSlots - 1] = done;
+        }
+    }
+    TENUON_UNROLL
+    for (int c = 0; c < kLuOuterCols; ++c) {
+        if (c0 + c < n) {
+            TENUON_UNROLL
+            for (int s = 0; s < kSlots; ++s) {
+                columns[c][first + lane + s * kLuGroup] = x[c][s];
+            }
         }
     }
 }
 
 /// Block (s, 0) writes the row permutation of system s: row i of the permuted system is row
 /// perm[i]. It also copies the status code to info_out[s]. Block (s, b) with b > 0 applies the
-/// interchanges of the panels b, b + 1, ... to the columns of panel b - 1.
+/// later interchanges to the columns of panel b - 1. These are the interchanges of the panels
+/// b, b + 1, ..., or of the panels after the outer block for the first outer_columns columns.
 template <typename Real>
 __global__ void __launch_bounds__(kLuThreads) lu_finish_kernel(
-    Real* TENUON_RESTRICT matrices, long long ld, int n, const int* TENUON_RESTRICT all_moves,
+    Real* TENUON_RESTRICT matrices, long long ld, int n, int outer_columns, const int* TENUON_RESTRICT all_moves,
     int* TENUON_RESTRICT all_perm, const int* TENUON_RESTRICT info, int* TENUON_RESTRICT info_out, LuBatch batch) {
-    constexpr int kValues = 6 * 8192 / static_cast<int>(sizeof(Real));
+    constexpr int kOrderBytes = kLuMaxRows<Real> * static_cast<int>(sizeof(int));
+    constexpr int kValues = (60 * 1024 - kOrderBytes) / static_cast<int>(sizeof(Real));
     __shared__ Real buffer[kValues];
     __shared__ int order[kLuMaxRows<Real>];
     __shared__ int moved;
@@ -761,7 +1005,9 @@ __global__ void __launch_bounds__(kLuThreads) lu_finish_kernel(
     int* const perm = all_perm + system * batch.work;
     const int t = static_cast<int>(threadIdx.x);
     const int block = static_cast<int>(blockIdx.y);
-    const int first = block * kLuPanel;
+    const bool outer = block > 0 && (block - 1) * kLuPanel < outer_columns;
+    const int begin = outer ? (((block - 1) / kLuOuterPanels + 1) * kLuOuterPanels) : block;
+    const int first = begin * kLuPanel;
     const int rows = n - first;
     const int panels = (n + kLuPanel - 1) / kLuPanel;
     for (int i = t; i < rows; i += kLuThreads) {
@@ -771,35 +1017,14 @@ __global__ void __launch_bounds__(kLuThreads) lu_finish_kernel(
         moved = 0;
     }
     __syncthreads();
-    for (int p = block + t; p < panels; p += kLuThreads) {
+    for (int p = begin + t; p < panels; p += kLuThreads) {
         if (moves[p * kLuMoveInts + kLuMoveTotal] != 0) {
             (void)atomicOr(&moved, 1);
         }
     }
     __syncthreads();
     if (moved != 0) {
-        for (int p = block; p < panels; ++p) {
-            const int* const record = moves + p * kLuMoveInts;
-            if (record[kLuMoveTotal] == 0) {
-                continue;
-            }
-            const int j0 = p * kLuPanel;
-            int target = -1;
-            int source = -1;
-            if (t < min(kLuPanel, n - j0)) {
-                target = j0 + t;
-                source = record[t];
-            } else if (t >= kLuMoveTargets && t < kLuMoveTargets + record[kLuMoveCount]) {
-                target = record[t];
-                source = record[kLuMoveSources - kLuMoveTargets + t];
-            }
-            const int value = (target != source) ? order[source - first] : 0;
-            __syncthreads();
-            if (target != source) {
-                order[target - first] = value;
-            }
-            __syncthreads();
-        }
+        lu_compose_moves(moves, n, begin, panels, first, order);
     }
     if (block == 0) {
         for (int i = t; i < rows; i += kLuThreads) {
@@ -814,7 +1039,7 @@ __global__ void __launch_bounds__(kLuThreads) lu_finish_kernel(
         return;
     }
     const int per_pass = min(kLuPanel, kValues / rows);
-    Real* const base = a + first + static_cast<long long>(first - kLuPanel) * ld;
+    Real* const base = a + first + static_cast<long long>((block - 1) * kLuPanel) * ld;
     for (int c0 = 0; c0 < kLuPanel; c0 += per_pass) {
         const int nc = min(per_pass, kLuPanel - c0);
         for (int i = t; i < rows; i += kLuThreads) {
@@ -968,33 +1193,43 @@ __global__ void __launch_bounds__(kLuThreads) lu_solve_kernel(
     }
 }
 
-/// Launch one step with the smallest number of row slots for the next panel. In a small
+/// Launch one step with the smallest number of row slots for the next panel. The step changes
+/// the columns before column `end`. Without moves_in it only factors the next panel. In a small
 /// float64 system the panel cannot overlap with other work, and two short launches need less
 /// time than one long launch: after a long kernel, the first memory access of the next kernel
 /// can be slow.
 template <int SLOTS, typename Real>
 void lu_launch_step(
-    Real* a, long long ld, int n, int k, int* ipiv, const int* moves_in, int* moves_out, int* info,
+    Real* a, long long ld, int n, int k, int end, int* ipiv, const int* moves_in, int* moves_out, int* info,
     const LuBatch& batch, const tenuon::core::Stream& stream) {
     const int rows = n - (k + kLuPanel);
     if constexpr (SLOTS < kLuMaxSlots<Real>) {
         if (rows > SLOTS * kLuThreads) {
-            lu_launch_step<2 * SLOTS>(a, ld, n, k, ipiv, moves_in, moves_out, info, batch, stream);
+            lu_launch_step<2 * SLOTS>(a, ld, n, k, end, ipiv, moves_in, moves_out, info, batch, stream);
             return;
         }
     }
     const auto systems = static_cast<unsigned int>(batch.count);
-    int blocks = (k < 0) ? 1 : ((rows + kLuPanel - 1) / kLuPanel);
-    if (SLOTS == 1 && std::is_same_v<Real, double> && k >= 0) {
+    int blocks = (moves_in == nullptr) ? 1 : ((end - k - 1) / kLuPanel);
+    if (SLOTS == 1 && std::is_same_v<Real, double> && moves_in != nullptr) {
         const dim3 grid(systems, static_cast<unsigned int>(blocks));
-        lu_step_kernel<Real, 0><<<grid, kLuThreads, 0, stream.native_handle()>>>(
+        lu_step_kernel<Real, 0, kLuThreads><<<grid, kLuThreads, 0, stream.native_handle()>>>(
             a, ld, n, k, ipiv, moves_in, moves_out, info, batch);
         TENUON_GPU_CHECK(cudaGetLastError());
         blocks = 1;
         moves_in = nullptr;
     }
     const dim3 grid(systems, static_cast<unsigned int>(blocks));
-    lu_step_kernel<Real, SLOTS><<<grid, kLuThreads, 0, stream.native_handle()>>>(
+    if constexpr (SLOTS == kLuMaxSlots<Real> && kLuMaxRows<Real> > kLuInnerRows<Real>) {
+        if (rows > kLuInnerRows<Real>) {
+            constexpr int kThreads = 2 * kLuThreads;
+            lu_step_kernel<Real, SLOTS, kThreads><<<grid, kThreads, 0, stream.native_handle()>>>(
+                a, ld, n, k, ipiv, moves_in, moves_out, info, batch);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    lu_step_kernel<Real, SLOTS, kLuThreads><<<grid, kLuThreads, 0, stream.native_handle()>>>(
         a, ld, n, k, ipiv, moves_in, moves_out, info, batch);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
@@ -1003,22 +1238,52 @@ void lu_launch_step(
 /// ld <= kLuMaxStride). ipiv has n entries and work has lu_workspace_ints(n) entries.
 /// info_out receives zero, or the one-based index of the first zero pivot. It can be pinned
 /// host memory. The call does not wait for the stream. For a batch, ipiv and info_out have
-/// entries for all systems.
-template <typename Real>
+/// entries for all systems. multiply(m, k, left, right, result) launches
+/// result -= left * right for all systems, with m x k values in left and k x m values in
+/// right. Only systems with more than kLuInnerRows<Real> rows need it.
+template <typename Real, typename Multiply>
 void lu_factorize_blocked(
-    Real* a, long long ld, int n, int* ipiv, int* work, int* info_out, const tenuon::core::Stream& stream,
-    const LuBatch& batch = {}) {
+    Real* a, long long ld, int n, int* ipiv, int* work, int* info_out, const Multiply& multiply,
+    const tenuon::core::Stream& stream, const LuBatch& batch = {}) {
+    const auto systems = static_cast<unsigned int>(batch.count);
+    const int panels = (n + kLuPanel - 1) / kLuPanel;
     int* const perm = work;
     int* const info = work + n;
     int* const moves = info + 1;
-    for (int k = -kLuPanel; k + kLuPanel < n; k += kLuPanel) {
+    const auto step = [&](int k, int end, bool update) {
         int* const next = moves + (k / kLuPanel + 1) * kLuMoveInts;
-        lu_launch_step<1>(a, ld, n, k, ipiv, (k < 0) ? next : (next - kLuMoveInts), next, info, batch, stream);
+        lu_launch_step<1>(
+            a, ld, n, k, end, ipiv, update ? (next - kLuMoveInts) : nullptr, next, info, batch, stream);
+    };
+
+    // Outer blocks, until one block of threads can keep a panel of the rest.
+    int first = 0;
+    if constexpr (kLuMaxRows<Real> > kLuInnerRows<Real>) {
+        int* const outer_moves = moves + panels * kLuMoveInts;
+        for (; n - first > kLuInnerRows<Real>; first += kLuOuter) {
+            const int end = first + kLuOuter;
+            for (int k = first - kLuPanel; k + kLuPanel < end; k += kLuPanel) {
+                step(k, end, k >= first);
+            }
+            const dim3 grid(systems, static_cast<unsigned int>(kLuOuterPanels));
+            lu_outer_moves_kernel<Real><<<grid, kLuThreads, 0, stream.native_handle()>>>(
+                a, ld, n, first, moves, outer_moves, batch);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            constexpr int kBlockCols = kLuGroups * kLuOuterCols;
+            const dim3 rest(systems, static_cast<unsigned int>((n - end + kBlockCols - 1) / kBlockCols));
+            lu_outer_rows_kernel<Real><<<rest, kLuThreads, 0, stream.native_handle()>>>(
+                a, ld, n, first, outer_moves, batch);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            multiply(
+                n - end, kLuOuter, a + end + first * ld, a + first + end * ld, a + end + end * ld);
+        }
     }
-    const int panels = (n + kLuPanel - 1) / kLuPanel;
-    const dim3 grid(static_cast<unsigned int>(batch.count), static_cast<unsigned int>(panels));
+    for (int k = first - kLuPanel; k + kLuPanel < n; k += kLuPanel) {
+        step(k, n, k >= first);
+    }
+    const dim3 grid(systems, static_cast<unsigned int>(panels));
     lu_finish_kernel<Real><<<grid, kLuThreads, 0, stream.native_handle()>>>(
-        a, ld, n, moves, perm, info, info_out, batch);
+        a, ld, n, first, moves, perm, info, info_out, batch);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 

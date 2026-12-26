@@ -23,6 +23,10 @@
 #include "tenuon/ops/dense_lu.hpp"
 #include "tenuon/ops/dense_lu_blocked.cuh"
 
+#if defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
+    #include <rocblas/rocblas.h>
+#endif
+
 #if (defined(TENUON_ENABLE_CUSOLVER) && (TENUON_ENABLE_CUSOLVER != 0)) || \
     (defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0))
     #define TENUON_TEST_HAS_SOLVER 1
@@ -240,8 +244,12 @@ template <typename Real>
 void test_solve_sizes(const char* name) {
     const Stream st(tenuon::test::gpu_backend());
     constexpr int kMax = tenuon::ops::detail::kLuMaxRows<Real>;
+    constexpr int kInner = tenuon::ops::detail::kLuInnerRows<Real>;
     std::vector<int> sizes{1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 47, 63, 64, 65, 100, 127, 129, 160,
-                           193, 255, 256, 257, 272, 289, 511, 513, 640, 959, kMax - 1, kMax, kMax + 1};
+                           193, 255, 256, 257, 272, 289, 511, 513, 640, 959, kInner - 1, kInner, kInner + 1};
+    if (kMax > kInner) {
+        sizes.insert(sizes.end(), {kInner + 129, kMax - 1, kMax, kMax + 1});
+    }
     const int rhs_counts[4] = {1, 3, 6, 40};
     const Kind kinds[4] = {Kind::Random, Kind::Dominant, Kind::Reversed, Kind::Signs};
     DenseLU<Real> lu;
@@ -252,6 +260,10 @@ void test_solve_sizes(const char* name) {
         for (std::size_t k = 0; k < 4U; ++k) {
             // Small matrices of +1 and -1 are often singular.
             if (kinds[k] == Kind::Signs && n < 15) {
+                continue;
+            }
+            // Two kinds with many interchanges are sufficient for very large matrices.
+            if (n > kInner + 1 && k % 2U == 1U) {
                 continue;
             }
             const int nrhs = rhs_counts[(s + k) % 4U];
@@ -272,13 +284,15 @@ template <typename Real>
 void test_batch(const char* name) {
     const Stream st(tenuon::test::gpu_backend());
     constexpr int kMax = tenuon::ops::detail::kLuMaxRows<Real>;
+    constexpr int kInner = tenuon::ops::detail::kLuInnerRows<Real>;
     struct Shape {
         int batch;
         int n;
         int nrhs;
     };
-    const Shape shapes[] = {{1, 1, 1},   {5, 1, 2},   {300, 7, 1}, {64, 16, 3},  {1, 33, 40},
-                            {17, 48, 6}, {8, 257, 6}, {3, 640, 2}, {2, kMax, 1}, {3, kMax + 1, 2}};
+    const Shape shapes[] = {{1, 1, 1},   {5, 1, 2},   {300, 7, 1},    {64, 16, 3},        {1, 33, 40},
+                            {17, 48, 6}, {8, 257, 6}, {3, 640, 2},    {2, kInner, 1},     {3, kInner + 1, 2},
+                            {2, kMax, 1}, {2, kMax + 1, 2}};
     double worst = 0.0;
     for (const Shape& shape : shapes) {
         for (const bool trans : {false, true}) {
@@ -389,8 +403,10 @@ void test_singular() {
     const Stream st(tenuon::test::gpu_backend());
     DenseLU<Real> lu;
     constexpr int kMax = tenuon::ops::detail::kLuMaxRows<Real>;
+    constexpr int kInner = tenuon::ops::detail::kLuInnerRows<Real>;
     const std::pair<int, int> cases[] = {{1, 0}, {5, 4}, {40, 0}, {40, 7}, {40, 8}, {70, 31}, {70, 32}, {70, 69},
-                                         {300, 157}, {kMax + 8, 19}};
+                                         {300, 157}, {kInner + 40, 5}, {kInner + 40, 130}, {kInner + 40, kInner},
+                                         {kMax + 8, 19}};
     for (const auto& [n, column] : cases) {
         HostMatrix<Real> a = make_matrix<Real>(n, 2, Kind::Random, 99U);
         for (int i = 0; i < n; ++i) {
@@ -560,7 +576,11 @@ void test_factors(const char* name) {
     const double eps = static_cast<double>(std::numeric_limits<Real>::epsilon());
     double worst = 0.0;
     double largest_multiplier = 0.0;
-    for (const int n : {1, 5, 16, 31, 33, 80, 200, 257, 500, 777, td::kLuMaxRows<Real>}) {
+    rocblas_handle handle = nullptr;
+    TENUON_TEST_CHECK(rocblas_create_handle(&handle) == rocblas_status_success);
+    TENUON_TEST_CHECK(rocblas_set_stream(handle, st.native_handle()) == rocblas_status_success);
+    for (const int n : {1, 5, 16, 31, 33, 80, 200, 257, 500, 777, td::kLuInnerRows<Real>,
+                        td::kLuMaxRows<Real> - 300, td::kLuMaxRows<Real>}) {
         for (const Kind kind : {Kind::Random, Kind::Reversed}) {
             const HostMatrix<Real> a = make_matrix<Real>(n, 3, kind, 17U + static_cast<unsigned int>(n));
             GpuMatrix<Real> ga(a, st);
@@ -568,7 +588,22 @@ void test_factors(const char* name) {
             DeviceBuffer<int> ipiv(count, st, tenuon::test::gpu_backend());
             DeviceBuffer<int> info(1U, st, tenuon::test::gpu_backend());
             DeviceBuffer<int> work(td::lu_workspace_ints(n), st, tenuon::test::gpu_backend());
-            td::lu_factorize_blocked<Real>(ga.buffer.data(), ga.ld, n, ipiv.data(), work.data(), info.data(), st);
+            const auto multiply = [&](int m, int k, const Real* left, const Real* right, Real* result) {
+                const Real minus_one = Real(-1);
+                const Real one = Real(1);
+                constexpr rocblas_operation none = rocblas_operation_none;
+                if constexpr (std::is_same_v<Real, float>) {
+                    TENUON_TEST_CHECK(
+                        rocblas_sgemm(handle, none, none, m, m, k, &minus_one, left, ga.ld, right, ga.ld, &one, result,
+                                      ga.ld) == rocblas_status_success);
+                } else {
+                    TENUON_TEST_CHECK(
+                        rocblas_dgemm(handle, none, none, m, m, k, &minus_one, left, ga.ld, right, ga.ld, &one, result,
+                                      ga.ld) == rocblas_status_success);
+                }
+            };
+            td::lu_factorize_blocked<Real>(
+                ga.buffer.data(), ga.ld, n, ipiv.data(), work.data(), info.data(), multiply, st);
             HostMatrix<Real> f = a;
             ga.to_host(f, st);
             std::vector<int> h_ipiv(count);
@@ -635,6 +670,7 @@ void test_factors(const char* name) {
               << (largest_multiplier - 1.0) << "\n";
     TENUON_TEST_CHECK(worst <= 4.0);
     TENUON_TEST_CHECK(largest_multiplier <= 1.0 + 4.0 * eps + 1.0e-11);
+    TENUON_TEST_CHECK(rocblas_destroy_handle(handle) == rocblas_status_success);
 }
 
 #endif  // TENUON_ROCM_DEVICE_COMPILATION
