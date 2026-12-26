@@ -820,7 +820,7 @@ __global__ void __launch_bounds__(BLOCK) biot_savart_closed_loop_eval_split_kern
     sh_comp[warp][lane][1] = comp.y;
     sh_comp[warp][lane][2] = comp.z;
     if constexpr (LANES == 32) {
-        __syncwarp();
+        TENUON_SYNCWARP();
     } else {
         __syncthreads();
     }
@@ -896,7 +896,7 @@ __global__ void __launch_bounds__(BLOCK) biot_savart_closed_loop_normal_eval_spl
     sh_comp[warp][lane][1] = comp.y;
     sh_comp[warp][lane][2] = comp.z;
     if constexpr (LANES == 32) {
-        __syncwarp();
+        TENUON_SYNCWARP();
     } else {
         __syncthreads();
     }

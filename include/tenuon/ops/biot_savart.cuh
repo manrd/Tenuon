@@ -2151,7 +2151,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_2d_proj_split_kernel(
         sh_comp[warp][lane] = comp;
     }
     if constexpr (LANES == 32) {
-        __syncwarp();
+        TENUON_SYNCWARP();
     } else {
         __syncthreads();
     }
@@ -2310,7 +2310,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_2d_proj_mixed_f64_f32_
     }
     sh_acc[warp][lane] = acc;
     if constexpr (LANES == 32) {
-        __syncwarp();
+        TENUON_SYNCWARP();
     } else {
         __syncthreads();
     }
@@ -2464,16 +2464,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) open_polyline_column_lists_kernel(
         col_ptr[n_cols] = sh_carry;
     }
     __syncthreads();
-#if defined(__HIP_DEVICE_COMPILE__)
-    if (t == 0) {
-        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
-            const tenuon::core::Index c = sources.load_col_index(j);
-            if (c >= 0 && c < n_cols) {
-                col_src[counts_then_cursor[c]++] = static_cast<std::int32_t>(j);
-            }
-        }
-    }
-#else
+#if defined(__CUDA_ARCH__)
     if (t < 32) {
         const unsigned lane = static_cast<unsigned>(t);
         const unsigned lt_mask = (1U << lane) - 1U;
@@ -2493,11 +2484,20 @@ __global__ void __launch_bounds__(BLOCK_SIZE) open_polyline_column_lists_kernel(
                 start = counts_then_cursor[c];
                 counts_then_cursor[c] = start + __popc(peers);
             }
-            start = __shfl_sync(0xffffffffU, start, leader);
+            start = tenuon_shfl(start, leader);
             if (c >= 0) {
                 col_src[start + __popc(peers & lt_mask)] = static_cast<std::int32_t>(j);
             }
-            __syncwarp();
+            TENUON_SYNCWARP();
+        }
+    }
+#else
+    if (t == 0) {
+        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
+            const tenuon::core::Index c = sources.load_col_index(j);
+            if (c >= 0 && c < n_cols) {
+                col_src[counts_then_cursor[c]++] = static_cast<std::int32_t>(j);
+            }
         }
     }
 #endif
@@ -2558,16 +2558,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) open_polyline_column_lists_shared_
         col_ptr[n_cols] = sh_carry;
     }
     __syncthreads();
-#if defined(__HIP_DEVICE_COMPILE__)
-    if (t == 0) {
-        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
-            const tenuon::core::Index c = sources.load_col_index(j);
-            if (c >= 0 && c < n_cols) {
-                col_src[sh_cursor[c]++] = static_cast<std::int32_t>(j);
-            }
-        }
-    }
-#else
+#if defined(__CUDA_ARCH__)
     if (t < 32) {
         const unsigned lane = static_cast<unsigned>(t);
         const unsigned lt_mask = (1U << lane) - 1U;
@@ -2587,11 +2578,20 @@ __global__ void __launch_bounds__(BLOCK_SIZE) open_polyline_column_lists_shared_
                 start = sh_cursor[c];
                 sh_cursor[c] = start + __popc(peers);
             }
-            start = __shfl_sync(0xffffffffU, start, leader);
+            start = tenuon_shfl(start, leader);
             if (c >= 0) {
                 col_src[start + __popc(peers & lt_mask)] = static_cast<std::int32_t>(j);
             }
-            __syncwarp();
+            TENUON_SYNCWARP();
+        }
+    }
+#else
+    if (t == 0) {
+        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
+            const tenuon::core::Index c = sources.load_col_index(j);
+            if (c >= 0 && c < n_cols) {
+                col_src[sh_cursor[c]++] = static_cast<std::int32_t>(j);
+            }
         }
     }
 #endif
@@ -2697,7 +2697,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_eval_spl
     sh_comp[group][lane][1] = comp.y;
     sh_comp[group][lane][2] = comp.z;
     if constexpr (LANES == 32) {
-        __syncwarp();
+        TENUON_SYNCWARP();
     } else {
         __syncthreads();
     }
@@ -2995,7 +2995,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_eval_mix
     sh_sum[group][lane][1] = sum.y;
     sh_sum[group][lane][2] = sum.z;
     if constexpr (LANES == 32) {
-        __syncwarp();
+        TENUON_SYNCWARP();
     } else {
         __syncthreads();
     }

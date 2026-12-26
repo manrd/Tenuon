@@ -1986,7 +1986,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_pair_split_kernel(
             for (int c = 0; c < kCols; ++c) {
                 sh_acc[warp][lane][c] = acc[c];
             }
-            __syncwarp();
+            TENUON_SYNCWARP();
             if (valid && lane < chunk) {
                 double sum = sh_acc[warp][0][lane];
                 for (int q = 1; q < 32; ++q) {
@@ -1995,7 +1995,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_pair_split_kernel(
                 out_rhs[static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols) +
                         static_cast<std::size_t>(col_base) + static_cast<std::size_t>(lane)] = sum;
             }
-            __syncwarp();
+            TENUON_SYNCWARP();
         }
     }
 }
@@ -2093,7 +2093,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_double_pair_split_
         for (int c = 0; c < kCols; ++c) {
             sh_acc[warp][lane][c] = acc[c];
         }
-        __syncwarp();
+        TENUON_SYNCWARP();
         if (valid && lane < chunk) {
             double sum = sh_acc[warp][0][lane];
             for (int q = 1; q < 32; ++q) {
@@ -2102,7 +2102,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_double_pair_split_
             out[static_cast<std::size_t>(i) * static_cast<std::size_t>(n_cols) +
                 static_cast<std::size_t>(col_base) + static_cast<std::size_t>(lane)] = sum;
         }
-        __syncwarp();
+        TENUON_SYNCWARP();
     }
 }
 

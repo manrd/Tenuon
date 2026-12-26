@@ -43,6 +43,7 @@ from typing import Any
 
 import numpy as np
 
+import tenuon
 from tenuon import ops
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -123,6 +124,7 @@ class Ctx:
     stream: Any
     ventorum: Any | None
     args: argparse.Namespace
+    backend: str = "cuda"
     _mods: dict[str, Any] = field(default_factory=dict)
 
     def vmod(self, dotted: str) -> Any | None:
@@ -187,7 +189,61 @@ def _ventorum_path(args: argparse.Namespace) -> Any | None:
         return None
 
 
+def _resolve_backend(requested: str) -> str:
+    """Resolve the active GPU backend from CLI option and build capabilities."""
+    if requested in ("cuda", "rocm"):
+        return requested
+    avail = set(tenuon.available_backends())
+    cuda_ok = bool(tenuon.cuda_compiled()) and ("cuda" in avail)
+    rocm_ok = bool(tenuon.rocm_compiled()) and ("rocm" in avail)
+    if rocm_ok and not cuda_ok:
+        return "rocm"
+    return "cuda"
+
+
+def _detect_rocm_info(torch_mod: Any | None) -> tuple[str, str, int | None]:
+    """Detect ROCm version, gfx architecture, and wave size with safe fallbacks."""
+    rocm_v = "unknown"
+    gfx = "unknown"
+    wave_size: int | None = None
+    if torch_mod is not None:
+        hip_v = getattr(getattr(torch_mod, "version", None), "hip", None)
+        if hip_v:
+            rocm_v = str(hip_v)
+        try:
+            props = torch_mod.cuda.get_device_properties(0)
+            arch = getattr(props, "gcnArchName", None)
+            if arch:
+                gfx = str(arch).split(":")[0].strip()
+            ws = getattr(props, "warp_size", None)
+            if isinstance(ws, int) and ws > 0:
+                wave_size = ws
+        except Exception:  # noqa: BLE001 - metadata is informational only
+            pass
+    if gfx == "unknown" or wave_size is None:
+        try:
+            out = subprocess.run(
+                ["rocminfo"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            ).stdout
+            for line in out.splitlines():
+                stripped = line.strip()
+                if gfx == "unknown" and stripped.startswith("Name:") and "gfx" in stripped:
+                    gfx = stripped.split(":", 1)[1].strip()
+                elif wave_size is None and stripped.startswith("Wavefront Size:"):
+                    val = stripped.split(":", 1)[1].strip().split()[0]
+                    if val.isdigit():
+                        wave_size = int(val)
+        except Exception:  # noqa: BLE001 - rocminfo may be absent
+            pass
+    return rocm_v, gfx, wave_size
+
+
 def _make_ctx(args: argparse.Namespace, dtype_name: str) -> Ctx:
+    backend = _resolve_backend(getattr(args, "backend", "auto"))
     torch_mod = None
     warp_mod = None
     try:
@@ -197,7 +253,7 @@ def _make_ctx(args: argparse.Namespace, dtype_name: str) -> Ctx:
             torch_mod = torch
     except Exception:  # noqa: BLE001 - torch is optional on a CPU-only host
         torch_mod = None
-    if torch_mod is not None:
+    if backend == "cuda" and torch_mod is not None:
         try:
             import warp as wp
 
@@ -206,11 +262,14 @@ def _make_ctx(args: argparse.Namespace, dtype_name: str) -> Ctx:
                 warp_mod = wp
         except Exception:  # noqa: BLE001 - warp is an optional comparator
             warp_mod = None
-    # The default stream is used on purpose. A stream created by tenuon.Stream
-    # together with the device memory pool of the consumer snapshot has been
-    # observed to fault, and the timing here is wall time around a full sync, so
-    # the stream choice does not change the measurement.
-    stream = None
+    stream: Any = None
+    if backend == "rocm":
+        if bool(tenuon.rocm_compiled()) and ("rocm" in set(tenuon.available_backends())):
+            stream = tenuon.Stream("rocm", blocking=True)
+    # On CUDA the default stream is used on purpose. A stream created by
+    # tenuon.Stream together with the device memory pool of the consumer
+    # snapshot has been observed to fault, and the timing here is wall time
+    # around a full sync, so the stream choice does not change the measurement.
     return Ctx(
         dtype_name=dtype_name,
         torch=torch_mod,
@@ -218,6 +277,7 @@ def _make_ctx(args: argparse.Namespace, dtype_name: str) -> Ctx:
         stream=stream,
         ventorum=_ventorum_path(args),
         args=args,
+        backend=backend,
     )
 
 
@@ -1510,7 +1570,8 @@ def _row_worker(op: str, size: int, dtype_name: str, args: argparse.Namespace) -
     """Measure the three regimes of one row in this (fresh) process."""
     ctx = _make_ctx(args, dtype_name)
     prep = CASES[op]["build"](size, dtype_name, ctx)
-    entries: list[tuple[str, Callable[[], Any]]] = [("tenuon_cuda", prep.tenuon)]
+    tenuon_label = "tenuon_rocm" if ctx.backend == "rocm" else "tenuon_cuda"
+    entries: list[tuple[str, Callable[[], Any]]] = [(tenuon_label, prep.tenuon)]
     entries += [(comp.name, comp.fn) for comp in prep.comps]
     posts = {comp.name: comp.post for comp in prep.comps if comp.post is not None}
     times: dict[str, dict[str, float]] = {name: {} for name, _fn in entries}
@@ -1523,7 +1584,7 @@ def _row_worker(op: str, size: int, dtype_name: str, args: argparse.Namespace) -
         try:
             ms, out = _wall(ctx, fn)
         except Exception as exc:  # noqa: BLE001 - a comparator may not fit this device
-            if name == "tenuon_cuda":
+            if name == tenuon_label:
                 raise
             # A comparator that cannot run this size (for example, its output
             # does not fit in device memory) leaves the row; the row keeps
@@ -1546,7 +1607,7 @@ def _row_worker(op: str, size: int, dtype_name: str, args: argparse.Namespace) -
         try:
             ms, _out = _wall(ctx, fn)
         except Exception as exc:  # noqa: BLE001 - a comparator may not fit this device
-            if name == "tenuon_cuda":
+            if name == tenuon_label:
                 raise
             print(f"warning: comparator {name} dropped for {op} n={size} {dtype_name}: "
                   f"{type(exc).__name__}", file=sys.stderr)
@@ -1592,6 +1653,8 @@ def _spawn_row(args: argparse.Namespace, op: str, size: int, dtype_name: str) ->
         op,
         str(size),
         dtype_name,
+        "--backend",
+        str(getattr(args, "backend", "auto")),
         "--seed",
         str(SEED),
         "--rounds",
@@ -1625,6 +1688,7 @@ def _spawn_row(args: argparse.Namespace, op: str, size: int, dtype_name: str) ->
         print(f"note: {op} n={size} {dtype_name} skipped: no consumer comparator fits this device",
               file=sys.stderr)
         return []
+    tenuon_key = "tenuon_rocm" if "tenuon_rocm" in times else "tenuon_cuda"
     rows = []
     for regime in REGIMES:
         comps = {
@@ -1636,18 +1700,48 @@ def _spawn_row(args: argparse.Namespace, op: str, size: int, dtype_name: str) ->
             for name in sources
         }
         rows.append(
-            _row(op, size, dtype_name, regime, times["tenuon_cuda"][regime], errors["tenuon_cuda"], comps)
+            _row(op, size, dtype_name, regime, times[tenuon_key][regime], errors[tenuon_key], comps)
         )
     return rows
 
 
-def _environment(ctx: Ctx) -> dict[str, str]:
+def _environment(ctx: Ctx) -> dict[str, Any]:
     gpu = "unknown"
     sm = "unknown"
     driver = "unknown"
     cuda = "unknown"
     torch_v = "not installed"
-    warp_v = "not installed"
+    warp_v: str | None = "not installed"
+    if ctx.backend == "rocm":
+        warp_v = None
+        rocm_v, gfx, wave_size = _detect_rocm_info(ctx.torch)
+        if ctx.torch is not None:
+            props = ctx.torch.cuda.get_device_properties(0)
+            gpu = str(props.name)
+            sm = gfx
+            torch_v = str(ctx.torch.__version__)
+            cuda = "n/a"
+        commit = "unknown"
+        try:
+            commit = subprocess.run(
+                ["git", "-C", str(_repo_root()), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=30, check=False,
+            ).stdout.strip() or "unknown"
+        except Exception:  # noqa: BLE001 - the report can run outside a checkout
+            commit = "unknown"
+        return {
+            "backend": "rocm",
+            "gpu": gpu,
+            "sm": sm,
+            "gfx": gfx,
+            "wave_size": wave_size,
+            "driver": driver,
+            "rocm": rocm_v,
+            "cuda": cuda,
+            "torch": torch_v,
+            "warp": warp_v,
+            "tenuon_commit": commit,
+        }
     if ctx.torch is not None:
         props = ctx.torch.cuda.get_device_properties(0)
         gpu = str(props.name)
@@ -1710,8 +1804,10 @@ def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def _render_report(payload: dict[str, Any]) -> str:
     env = payload["environment"]
     stats = payload["summary"]
+    is_rocm = env.get("backend") == "rocm" or payload.get("config", {}).get("backend") == "rocm"
+    title = "# Tenuon v0.9 ROCm gate report" if is_rocm else "# Tenuon v0.8 CUDA gate report"
     lines = [
-        "# Tenuon v0.8 CUDA gate report",
+        title,
         "",
         "Every number in this document is generated by `benchmarks/bench_ventorum_gate.py`.",
         "The paired machine-readable file is `gate_matrix.json` (schema 1).",
@@ -1721,8 +1817,13 @@ def _render_report(payload: dict[str, Any]) -> str:
         "| Field | Value |",
         "| --- | --- |",
     ]
-    for key in ("gpu", "sm", "driver", "cuda", "torch", "warp", "tenuon_commit"):
-        lines.append(f"| {key} | `{env[key]}` |")
+    env_keys = (
+        ("backend", "gpu", "gfx", "wave_size", "rocm", "torch", "warp", "tenuon_commit")
+        if is_rocm
+        else ("gpu", "sm", "driver", "cuda", "torch", "warp", "tenuon_commit")
+    )
+    for key in env_keys:
+        lines.append(f"| {key} | `{env.get(key)}` |")
     lines += [
         "",
         "## Configuration",
@@ -1811,6 +1912,12 @@ def _render_report(payload: dict[str, Any]) -> str:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ventorum-path", default=None, help="Path of the read-only consumer snapshot.")
+    ap.add_argument(
+        "--backend",
+        choices=("auto", "cuda", "rocm"),
+        default="auto",
+        help="GPU backend selector (default auto).",
+    )
     ap.add_argument("--rounds", type=int, default=15, help="Steady rounds per row (default 15).")
     ap.add_argument("--warmup", type=int, default=3, help="Warm-up rounds per row (default 3).")
     ap.add_argument("--seed", type=int, default=SEED, help="Random seed of the input generators.")
@@ -1838,8 +1945,10 @@ def main(argv: list[str] | None = None) -> int:
 
     ctx = _make_ctx(args, "float64")
     if ctx.torch is None:
-        print("error: a CUDA device and PyTorch are required for the gate", file=sys.stderr)
+        label = "ROCm" if ctx.backend == "rocm" else "CUDA"
+        print(f"error: a {label} device and PyTorch are required for the gate", file=sys.stderr)
         return 2
+    args.backend = ctx.backend
     if ctx.ventorum is None:
         print("warning: no consumer snapshot loaded, so rows have no consumer comparator", file=sys.stderr)
 
@@ -1876,6 +1985,7 @@ def main(argv: list[str] | None = None) -> int:
         "rows": rows,
     }
     payload["config"] = {
+        "backend": ctx.backend,
         "rounds": rounds,
         "warmup": warmup,
         "cold": True,

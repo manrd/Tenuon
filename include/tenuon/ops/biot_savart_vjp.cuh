@@ -1721,7 +1721,7 @@ __device__ __forceinline__ void vjp_block_sum(Real (&v)[NV], Real (*sh)[NV]) {
     for (int q = 0; q < NV; ++q) {
         Real x = v[q];
         for (int off = 16; off > 0; off >>= 1) {
-            x += __shfl_down_sync(0xffffffffU, x, off);
+            x += tenuon_shfl_down(x, off);
         }
         v[q] = x;
     }

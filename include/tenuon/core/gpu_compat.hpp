@@ -160,12 +160,35 @@ inline hipError_t cudaEventDestroy(hipEvent_t event) noexcept {
     return hipEventDestroy(event);
 }
 
-// Wave32/wave64-portable shuffle-down helper for AMD HIP device kernels.
+#endif  // TENUON_ROCM_ENABLED && !TENUON_CUDA_ENABLED
+
+// Portable warp shuffle and sync helpers for CUDA and AMD ROCm/HIP kernels.
+// On AMD HIP, wave32 and wave64 lanes run in lockstep so TENUON_SYNCWARP() is a no-op.
+// Passing width=32 keeps 32-lane logical warp shuffles safe on both wave32 and wave64.
 #if defined(__HIP_DEVICE_COMPILE__)
 template <typename T>
 __device__ __forceinline__ T tenuon_shfl_down(T val, int delta) noexcept {
-    return __shfl_down(val, delta);
+    return __shfl_down(val, delta, 32);
 }
-#endif
 
-#endif  // TENUON_ROCM_ENABLED && !TENUON_CUDA_ENABLED
+template <typename T>
+__device__ __forceinline__ T tenuon_shfl(T val, int src_lane) noexcept {
+    return __shfl(val, src_lane, 32);
+}
+
+#define TENUON_SYNCWARP() ((void)0)
+#elif defined(__CUDA_ARCH__)
+template <typename T>
+__device__ __forceinline__ T tenuon_shfl_down(T val, int delta) noexcept {
+    return __shfl_down_sync(0xffffffffU, val, delta);
+}
+
+template <typename T>
+__device__ __forceinline__ T tenuon_shfl(T val, int src_lane) noexcept {
+    return __shfl_sync(0xffffffffU, val, src_lane);
+}
+
+#define TENUON_SYNCWARP() __syncwarp()
+#else
+#define TENUON_SYNCWARP() ((void)0)
+#endif
