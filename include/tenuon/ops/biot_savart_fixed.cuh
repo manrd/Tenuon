@@ -242,7 +242,7 @@ __global__ void __launch_bounds__(4 * kLanes) biot_savart_2d_proj_fixed_kernel(
     while (j0 < ns) {
         LineSources src = load_line_sources<CROSS>(sources, j0 + lane);
         const I32 top_new = max_i(top, src.top);
-        if (__builtin_expect(static_cast<U32>(top_new - 64) >= 2047U - 64U, 0)) {
+        if (static_cast<U32>(top_new - 64) >= 2047U - 64U) [[unlikely]] {
             // Float64 form for the whole group of sources.
             for (int t = 0; t < TARGETS; ++t) {
                 const auto tgt = targets.load(row(t));
@@ -283,7 +283,7 @@ __global__ void __launch_bounds__(4 * kLanes) biot_savart_2d_proj_fixed_kernel(
             for (int t = 0; t < TARGETS; ++t) {
                 Triple d = {q[t].x - s.x, q[t].y - s.y, q[t].z - s.z};
                 I32 up = static_cast<I32>(normal_shift(d));
-                if (__builtin_expect(static_cast<U32>(up) > kNearShiftLimit, 0)) {
+                if (static_cast<U32>(up) > kNearShiftLimit) [[unlikely]] {
                     const Vec3d r = targets.load(row(t)).pos - src.p;
                     const I32 ex = exponent_field(r.x);
                     const I32 ey = exponent_field(r.y);

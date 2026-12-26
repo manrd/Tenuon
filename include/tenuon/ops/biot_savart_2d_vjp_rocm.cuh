@@ -124,7 +124,7 @@ template <typename Real>
 __device__ TENUON_FORCEINLINE Real ring_reciprocal(Real v) noexcept {
     Real inv = vjp_reciprocal(v);
     if constexpr (sizeof(Real) == sizeof(double)) {
-        if (__builtin_expect(vjp_in_range(v) == 0U, 0)) {
+        if (vjp_in_range(v) == 0U) [[unlikely]] {
             inv = Real(1) / v;
         }
     }

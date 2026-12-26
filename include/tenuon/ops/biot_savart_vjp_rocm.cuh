@@ -627,7 +627,7 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
         for (int q = 0; q < count; ++q) {
             again |= add_target(q, std::false_type{}) ? (1U << q) : 0U;
         }
-        if (__builtin_expect(again != 0U, 0)) {
+        if (again != 0U) [[unlikely]] {
             #pragma unroll 1
             for (int q = 0; q < count; ++q) {
                 if (((again >> q) & 1U) != 0U) {

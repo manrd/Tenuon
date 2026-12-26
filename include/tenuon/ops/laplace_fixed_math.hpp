@@ -16,6 +16,7 @@
 //   - D. E. Knuth, The Art of Computer Programming, vol. 2, 3rd ed., Addison-Wesley, 1997,
 //     section 4.3 (multiple-precision products).
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 
@@ -49,7 +50,20 @@ namespace tenuon::ops::detail {
 
 /// Number of leading zeros. Zero gives 31.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE int leading_zeros(std::uint32_t a) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
     return __builtin_clz(a | 1U);
+#else
+    return std::countl_zero(a | 1U);
+#endif
+}
+
+/// Number of leading zeros. Zero gives 63.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE int leading_zeros(std::uint64_t a) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_clzll(a | 1U);
+#else
+    return std::countl_zero(a | 1U);
+#endif
 }
 
 /// a b 2^-32 rounded down.
@@ -138,7 +152,7 @@ struct FixedSquares {
 
 /// x 2^e for x > 0 as a rounded double. Zero gives a number below 2^e.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE double f64_from_fixed(std::uint64_t x, int e) noexcept {
-    const int lz = __builtin_clzll(x | 1U);
+    const int lz = leading_zeros(x);
     const std::uint64_t m = x << lz;
     // The leading bit of the mantissa adds one to the exponent.
     const std::uint32_t exponent = static_cast<std::uint32_t>(1085 + e - lz) << 20;
@@ -166,13 +180,13 @@ struct FixedSquares {
     const float y = ::fminf(rsqrt_seed_f32(m32), 1.0F);
     const float g0 = m32 * y;
     const float g1 = ::fmaf(::fmaf(-g0, g0, m32) * 0.5F, y, g0);
-    const std::uint32_t g = __builtin_bit_cast(std::uint32_t, g1) - 0x3F000002U;  // Units of 2^-23.
+    const std::uint32_t g = bits_of_f32(g1) - 0x3F000002U;  // Units of 2^-23.
     const std::uint32_t g24 = g & 0xFFFFFFU;
     const std::uint64_t residual = m - (static_cast<std::uint64_t>(g24 * g24) << 16);
     const std::uint32_t d = static_cast<std::uint32_t>(residual >> 11);  // Units of 2^-51.
     const float rest = static_cast<float>(static_cast<std::uint32_t>(residual) & 0x7FFU);
     // First term d y / 2, and the sum of the two small terms in units of 2^-63.
-    const std::uint32_t y24 = __builtin_bit_cast(std::uint32_t, y) - 0x3E800000U;  // y 2^24
+    const std::uint32_t y24 = bits_of_f32(y) - 0x3E800000U;  // y 2^24
     const float t0 = ::fmaf(-y * 0x1p-23F, static_cast<float>(g), 1.0F);
     const float c = static_cast<float>(d) * y * 0x1p11F;
     const float t = ::fmaf(c * -0x1p-64F, y, t0);
@@ -230,7 +244,7 @@ template <int kSign>
     const std::uint64_t b = s - d;
     const float ratio = ::fmaf(
         static_cast<float>(high_word(a)), reciprocal_seed_f32(static_cast<float>(high_word(b))), 0x1p-20F);
-    const std::uint32_t k = (__builtin_bit_cast(std::uint32_t, ratio) - 0x3F800000U) >> 17;
+    const std::uint32_t k = (bits_of_f32(ratio) - 0x3F800000U) >> 17;
     const bool inside = k < kRatioNodes;
     ok = ok & inside;
     const RatioNode& node = kRatioTable[inside ? k : 0U];

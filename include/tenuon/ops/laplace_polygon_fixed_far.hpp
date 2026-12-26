@@ -41,7 +41,7 @@ inline constexpr int kNoFixedScale = 1000;
 
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE int fixed_scale(float size) noexcept {
     const float s = ::fmaxf(size, 0x1p-99F);
-    const int e = static_cast<int>(__builtin_bit_cast(std::uint32_t, s) >> 23) - 126;
+    const int e = static_cast<int>(bits_of_f32(s) >> 23) - 126;
     return (s < 0x1p100F) ? e : kNoFixedScale;
 }
 

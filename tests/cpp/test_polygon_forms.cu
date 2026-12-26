@@ -187,7 +187,7 @@ constexpr std::uint32_t kMantissas = 1U << 24;  // All float32 numbers from 1 to
 /// before the next float32 number. The start values of both functions depend on the
 /// mantissa of x only, so the sweep finds a residual outside of its range.
 TENUON_HD void sweep_mantissa(std::uint32_t i, double& root, double& quotient) {
-    const double x0 = static_cast<double>(__builtin_bit_cast(float, 0x3F800000U + i));
+    const double x0 = static_cast<double>(tenuon::ops::detail::f32_of_bits(0x3F800000U + i));
     for (int k = 0; k < 2; ++k) {
         const double x = (k == 0) ? x0 : td::f64_of_bits(td::bits_of_f64(x0) + 0x1FFFFFFFULL);
         const double y = td::rsqrt_seeded_f64(x);

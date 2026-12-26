@@ -141,27 +141,44 @@ struct Reference {
     Real magnitude;
 };
 
+/// Power of two that brings the largest coordinate of a case to about one. The change of the
+/// length unit has no rounding error. The products then also stay in the range of float64,
+/// which is the type of the reference when the compiler has no extended precision.
+Real length_factor(const Case& c) {
+    double top = 0.0;
+    for (const Vec& p : {c.target, c.v[0], c.v[1], c.v[2], c.v[3]}) {
+        top = std::max({top, std::fabs(p.x), std::fabs(p.y), std::fabs(p.z)});
+    }
+    return std::ldexp(Real(1), -std::ilogb(top));
+}
+
 Reference reference(const Case& c) {
     Reference sum = {{0, 0, 0}, 0};
     auto add = [&](const Ext& v, Real s) {
         sum.value = {sum.value.x + s * v.x, sum.value.y + s * v.y, sum.value.z + s * v.z};
         sum.magnitude += std::fabs(s) * std::sqrt(dot(v, v));
     };
+    const Real unit = length_factor(c);
+    auto between = [&](const Vec& a, const Vec& b) {
+        const Ext d = difference(a, b);
+        return Ext{d.x * unit, d.y * unit, d.z * unit};
+    };
     const Ext dir = {Real(c.dir.x), Real(c.dir.y), Real(c.dir.z)};
-    const Real scale = c.scale;
+    const Real rc2 = Real(c.rc2) * unit * unit;
+    // The value of a path is proportional to the inverse of the length unit.
+    const Real scale = Real(c.scale) * unit;
     if (c.shape != Shape::Segment) {
-        add(ray_reference(difference(c.target, c.v[0]), dir, Real(c.rc2)),
-            c.shape == Shape::RayAdd ? scale : -scale);
+        add(ray_reference(between(c.target, c.v[0]), dir, rc2), c.shape == Shape::RayAdd ? scale : -scale);
     }
     if (c.shape == Shape::Segment || c.shape == Shape::Path) {
         const int last = (c.shape == Shape::Segment) ? 1 : 3;
         for (int m = 1; m <= last; ++m) {
-            add(segment_reference(difference(c.target, c.v[m - 1]), difference(c.target, c.v[m]),
-                                  difference(c.v[m], c.v[m - 1]), Real(c.rc2)), scale);
+            add(segment_reference(between(c.target, c.v[m - 1]), between(c.target, c.v[m]),
+                                  between(c.v[m], c.v[m - 1]), rc2), scale);
         }
     }
     if (c.shape == Shape::Path) {
-        add(ray_reference(difference(c.target, c.v[3]), dir, Real(c.rc2)), scale);
+        add(ray_reference(between(c.target, c.v[3]), dir, rc2), scale);
     }
     return sum;
 }

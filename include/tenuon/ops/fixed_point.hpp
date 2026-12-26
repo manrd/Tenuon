@@ -203,6 +203,18 @@ template <typename T>
 #endif
 }
 
+/// (h : l) 2^-32 - a in units of 2^(s - 32), where a is the float32 number nearest to h < 2^31.
+/// MSVC replaces the conversions int, float32, int by the first integer, although the
+/// conversion to float32 rounds. The host thus uses a library function for the last one.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float rest_of_word(U32 h, U32 l, float a, U32 s) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const I32 whole = static_cast<I32>(a);
+#else
+    const I32 whole = static_cast<I32>(std::lrintf(a));
+#endif
+    return static_cast<float>(static_cast<I32>(funnel(h - static_cast<U32>(whole), l, s)));
+}
+
 /// Exponent e with |a| in [2^(e-1), 2^e).
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE I32 float_exponent(float a) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -397,7 +409,7 @@ struct Scalar {
     // pair (g, r y / 2) approximates the root to about 2^-45, so n below is the nearest
     // integer of 2 sqrt(d).
     const float a = static_cast<float>(static_cast<I32>(h));
-    const float b = static_cast<float>(static_cast<I32>(funnel(h - static_cast<U32>(static_cast<I32>(a)), l, 5)));
+    const float b = rest_of_word(h, l, a, 5);
     const float y = rsqrt_estimate(a);
     const float g = a * y;
     const float r = ::fmaf(b, 0x1p-27f, ::fmaf(-g, g, a));
@@ -424,7 +436,7 @@ struct Quotient {
     const U32 vh = high(v);
     const U32 vl = low(v);
     const float a = static_cast<float>(static_cast<I32>(vh));
-    const float b = static_cast<float>(static_cast<I32>(funnel(vh - static_cast<U32>(static_cast<I32>(a)), vl, 7)));
+    const float b = rest_of_word(vh, vl, a, 7);
     const float c = static_cast<float>(static_cast<I32>(high(u) & 0xffffff80U));
     const float d = static_cast<float>(funnel(high(u), low(u), 7));
     const float x = reciprocal_estimate(a);
@@ -456,7 +468,7 @@ struct RatioDigits {
     const U32 uh = high(static_cast<U64>(u));
     const U32 ul = low(static_cast<U64>(u));
     const float a = static_cast<float>(static_cast<I32>(vh));
-    const float b = static_cast<float>(static_cast<I32>(funnel(vh - static_cast<U32>(static_cast<I32>(a)), vl, 7)));
+    const float b = rest_of_word(vh, vl, a, 7);
     const float c = static_cast<float>(static_cast<I32>(uh & 0xffffff80U));
     const float d = static_cast<float>(funnel(uh, ul, 7));
     const float x = reciprocal_estimate(a);
@@ -530,7 +542,7 @@ struct ScalarSum {
     TENUON_HD TENUON_FORCEINLINE void add(I64 w, I32 ew, const RatioDigits& k) noexcept {
         // n + 1 is the shift of w. The last bit of the shifted weight rounds it.
         I32 n = e - ew - 1;
-        if (__builtin_expect(n < 0, 0)) {
+        if (n < 0) [[unlikely]] {
             const I32 up = 1 - n;
             hi = shift_right(hi, up);
             mid = shift_right(mid, up);
@@ -567,7 +579,7 @@ struct Sum {
     /// Add c k 2^(ep - 64) with |c| < 2^61 and 0 <= k < 1.01 2^61. The flag skip drops the term.
     TENUON_HD TENUON_FORCEINLINE void add(const Digits& c, I64 k, I32 ep, bool skip) noexcept {
         I32 n = skip ? 63 : e - ep;
-        if (__builtin_expect(n < 3, 0)) {
+        if (n < 3) [[unlikely]] {
             // The term is larger than every earlier term: use a larger unit.
             const I32 up = 5 - n;
             x = shift_right(x, up);
@@ -626,7 +638,7 @@ struct Factor {
     const I32 top = static_cast<I32>(high(p) >> 29);
     const U64 q = ((p >> ((7 + top) & 63)) + 1U) >> 1;
     const I32 ex = 1023 + 52 + 72 + top + e - z + s.e;
-    if (__builtin_expect(static_cast<U32>(ex - 1) > 2044U, 0)) {
+    if (static_cast<U32>(ex - 1) > 2044U) [[unlikely]] {
         // The result is subnormal, or it overflows.
         const double d = ::ldexp(static_cast<double>(q), ex - 1075);
         return (sign < 0) != (s.sign != 0U) ? -d : d;

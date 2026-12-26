@@ -31,6 +31,16 @@ namespace tenuon::ops::detail {
     return __builtin_bit_cast(double, b);
 }
 
+/// Bit pattern of a float.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::uint32_t bits_of_f32(float x) noexcept {
+    return __builtin_bit_cast(std::uint32_t, x);
+}
+
+/// Float with the given bit pattern.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float f32_of_bits(std::uint32_t b) noexcept {
+    return __builtin_bit_cast(float, b);
+}
+
 /// High word of a double.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::uint32_t high_bits_f64(double x) noexcept {
     return static_cast<std::uint32_t>(bits_of_f64(x) >> 32);
@@ -39,7 +49,7 @@ namespace tenuon::ops::detail {
 /// Float32 value of a positive double between 2^-126 and 2^128, rounded towards zero.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE float f32_from_pos_f64(double x) noexcept {
     const std::uint32_t t = static_cast<std::uint32_t>(bits_of_f64(x) >> 29) - 0xC0000000U;
-    return __builtin_bit_cast(float, t);
+    return f32_of_bits(t);
 }
 
 /// Float32 value of a double with a magnitude between 2^-126 and 2^128, rounded towards
@@ -52,12 +62,12 @@ namespace tenuon::ops::detail {
     const std::uint32_t t =
         static_cast<std::uint32_t>(((static_cast<std::uint64_t>(c) << 32) | (b & 0xFFFFFFFFU)) >> 29) -
         0xC0000000U;
-    return __builtin_bit_cast(float, (t & 0x7FFFFFFFU) | (h & 0x80000000U));
+    return f32_of_bits((t & 0x7FFFFFFFU) | (h & 0x80000000U));
 }
 
 /// Double value of a positive normal float.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE double f64_from_pos_f32(float x) noexcept {
-    const std::uint32_t b = __builtin_bit_cast(std::uint32_t, x);
+    const std::uint32_t b = bits_of_f32(x);
     return f64_of_bits((static_cast<std::uint64_t>((b >> 3) + 0x38000000U) << 32) |
                        static_cast<std::uint64_t>(b << 29));
 }
@@ -116,7 +126,7 @@ namespace tenuon::ops::detail {
 /// to float32 increases it by less than half a unit. With two units more, the residual
 /// e = 1 - x y^2 is always negative and above -2^-20.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE float rsqrt_start_f32(float x) noexcept {
-    return __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, rsqrt_seed_f32(x)) + 2U);
+    return f32_of_bits(bits_of_f32(rsqrt_seed_f32(x)) + 2U);
 }
 
 /// Square root of x, 2^-100 < x < 2^100, and its float32 value.
@@ -142,7 +152,7 @@ namespace tenuon::ops::detail {
 /// gives 1 / (1 - e) with an error below 2^-62.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE double scaled_reciprocal_f64(double x, double s) noexcept {
     const float r32 = reciprocal_seed_f32(f32_from_pos_f64(x));
-    const double r = f64_from_pos_f32(__builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, r32) + 2U));
+    const double r = f64_from_pos_f32(f32_of_bits(bits_of_f32(r32) + 2U));
     const std::uint32_t low = static_cast<std::uint32_t>(bits_of_f64(::fma(-x, r, 2.0)));
     const float a = static_cast<float>(0U - low);  // -e 2^53
     const std::uint32_t sum = low + static_cast<std::uint32_t>(::fmaf(a * 0x1p-53F, a, 0.5F));
@@ -184,7 +194,7 @@ TENUON_HD TENUON_FORCEINLINE void inverse_powers_f64(double x, double& three_inv
     const std::uint32_t h = static_cast<std::uint32_t>(b >> 32);
     const std::uint32_t j = (h >> 12) & 255U;
     const float k = static_cast<float>(static_cast<std::int32_t>(h >> 20) - 1023);
-    const std::uint32_t kb = __builtin_bit_cast(std::uint32_t, k);
+    const std::uint32_t kb = bits_of_f32(k);
     // Float64 value of k. Zero becomes 2^-127, which does not change the result.
     const double kd = f64_of_bits(
         static_cast<std::uint64_t>((((kb & 0x7FFFFFFFU) >> 3) + 0x38000000U) | (kb & 0x80000000U)) << 32);
@@ -211,7 +221,7 @@ template <int kSign>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE double odd_series_f64(double n, double d, double base) noexcept {
     constexpr float kS = static_cast<float>(kSign);
     const float r32 = reciprocal_seed_f32(f32_from_pos_f64(d));
-    const double r = f64_from_pos_f32(__builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, r32) + 2U));
+    const double r = f64_from_pos_f32(f32_of_bits(bits_of_f32(r32) + 2U));
     const std::uint32_t low = static_cast<std::uint32_t>(bits_of_f64(::fma(-d, r, 2.0)));
     const double q = n * r;
     const double z = q * q;

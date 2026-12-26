@@ -33,6 +33,12 @@
 #include "tenuon/ops/laplace_segment_forms.hpp"
 #include "tenuon/ops/laplace_segment_forms_f32.hpp"
 
+#if defined(_MSC_VER)
+    // The structures have padding at the end because of their alignment.
+    #pragma warning(push)
+    #pragma warning(disable : 4324)
+#endif
+
 namespace tenuon::ops::detail {
 
 /// Fields of the series.
@@ -141,7 +147,7 @@ TENUON_HD TENUON_FORCEINLINE void make_segment_source(
     // Moments for u = scale / (p - m). With T = h / scale: m1 = i dh T / (3 scale),
     // m2 = |h| m0 T^2 / (3 scale), m(k + 2) = m(k) T^2 (k + 2) / (k + 4) for odd k, and the factor
     // (k + 1) / (k + 3) for even k.
-    s.scale = __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, hf) & 0x7F800000U);
+    s.scale = f32_of_bits(bits_of_f32(hf) & 0x7F800000U);
     const float unit = 1.0F / s.scale;
     const auto scaled = [unit](double x) {
         const FloatPair a = pair_from_f64(x);
@@ -193,7 +199,7 @@ TENUON_HD TENUON_FORCEINLINE void add_segment_far(
     const double r2 = ::fma(zx, zx, zy * zy);
     // See scaled_reciprocal_f64 for 1 / r2 = r (1 + e + e^2).
     const float start = reciprocal_seed_f32(f32_from_pos_f64(r2));
-    const float r32 = __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, start) + 2U);
+    const float r32 = f32_of_bits(bits_of_f32(start) + 2U);
     const double r = f64_from_pos_f32(r32);
     const std::uint32_t low = static_cast<std::uint32_t>(bits_of_f64(::fma(-r2, r, 2.0)));
     const float a = static_cast<float>(0U - low);  // -e 2^53
@@ -417,3 +423,7 @@ TENUON_HD TENUON_FORCEINLINE void finish_segment_sum(const SegmentSumF32& sum, f
 }
 
 }  // namespace tenuon::ops::detail
+
+#if defined(_MSC_VER)
+    #pragma warning(pop)
+#endif

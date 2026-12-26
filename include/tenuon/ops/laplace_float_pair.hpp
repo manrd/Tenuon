@@ -57,7 +57,7 @@ struct ComplexPair {
     const std::uint32_t low = static_cast<std::uint32_t>(bits_of_f64(x)) & 0x1FFFFFFFU;
     const float hi = f32_from_f64(x);
     // Power of two of hi, with its sign.
-    const float scale = __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, hi) & 0xFF800000U);
+    const float scale = f32_of_bits(bits_of_f32(hi) & 0xFF800000U);
     return {hi, (static_cast<float>(low) * 0x1p-52F) * scale};
 }
 
@@ -67,14 +67,14 @@ struct ComplexPair {
 /// The function moves hi towards zero by one unit when lo has the other sign. Then lo is not
 /// negative with respect to hi, and its bits follow the bits of hi in the significand.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE double f64_from_pair(const FloatPair& a) noexcept {
-    const std::uint32_t h = __builtin_bit_cast(std::uint32_t, a.hi);
+    const std::uint32_t h = bits_of_f32(a.hi);
     const std::uint32_t sign = h & 0x80000000U;
     const std::uint32_t m0 = h ^ sign;
-    const float lo = __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, a.lo) ^ sign);
+    const float lo = f32_of_bits(bits_of_f32(a.lo) ^ sign);
     const std::uint32_t m = m0 - ((lo < 0.0F) ? 1U : 0U);
-    const float rest = lo + (__builtin_bit_cast(float, m0) - __builtin_bit_cast(float, m));
+    const float rest = lo + (f32_of_bits(m0) - f32_of_bits(m));
     // Units of 2^-52 with respect to the power of two of the new hi: rest 2^(52 - E).
-    const float unit = __builtin_bit_cast(float, 0x7F000000U - (m & 0x7F800000U));
+    const float unit = f32_of_bits(0x7F000000U - (m & 0x7F800000U));
     // The rounding of `rest` can give a full unit of hi, which is one more than the 29 bits.
     const std::uint32_t units = static_cast<std::uint32_t>((rest * unit) * 0x1p52F);
     const std::uint32_t tail = (units < 0x1FFFFFFFU) ? units : 0x1FFFFFFFU;

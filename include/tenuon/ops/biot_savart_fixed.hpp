@@ -72,7 +72,7 @@ template <typename Fallback>
     const Vector& a, const Digits& b, I32 eb, const Fallback& f64) noexcept {
     const Triple t = cross(a.d, b);
     const U32 s = normal_shift(t);
-    if (__builtin_expect(s > kCrossShiftLimit, 0)) {
+    if (s > kCrossShiftLimit) [[unlikely]] {
         const Vector v = f64();
         return {v.d, v.e};
     }
@@ -212,7 +212,7 @@ public:
     /// Sum times the factor s. An infinite or NaN operand gives NaN.
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Vec3d result(double s) const noexcept {
         const Factor f = make_factor(s);
-        if (__builtin_expect(max_i(top_, f.e + 2) >= kNotFiniteExponent, 0)) {
+        if (max_i(top_, f.e + 2) >= kNotFiniteExponent) [[unlikely]] {
             const double nan = double_from_bits(0x7ff8000000000000ULL);
             return {nan, nan, nan};
         }

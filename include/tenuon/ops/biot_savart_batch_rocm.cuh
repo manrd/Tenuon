@@ -130,7 +130,7 @@ __device__ TENUON_FORCEINLINE RayPair ray_pair(const PathGeometry& g, const fixe
     // Exponent of the product: 2^-900 <= p < 2^900. The test is false for a NaN operand.
     const std::uint32_t h = static_cast<std::uint32_t>(high_word_f64(p));
     const bool in_range = h - ((1023U - 900U) << 20) < (1800U << 20);
-    if (__builtin_expect(!(in_range && q0 >= g.first.limit && q1 >= g.last.limit), 0)) {
+    if (!(in_range && q0 >= g.first.limit && q1 >= g.last.limit)) [[unlikely]] {
         const auto reference = [&](const fixed::Vec3d& r) {
             const double d2 = tenuon::core::dot(r, r);
             return eval_biot_savart_ray_from_r<double>(r, d2, M::sqrt(d2 + M::eps_floor()), d, g.rc2);
@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(WAVES * kBatchLanes) batch_line_sum_kernel([[m
         const double rc2 = load_source_rc2(args.sources.rc2_src, args.sources.scalar_rc2, j);
         const double d = M::mul_add(r.x, r.x, M::mul_add(r.y, r.y, M::mul_add(r.z, r.z, rc2)));
         double inv = reciprocal_f64(d);
-        if (__builtin_expect(vjp_in_range(d) == 0U, 0)) {
+        if (vjp_in_range(d) == 0U) [[unlikely]] {
             inv = 1.0 / d;
         }
         // A pair with a divisor that is not positive has no term.
