@@ -136,6 +136,7 @@ include(CompilerFlags)
 set(TENUON_CORE_SOURCES
     src/core/stream.cu
     src/core/scratch_arena.cu
+    src/core/gpu_pool.cu
 )
 foreach(src_file IN LISTS TENUON_CORE_SOURCES)
     tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
@@ -447,6 +448,7 @@ if(TENUON_BUILD_TESTS)
     tenuon_add_cpp_test(test_vec_ops tests/cpp/test_vec_ops.cu)
     tenuon_add_cpp_test(test_laplace_polygon tests/cpp/test_laplace_polygon.cu)
     tenuon_add_cpp_test(test_panel2d_and_block_elim tests/cpp/test_panel2d_and_block_elim.cu)
+    tenuon_add_cpp_test(test_gpu_pool tests/cpp/test_gpu_pool.cu)
 
     # The host-only object links first on purpose (ODR regression for dispatch templates).
     tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/test_dispatch_odr.cu")

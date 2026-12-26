@@ -15,6 +15,7 @@
 #endif
 
 #include "tenuon/core/config.hpp"
+#include "tenuon/core/gpu_pool.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon/core/views.hpp"
 
@@ -258,9 +259,7 @@ private:
         }
 #if TENUON_GPU_ENABLED
         require_gpu_stream(stream, "DeviceBuffer::allocate");
-        void* raw = nullptr;
-        gpu_malloc_async(&raw, bytes, stream.native_handle());
-        return static_cast<T*>(raw);
+        return static_cast<T*>(detail::gpu_allocate(bytes, stream.native_handle()));
 #else
         (void)stream;
         throw std::runtime_error(
@@ -300,11 +299,11 @@ private:
             // memory pool bookkeeping is corrupted. A plain cudaFree on pool
             // memory is undefined behavior.
             if (stream != nullptr && stream->is_valid_gpu() && stream->backend() == backend_) {
-                (void)cudaFreeAsync(ptr_, stream->native_handle());
+                detail::gpu_free(ptr_, stream->native_handle());
             } else if (alloc_stream_ != nullptr) {
-                (void)cudaFreeAsync(ptr_, alloc_stream_);
+                detail::gpu_free(ptr_, alloc_stream_);
             } else {
-                (void)cudaFreeAsync(ptr_, nullptr);
+                detail::gpu_free(ptr_, nullptr);
             }
 #else
             (void)stream;

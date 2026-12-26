@@ -19,6 +19,7 @@
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/device_buffer.hpp"
+#include "tenuon/core/gpu_pool.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon_build_info.hpp"
 
@@ -241,7 +242,8 @@ struct PyDeviceBuffer {
         if (consumer_stream != prod_stream.native_handle()) {
             cudaEvent_t ev = nullptr;
             TENUON_GPU_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-            const cudaError_t rec_err = cudaEventRecord(ev, prod_stream.native_handle());
+            const cudaError_t rec_err =
+                tenuon::core::detail::gpu_record_event(ev, prod_stream.native_handle());
             const cudaError_t wait_err =
                 (rec_err == cudaSuccess) ? cudaStreamWaitEvent(consumer_stream, ev, 0) : rec_err;
             (void)cudaEventDestroy(ev);
@@ -301,6 +303,18 @@ void bind_core(nb::module_& m) {
         return TENUON_ROCM_ENABLED != 0;
     }, "Return True if Tenuon was compiled with ROCm/HIP support.");
 
+    m.def("gpu_allocator", []() -> std::string { return tenuon::core::gpu_allocator_name(); },
+          "Return the GPU allocator of DeviceBuffer and scratch memory: 'pool' or 'async'.");
+    m.def("gpu_pool_stats", []() {
+              const tenuon::core::GpuPoolStats st = tenuon::core::gpu_pool_stats();
+              nb::dict d;
+              d["driver_allocations"] = st.driver_allocations;
+              d["reused_allocations"] = st.reused_allocations;
+              d["cached_bytes"] = st.cached_bytes;
+              d["live_bytes"] = st.live_bytes;
+              return d;
+          },
+          "Return statistics of the GPU caching pool of the current device (zeros for 'async').");
     m.def("rocsolver_compiled", []() -> bool {
 #if defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
         return true;
