@@ -13,6 +13,7 @@ void gpu_preload(const tenuon::core::Stream& stream) {
     TENUON_FOR_EACH_GPU_UNIT(TENUON_CALL_GPU_PRELOAD)
 #undef TENUON_CALL_GPU_PRELOAD
     (void)tenuon::core::current_device_sm_count();
+    (void)tenuon::core::current_device_is_rdna();
     stream.synchronize();
 }
 

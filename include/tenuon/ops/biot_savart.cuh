@@ -3130,6 +3130,12 @@ inline void build_open_polyline_column_lists_cuda(
 
 }  // namespace detail
 
+}  // namespace tenuon::ops
+
+#include "tenuon/ops/biot_savart_fixed.cuh"
+
+namespace tenuon::ops {
+
 template <typename Real>
 void biot_savart_2d_proj_cuda(
     OrientedTargetView<Real> targets,
@@ -3143,6 +3149,14 @@ void biot_savart_2d_proj_cuda(
     if (targets.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (tenuon::core::current_device_is_rdna()) {
+            fixed::biot_savart_2d_proj_fixed_rocm(targets, sources, axis, target_core, out, stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
     if (static_cast<std::int64_t>(targets.size) <
