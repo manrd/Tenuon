@@ -32,23 +32,6 @@ template <int kWhat>
 inline constexpr bool kFixedPotentials =
     kFixedPanels && (kWhat & (kPanelSingleGrad | kPanelDoubleGrad)) == 0;
 
-/// Move a value that all threads share to a vector register. This has an effect only on the devices
-/// without fixed-point panels. They have 64 threads in each wave, so each mask needs two scalar
-/// registers, and the scalar registers are not sufficient for all shared values.
-template <typename T>
-__device__ __forceinline__ void use_vector_register([[maybe_unused]] T& x) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__)
-    if constexpr (!kFixedPanels) {
-        asm("" : "+v"(x));
-    }
-#endif
-}
-
-template <typename... T>
-__device__ __forceinline__ void use_vector_registers(T&... x) noexcept {
-    (use_vector_register(x), ...);
-}
-
 /// Options of the polygon evaluation.
 struct PanelOptions {
     double far_field_ratio;

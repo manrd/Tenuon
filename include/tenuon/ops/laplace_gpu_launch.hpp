@@ -28,4 +28,19 @@ namespace tenuon::ops::detail {
     return static_cast<int>(g > max_group ? max_group : g);
 }
 
+/// Move a value that all threads share to a vector register. This has an effect only on the devices
+/// with 64 threads in each wave. There each mask needs two scalar registers, and the scalar registers
+/// are not sufficient for all shared values.
+template <typename T>
+__device__ __forceinline__ void use_vector_register([[maybe_unused]] T& x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    asm("" : "+v"(x));
+#endif
+}
+
+template <typename... T>
+__device__ __forceinline__ void use_vector_registers(T&... x) noexcept {
+    (use_vector_register(x), ...);
+}
+
 }  // namespace tenuon::ops::detail

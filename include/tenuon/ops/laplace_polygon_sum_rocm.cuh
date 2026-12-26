@@ -143,7 +143,6 @@ __global__ void __launch_bounds__(kPartBlock) laplace_polygon_part_sum_kernel(
     const int scale = __builtin_amdgcn_readfirstlane(fixed_scale(size));
     const FixedPoint target = fixed_point(xp, origin, scale);
 
-    // The values for use_vector_register are in scalar registers on the devices with fixed-point panels.
     double weight[kSets];
     TENUON_UNROLL
     for (int s = 0; s < kSets; ++s) {

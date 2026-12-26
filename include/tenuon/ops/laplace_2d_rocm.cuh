@@ -668,6 +668,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_2d_velocity_tile_kernel(
         target = make_segment_target(targets[2 * (first + slot)], targets[2 * (first + slot) + 1]);
     }
     const SegmentSumOptions options = make_segment_sum_options(density, opt);
+    use_vector_registers(segs.start, segs.end, density.linear_1, density.linear_2, density.constant, out);
+    use_vector_registers(opt.mirror_linear, opt.mirror_const, opt.clean_eta_tol, n_t, group);
     typename Types::Sum sum{};
     for (tenuon::core::Index start = 0; start < segs.size; start += TILE_SIZE) {
         const int size = (segs.size - start < TILE_SIZE) ? static_cast<int>(segs.size - start) : TILE_SIZE;
@@ -815,6 +817,9 @@ __global__ void __launch_bounds__(kPartBlock) laplace_2d_velocity_part_kernel(
     }
     const SegmentTarget<Real> target = make_segment_target(targets[2 * t], targets[2 * t + 1]);
     const SegmentSumOptions options = make_segment_sum_options(density, opt);
+    use_vector_registers(segs.start, segs.end, density.linear_1, density.linear_2, density.constant, out);
+    use_vector_registers(opt.mirror_linear, opt.mirror_const, opt.clean_eta_tol);
+    use_vector_registers(store.base, store.n_t, store.parts);
     const SegmentArrayView<Real> view{store.far_sources(), store.near_sources()};
     const std::int64_t begin = static_cast<std::int64_t>(blockIdx.y) * part_size;
     const std::int64_t end = (begin + part_size < store.n_sources) ? begin + part_size : store.n_sources;
