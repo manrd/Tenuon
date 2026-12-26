@@ -109,6 +109,34 @@ def test_explicit_stream_and_pending_work(dtype, blocking):
         assert _backward_error(a, bg.cpu().numpy(), b) <= 4.0 * np.sqrt(n) + 4.0
 
 
+@pytest.mark.parametrize("dtype,mixed", [("float64", False), ("float64", True), ("float32", False)])
+@pytest.mark.parametrize("n", [50, 64, 200, 1000, 2200])
+def test_results_are_the_same_in_all_runs(dtype, mixed, n):
+    """The bits of the results do not depend on the timing, also with work on another stream."""
+    rng = np.random.default_rng(n + 1)
+    a, b = rng.standard_normal((n, n)), rng.standard_normal((n, 5))
+    other = _colmajor(rng.standard_normal((n, n)), dtype)
+    streams = [tenuon.Stream("rocm" if tenuon.rocm_compiled() else "cuda") for _ in range(2)]
+    first = None
+    for run in range(6):
+        solvers = [ops.DenseLU(dtype, mixed_precision=mixed) for _ in streams]
+        ag, bg, load = _colmajor(a, dtype), _colmajor(b, dtype), other.clone(memory_format=torch.preserve_format)
+        torch.cuda.synchronize()
+        # Odd runs share the GPU with a second factorization.
+        if run % 2 == 1:
+            solvers[1].factorize(load, stream=streams[1], sync_info=False)
+        solvers[0].factorize(ag, stream=streams[0], sync_info=False)
+        solvers[0].solve(bg, stream=streams[0])
+        for stream in streams:
+            stream.synchronize()
+        result = (ag.cpu().numpy(), bg.cpu().numpy())
+        if first is None:
+            first = result
+            assert _backward_error(a, result[1], b) <= 4.0 * np.sqrt(n) + 4.0
+        assert np.array_equal(result[0], first[0])
+        assert np.array_equal(result[1], first[1])
+
+
 @pytest.mark.parametrize("blocking", [False, True])
 def test_stream_can_end_before_the_solver(blocking):
     """The solver keeps its stream alive: a dead stream crashed the next allocation."""
