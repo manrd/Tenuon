@@ -64,6 +64,25 @@ struct SegmentLog {
     double j, i;  // F = j - i I
 };
 
+/// Derive the float32 data for the selection of the field. `hf` is |h|. The return value is
+/// false when the segment is too small for the selection.
+template <class Frame>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool set_segment_limits(
+    Frame& f, float hf, double snap_tol, bool may_snap) noexcept {
+    f.mxf = f32_from_f64(f.mx);
+    f.myf = f32_from_f64(f.my);
+    f.ixf = f32_from_f64(f.ix);
+    f.iyf = f32_from_f64(f.iy);
+    f.limit2 = (2.0F * kSegmentFar * hf) * (2.0F * kSegmentFar * hf);
+    f.snap = 2.0F * f32_from_f64(snap_tol);
+    f.may_snap = may_snap;
+    const float size = ::fabsf(f.mxf) + ::fabsf(f.myf);
+    // Without the tolerance, the relative error of the far field is below snap_tol / 64.
+    f.line_step = 0x1p-20F * (::fabsf(f.ixf) + ::fabsf(f.iyf));
+    f.line_base = (f.snap > 2.0e-11F) ? ::fmaf(f.line_step, size, f.snap) : -1.0e38F;
+    return hf > size * 0x1p-24F;
+}
+
 /// Derive the geometry. A target with a normal distance below `snap_tol` segment lengths is on
 /// the line of the segment when `may_snap` is true. When it is false, the forms do not apply
 /// to such a target.
@@ -87,22 +106,11 @@ struct SegmentLog {
     f.ty = hy * inv;
     f.ix = f.tx * inv;
     f.iy = f.ty * inv;
-    f.mxf = f32_from_f64(f.mx);
-    f.myf = f32_from_f64(f.my);
     const float hf = f32_from_pos_f64(f.half);
-    f.limit2 = (2.0F * kSegmentFar * hf) * (2.0F * kSegmentFar * hf);
-    const float size = ::fabsf(f.mxf) + ::fabsf(f.myf);
+    const bool selects = set_segment_limits(f, hf, snap_tol, may_snap);
     // The rounding of the midpoint gives a few units of 2^-53.
-    f.noise = (4.0F * 0x1p-51F) * size / hf;
-    f.snap = 2.0F * f32_from_f64(snap_tol);
-    f.may_snap = may_snap;
-    f.ixf = f32_from_f64(f.ix);
-    f.iyf = f32_from_f64(f.iy);
-    // Without the tolerance, the relative error of the far field is below snap_tol / 64.
-    f.line_step = 0x1p-20F * (::fabsf(f.ixf) + ::fabsf(f.iyf));
-    f.line_base = (f.snap > 2.0e-11F) ? ::fmaf(f.line_step, size, f.snap) : -1.0e38F;
-    // The float32 selection of the field needs a segment that is not tiny.
-    return valid & (hf > size * 0x1p-24F);
+    f.noise = (4.0F * 0x1p-51F) * (::fabsf(f.mxf) + ::fabsf(f.myf)) / hf;
+    return valid & selects;
 }
 
 /// Position of the target from the midpoint in float32.
@@ -123,8 +131,9 @@ template <class Frame>
 /// Decide if the target is on the line of the segment: y becomes +0 below the tolerance.
 /// `noise` is a bound of the rounding error of y. The return value is false when the rounding
 /// can change the decision.
+template <class Frame>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool snap_to_line(
-    const SegmentFrame& f, float noise, double& y) noexcept {
+    const Frame& f, float noise, double& y) noexcept {
     const float ay = ::fabsf(f32_from_f64(y));
     // The conversion of y to float32 has a relative error of 2^-23.
     const bool on_line = f.may_snap & (ay < (f.snap - noise) * (1.0F - 0x1p-21F));
@@ -136,8 +145,9 @@ template <class Frame>
 /// Local coordinates and the integrals J and I. The return value is false near the end points
 /// and for an undecided position. The coordinates start at the first end point, because the
 /// difference of two close points has no rounding error.
+template <class Frame>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool eval_segment_log(
-    const SegmentFrame& f, double px, double py, SegmentLog& s) noexcept {
+    const Frame& f, double px, double py, SegmentLog& s) noexcept {
     const double zx = px - f.ax;
     const double zy = py - f.ay;
     s.x = ::fma(zx, f.ix, ::fma(zy, f.iy, -1.0));
@@ -422,78 +432,6 @@ struct SegmentStreamConst {
         const double k = (y < 0.0) ? -2.0 * scale : 2.0 * scale;
         g[0] = ::fma(k, angle_f64(ay, x, false) - f64_from_pair(t), offset + jump(x, y, py));
         return ok;
-    }
-};
-
-/// Velocity of a segment with given densities: s1 and s2 of the two linear shape functions
-/// and sc of the constant shape function.
-struct SegmentVelocitySum {
-    double c0r, c0i, c1r, c1i;  // Near field: conj(v) = F (c0 + c1 zeta) - 2 c1.
-    double m0r, m0i;            // Far field: moments of the multipole series.
-    ComplexPair m1, m2;
-    Complex32 m3, m4, m5, m6;
-    double half;
-
-    TENUON_HD TENUON_FORCEINLINE void setup(const SegmentFrame& f, double s1, double s2, double sc) noexcept {
-        constexpr double kInv4Pi = 0.07957747154594766788444188168626;
-        const double d = kInv4Pi * (s2 - s1);
-        const double ks = kInv4Pi * (s1 + s2);
-        const double kc = (2.0 * kInv4Pi) * sc;
-        c0r = ::fma(f.ty, ks, f.tx * kc);
-        c0i = ::fma(f.tx, ks, -(f.ty * kc));
-        c1r = f.ty * d;
-        c1i = f.tx * d;
-        half = f.half;
-        // With u = |h| / (p - m) and the tangent t: conj(v) = u (m0 + m1 u + m2 u^2 + ...),
-        // m(2n) = c t^(2n) / (2n + 1), m(2n + 1) = e t^(2n + 1) / (2n + 3), c = i (s - 2 i sc) / (2 pi)
-        // and e = i (s2 - s1) / (2 pi).
-        m0r = kc + kc;
-        m0i = ks + ks;
-        const FloatPair third = pair_const(1.0 / 3.0);
-        const ComplexPair t{pair_from_f64(f.tx), pair_from_f64(f.ty)};
-        const ComplexPair t2 = complex_square(t);
-        const ComplexPair e1{pair_twice(pair_from_f64(-c1r)), pair_twice(pair_from_f64(c1i))};
-        const ComplexPair e2 = complex_mul(ComplexPair{pair_from_f64(m0r), pair_from_f64(m0i)}, t2);
-        m1 = {pair_mul(e1.re, third), pair_mul(e1.im, third)};
-        m2 = {pair_mul(e2.re, third), pair_mul(e2.im, third)};
-        const Complex32 q = complex_hi(t2);
-        const Complex32 zero{0.0F, 0.0F};
-        const Complex32 e3 = complex_mul_add(q, complex_hi(e1), zero);
-        const Complex32 e4 = complex_mul_add(q, complex_hi(e2), zero);
-        const Complex32 e5 = complex_mul_add(q, e3, zero);
-        const Complex32 e6 = complex_mul_add(q, e4, zero);
-        m3 = {0.2F * e3.re, 0.2F * e3.im};
-        m4 = {0.2F * e4.re, 0.2F * e4.im};
-        m5 = {(1.0F / 7.0F) * e5.re, (1.0F / 7.0F) * e5.im};
-        m6 = {(1.0F / 7.0F) * e6.re, (1.0F / 7.0F) * e6.im};
-    }
-
-    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool near(
-        const SegmentFrame& f, double px, double py, double (&g)[2]) const noexcept {
-        SegmentLog s;
-        const bool ok = eval_segment_log(f, px, py, s);
-        const double yr = ::fma(c1r, s.x, ::fma(-c1i, s.y, c0r));
-        const double yi = ::fma(c1r, s.y, ::fma(c1i, s.x, c0i));
-        g[0] = ::fma(s.j, yr, ::fma(s.i, yi, -2.0 * c1r));
-        g[1] = ::fma(s.i, yr, ::fma(-s.j, yi, 2.0 * c1i));
-        return ok;
-    }
-
-    /// Add the velocity to `sum`.
-    TENUON_HD TENUON_FORCEINLINE void far(
-        const SegmentFrame& f, double px, double py, double (&sum)[2]) const noexcept {
-        const SegmentFar s = make_segment_far(f, px, py, half);
-        const double ur = s.zx * s.r;
-        const double ui = -(s.zy * s.r);
-        const ComplexPair u{pair_from_f64(ur), pair_from_f64(ui)};
-        const Complex32 uf = complex_hi(u);
-        const Complex32 a3 = complex_mul_add(uf, complex_mul_add(uf, complex_mul_add(uf, m6, m5), m4), m3);
-        const ComplexPair a2 = complex_add_small(m2, complex_mul_add(uf, a3, Complex32{0.0F, 0.0F}));
-        const ComplexPair a0 = complex_mul(u, complex_add(m1, complex_mul(u, a2)));
-        const double ar = m0r + f64_from_pair(a0.re);
-        const double ai = m0i + f64_from_pair(a0.im);
-        sum[0] = ::fma(ur, ar, ::fma(-ui, ai, sum[0]));
-        sum[1] = ::fma(-ur, ai, ::fma(-ui, ar, sum[1]));
     }
 };
 

@@ -1,7 +1,7 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 // Accuracy tests of the compact 2D segment forms of the ROCm backend
-// (laplace_segment_forms.hpp, laplace_segment_forms_f32.hpp), and of their pair arithmetic
-// (laplace_float_pair.hpp).
+// (laplace_segment_forms.hpp, laplace_segment_forms_f32.hpp, laplace_segment_sum.hpp), and of
+// their pair arithmetic (laplace_float_pair.hpp).
 // Every check runs on the host. When a GPU is present, a kernel evaluates the same functions
 // and gets the same checks. The CUDA backend does not use these forms.
 #include <algorithm>
@@ -21,6 +21,7 @@
 #include "tenuon/ops/laplace_2d.cuh"
 #include "tenuon/ops/laplace_segment_forms.hpp"
 #include "tenuon/ops/laplace_segment_forms_f32.hpp"
+#include "tenuon/ops/laplace_segment_sum.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
     do {                                                                        \
@@ -101,16 +102,20 @@ TENUON_HD Result evaluate_forms(const Pair<double>& p) {
         r.value[8 + cut] = g1[0];
     }
     r.valid |= all ? 8U : 0U;
-    td::SegmentVelocitySum vs{};
-    vs.setup(f, kDensity[0], kDensity[1], kDensity[2]);
-    g2[0] = 0.0;
-    g2[1] = 0.0;
+    td::SegmentSource source{};
+    td::make_segment_source(
+        p.ax, p.ay, p.bx, p.by, kDensity[0], kDensity[1], kDensity[2], true, kTolerance, true, source);
+    td::SegmentSum sum{};
     ok = true;
-    if (far) {
-        vs.far(f, p.px, p.py, g2);
+    if (!far) {
+        ok = td::add_segment_near(source, p.px, p.py, sum);
+    } else if (z.re * z.re + z.im * z.im > td::kSegmentFarRatio2 * f.limit2) {
+        td::add_segment_far<td::SegmentField::Far>(source, p.px, p.py, true, sum);
     } else {
-        ok = vs.near(f, p.px, p.py, g2);
+        td::add_segment_far<td::SegmentField::Middle>(source, p.px, p.py, true, sum);
     }
+    td::normalize_segment_sum(sum);
+    td::finish_segment_sum(sum, g2);
     r.valid |= ok ? 16U : 0U;
     r.value[11] = g2[0];
     r.value[12] = g2[1];
@@ -161,16 +166,21 @@ TENUON_HD Result evaluate_forms(const Pair<float>& p) {
         r.value[8 + cut] = static_cast<double>(g1[0]);
     }
     r.valid |= all ? 8U : 0U;
-    td::SegmentVelocitySumF32 vs{};
-    vs.setup(f, static_cast<float>(kDensity[0]), static_cast<float>(kDensity[1]), static_cast<float>(kDensity[2]));
-    g2[0] = 0.0F;
-    g2[1] = 0.0F;
+    td::SegmentSourceF32 source{};
+    td::make_segment_source(p.ax, p.ay, p.bx, p.by, static_cast<float>(kDensity[0]), static_cast<float>(kDensity[1]),
+                            static_cast<float>(kDensity[2]), true, tol, true, source);
+    td::SegmentSumF32 sum{};
     ok = true;
-    if (far) {
-        vs.far(f, p.px, p.py, g2);
+    const float r2 = z.re * z.re + z.im * z.im;
+    if (!far) {
+        ok = td::add_segment_near(source, p.px, p.py, sum);
+    } else if (r2 > source.far_limit2) {
+        td::add_segment_far(source, z, r2, true, sum);
     } else {
-        ok = vs.near(f, p.px, p.py, g2);
+        td::add_segment_middle(source, p.px, p.py, sum);
     }
+    td::normalize_segment_sum(sum);
+    td::finish_segment_sum(sum, g2);
     r.valid |= ok ? 16U : 0U;
     r.value[11] = static_cast<double>(g2[0]);
     r.value[12] = static_cast<double>(g2[1]);

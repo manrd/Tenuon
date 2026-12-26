@@ -109,12 +109,14 @@ def test_laplace_2d_gpu_matches_cpu(dtype_name, n_s):
     assert float(torch.max(torch.abs(zero))) == 0.0
 
 
-def test_laplace_2d_gpu_velocity_eval_is_deterministic():
+@pytest.mark.parametrize("n_s", [300, 3000])
+def test_laplace_2d_gpu_velocity_eval_is_deterministic(n_s):
+    """The ROCm backend has different kernels for small and for large numbers of pairs."""
     torch = _torch_gpu()
-    seg_start, seg_end = _segments(300, seed=8)
+    seg_start, seg_end = _segments(n_s, seed=8)
     rng = np.random.default_rng(31)
     targets = np.column_stack([rng.uniform(-0.5, 1.5, 700), rng.uniform(0.45, 1.8, 700)])
-    s1, s2, sc = (rng.standard_normal(300) for _ in range(3))
+    s1, s2, sc = (rng.standard_normal(n_s) for _ in range(3))
     dt_, ds, de, d1, d2, dc = (torch.as_tensor(a, device="cuda") for a in (targets, seg_start, seg_end, s1, s2, sc))
     first = ops.laplace_2d_segment_velocity_eval(
         dt_, ds, de, d1, d2, const_strength=dc, mirror_y_linear_sign=-1.0, mirror_y_const_sign=1.0
@@ -134,7 +136,8 @@ def _assert_rows_close(name, got, ref, scale, tol, exact=None):
     """Compare all entries, also the ones that are not finite.
 
     A float32 result can also be close to the float64 result ``exact`` for the same input. Near an
-    end point the rounding errors of the float32 reference are larger than the tolerance.
+    end point, and for many segments, the rounding errors of the float32 reference are larger than
+    the tolerance.
     """
     got, ref = _numpy(got), _numpy(ref)
     assert got.shape == ref.shape, f"{name}: shape {got.shape} != {ref.shape}"
@@ -225,7 +228,8 @@ def test_laplace_2d_gpu_special_positions(dtype_name, clean_eta_tol):
 
 
 @pytest.mark.parametrize("dtype_name", ["float64", "float32"])
-@pytest.mark.parametrize("shape", [(1, 1), (5, 300), (109, 64), (900, 129), (3000, 40)])
+@pytest.mark.parametrize(
+    "shape", [(1, 1), (5, 300), (109, 64), (900, 129), (3000, 40), (1501, 1400), (2, 1000001), (80001, 25)])
 def test_laplace_2d_gpu_velocity_eval_shapes(dtype_name, shape):
     """Full and partial target groups, constant densities with zeros, and all mirror cases."""
     torch = _torch_gpu()
@@ -238,19 +242,22 @@ def test_laplace_2d_gpu_velocity_eval_shapes(dtype_name, shape):
     s1, s2, sc = (rng.standard_normal(n_s) for _ in range(3))
     sc[::3] = 0.0
     host = [np.ascontiguousarray(a.astype(dt)) for a in (targets, start, end, s1, s2, sc)]
+    double = [np.ascontiguousarray(a.astype(np.float64)) for a in host]
     device = [torch.as_tensor(a, device="cuda") for a in host]
+    signs = [(-0.5, 1.0), (0.0, 0.0), (1.0, 0.0), (0.0, -1.0)]
     for linear, const in ((True, False), (False, True), (True, True)):
-        for lin_sign, cst_sign in ((0.0, 0.0), (1.0, 0.0), (0.0, -1.0), (-0.5, 1.0)):
-            ref, got = (
+        for lin_sign, cst_sign in signs[:1] if n_t * n_s > 10**6 else signs:
+            ref, exact, got = (
                 ops.laplace_2d_segment_velocity_eval(
                     x[0], x[1], x[2], x[3] if linear else None, x[4] if linear else None,
                     const_strength=x[5] if const else None,
                     mirror_y_linear_sign=lin_sign, mirror_y_const_sign=cst_sign,
                 )
-                for x in (host, device)
+                for x in (host, double, device)
             )
             scale = max(1.0, float(np.max(np.abs(ref))))
-            _assert_rows_close(f"velocity_eval {linear} {const} {lin_sign} {cst_sign}", got, ref, scale, _TOL[dtype_name])
+            name = f"velocity_eval {linear} {const} {lin_sign} {cst_sign}"
+            _assert_rows_close(name, got, ref, scale, _TOL[dtype_name], exact)
 
 
 @pytest.mark.parametrize("dtype_name", ["float64", "float32"])
@@ -281,3 +288,20 @@ def test_laplace_2d_gpu_velocity_eval_special_positions(dtype_name, clean_eta_to
         )
         scale = max(1.0, float(np.max(np.abs(ref))))
         _assert_rows_close(f"velocity_eval {linear} {const}", got, ref, scale, _TOL[dtype_name], exact)
+
+
+@pytest.mark.parametrize("exponent", [-80, 80])
+def test_laplace_2d_gpu_velocity_eval_density_scale(exponent):
+    """The float64 result scales with the densities, also beyond the range of float32 factors."""
+    torch = _torch_gpu()
+    start, end = _segments(50, seed=4)
+    rng = np.random.default_rng(12)
+    targets = np.column_stack([rng.uniform(-20.0, 20.0, 90), rng.uniform(-20.0, 20.0, 90)])
+    device = [torch.as_tensor(a, device="cuda") for a in (targets, start, end)]
+    density = [rng.standard_normal(50) for _ in range(3)]
+    results = []
+    for scale in (1.0, 2.0**exponent):
+        s1, s2, sc = (torch.as_tensor(scale * a, device="cuda") for a in density)
+        results.append(_numpy(ops.laplace_2d_segment_velocity_eval(*device, s1, s2, const_strength=sc)) / scale)
+    scale = np.max(np.abs(results[0]), axis=1, keepdims=True)
+    _assert_rows_close("density scale", results[1], results[0], scale, 1.0e-12)

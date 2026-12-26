@@ -103,14 +103,21 @@ struct ComplexPair {
     return pair_quick_sum(s, (b - (s - a.hi)) + a.lo);
 }
 
-/// Product of two pairs.
-[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FloatPair pair_mul(const FloatPair& a, const FloatPair& b) noexcept {
+/// Product of two pairs without the last normalization: |lo| can be a few units in the last
+/// place of hi. Products and sums accept such pairs.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FloatPair pair_mul_raw(const FloatPair& a, const FloatPair& b) noexcept {
     const float p = a.hi * b.hi;
-    return pair_quick_sum(p, ::fmaf(a.hi, b.lo, ::fmaf(a.lo, b.hi, ::fmaf(a.hi, b.hi, -p))));
+    return {p, ::fmaf(a.hi, b.lo, ::fmaf(a.lo, b.hi, ::fmaf(a.hi, b.hi, -p)))};
 }
 
-/// a b + c d.
-[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FloatPair pair_dot(
+/// Product of two pairs.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FloatPair pair_mul(const FloatPair& a, const FloatPair& b) noexcept {
+    const FloatPair p = pair_mul_raw(a, b);
+    return pair_quick_sum(p.hi, p.lo);
+}
+
+/// a b + c d without the last normalization.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FloatPair pair_dot_raw(
     const FloatPair& a, const FloatPair& b, const FloatPair& c, const FloatPair& d) noexcept {
     const float p = a.hi * b.hi;
     const float q = c.hi * d.hi;
@@ -119,7 +126,23 @@ struct ComplexPair {
     const float e = (p - (s - t)) + (q - t);
     const float ep = ::fmaf(a.hi, b.lo, ::fmaf(a.lo, b.hi, ::fmaf(a.hi, b.hi, -p)));
     const float eq = ::fmaf(c.hi, d.lo, ::fmaf(c.lo, d.hi, ::fmaf(c.hi, d.hi, -q)));
-    return pair_quick_sum(s, e + (ep + eq));
+    return {s, e + (ep + eq)};
+}
+
+/// a b + c d.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FloatPair pair_dot(
+    const FloatPair& a, const FloatPair& b, const FloatPair& c, const FloatPair& d) noexcept {
+    const FloatPair s = pair_dot_raw(a, b, c, d);
+    return pair_quick_sum(s.hi, s.lo);
+}
+
+/// Add b to the sum a. The rounding errors of the upper part go to the lower part. After many
+/// terms, pair_quick_sum normalizes the sum.
+TENUON_HD TENUON_FORCEINLINE void pair_accumulate(FloatPair& a, const FloatPair& b) noexcept {
+    const float s = a.hi + b.hi;
+    const float t = s - a.hi;
+    a.lo += ((a.hi - (s - t)) + (b.hi - t)) + b.lo;
+    a.hi = s;
 }
 
 /// 1 / a for a > 0.

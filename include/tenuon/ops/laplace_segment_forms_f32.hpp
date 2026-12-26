@@ -99,8 +99,9 @@ struct SegmentLogF32 {
 
 /// Local coordinates and the integrals J and I. The return value is false at the end points
 /// and for a target on the segment or within the tolerance, which are rare.
+template <class Frame>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool eval_segment_log(
-    const SegmentFrameF32& f, float px, float py, SegmentLogF32& s) noexcept {
+    const Frame& f, float px, float py, SegmentLogF32& s) noexcept {
     const float dax = px - f.ax;
     const float day = py - f.ay;
     const float dbx = px - f.bx;
@@ -340,65 +341,6 @@ struct SegmentStreamConstF32 {
         const float v = ::atan2f(ay, x) - complex_polynomial(q, ct).im;
         g[0] = ::fmaf((y < 0.0F) ? -2.0F * scale : 2.0F * scale, v, offset + jump(x, y, py));
         return ok;
-    }
-};
-
-/// Velocity of a segment with given densities (see SegmentVelocitySum).
-struct SegmentVelocitySumF32 {
-    static constexpr int kTerms = 11;
-    float c0r, c0i, c1r, c1i;
-    Complex32 m[kTerms];
-    float half;
-
-    TENUON_HD TENUON_FORCEINLINE void setup(const SegmentFrameF32& f, float s1, float s2, float sc) noexcept {
-        constexpr float kInv4Pi = 0.0795774715459476678844F;
-        const float d = kInv4Pi * (s2 - s1);
-        const float ks = kInv4Pi * (s1 + s2);
-        const float kc = (2.0F * kInv4Pi) * sc;
-        c0r = ::fmaf(f.ty, ks, f.tx * kc);
-        c0i = ::fmaf(f.tx, ks, -(f.ty * kc));
-        c1r = f.ty * d;
-        c1i = f.tx * d;
-        half = f.half;
-        const Complex32 zero{0.0F, 0.0F};
-        const Complex32 t2 = complex_mul_add(Complex32{f.tx, f.ty}, Complex32{f.tx, f.ty}, zero);
-        Complex32 even{2.0F * kc, 2.0F * ks};
-        Complex32 odd{-2.0F * c1r, 2.0F * c1i};
-        m[0] = even;
-        TENUON_UNROLL
-        for (int k = 1; k < kTerms; k += 2) {
-            const float a = 1.0F / static_cast<float>(k + 2);
-            even = complex_mul_add(even, t2, zero);
-            m[k] = {a * odd.re, a * odd.im};
-            m[k + 1] = {a * even.re, a * even.im};
-            odd = complex_mul_add(odd, t2, zero);
-        }
-    }
-
-    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool near(
-        const SegmentFrameF32& f, float px, float py, float (&g)[2]) const noexcept {
-        SegmentLogF32 s;
-        const bool ok = eval_segment_log(f, px, py, s);
-        const float yr = ::fmaf(c1r, s.x, ::fmaf(-c1i, s.y, c0r));
-        const float yi = ::fmaf(c1r, s.y, ::fmaf(c1i, s.x, c0i));
-        g[0] = ::fmaf(s.j, yr, ::fmaf(s.i, yi, -2.0F * c1r));
-        g[1] = ::fmaf(s.i, yr, ::fmaf(-s.j, yi, 2.0F * c1i));
-        return ok;
-    }
-
-    /// Add the velocity to `sum`.
-    TENUON_HD TENUON_FORCEINLINE void far(
-        const SegmentFrameF32& f, float px, float py, float (&sum)[2]) const noexcept {
-        const Complex32 z = segment_offset(f, px, py);
-        const float r = half * reciprocal_seed_f32(::fmaf(z.re, z.re, z.im * z.im));
-        const Complex32 u{z.re * r, -(z.im * r)};
-        Complex32 a = m[kTerms - 1];
-        TENUON_UNROLL
-        for (int k = kTerms - 2; k >= 0; --k) {
-            a = complex_mul_add(a, u, m[k]);
-        }
-        sum[0] = ::fmaf(u.re, a.re, ::fmaf(-u.im, a.im, sum[0]));
-        sum[1] = ::fmaf(-u.re, a.im, ::fmaf(-u.im, a.re, sum[1]));
     }
 };
 
