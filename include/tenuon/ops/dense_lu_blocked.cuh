@@ -2,7 +2,7 @@
 #pragma once
 
 // Blocked LU factorization with partial pivoting and the triangular solves for one dense
-// system of small or medium size on the GPU.
+// system or a batch of dense systems of small or medium size on the GPU.
 //
 // Vendor libraries run many short kernels per block column, so a small system waits for
 // kernel launches and host synchronizations most of the time. Here one launch does one
@@ -14,6 +14,8 @@
 //     without a separate panel launch (look-ahead of one panel).
 // A last kernel applies the later interchanges to the columns on the left. The result has
 // the LAPACK format: L (unit diagonal) and U in place, and one-based row interchanges.
+// All systems of a batch use the same launches, so a batch needs few more launches than one
+// system.
 //
 // The panel factorization keeps the rows of the panel in registers. In each column, every
 // group of 32 threads writes its best pivot row to shared memory, and all threads read the
@@ -80,6 +82,15 @@ inline constexpr int kLuMoveInts = 3 * kLuPanel + 2;
     return static_cast<std::size_t>(n) + 1U +
            static_cast<std::size_t>((n + kLuPanel - 1) / kLuPanel) * static_cast<std::size_t>(kLuMoveInts);
 }
+
+/// Batch of systems with the same size. The distances are the numbers of values between two
+/// matrices, two sets of right-hand sides and two workspaces. A single system needs none.
+struct LuBatch {
+    int count = 1;
+    long long matrix = 0;
+    long long rhs = 0;
+    long long work = 0;
+};
 
 }  // namespace tenuon::ops::detail
 
@@ -192,7 +203,7 @@ __device__ TENUON_FORCEINLINE int lu_opaque(int v) noexcept {
     return v;
 }
 
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIPCC__)
 /// Value v of one lane of the wave.
 __device__ TENUON_FORCEINLINE int lu_read_lane(int v, int lane) noexcept {
     return __builtin_amdgcn_readlane(v, lane);
@@ -704,43 +715,52 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
 /// One step of the factorization, see the top of this file. k is the first column of the
 /// factored panel. A launch without moves_in only factors the next panel, and the first step
 /// (k = -kLuPanel) is such a launch. A launch with SLOTS = 0 only updates. The next panel has
-/// at most SLOTS * kLuThreads rows.
+/// at most SLOTS * kLuThreads rows. Block (s, b) works on block b of system s, so the panels of
+/// all systems start first.
 template <typename Real, int SLOTS>
 __global__ void __launch_bounds__(kLuThreads) lu_step_kernel(
-    Real* TENUON_RESTRICT a, long long ld, int n, int k, int* TENUON_RESTRICT ipiv,
-    const int* TENUON_RESTRICT moves_in, int* TENUON_RESTRICT moves_out, int* TENUON_RESTRICT info) {
+    Real* TENUON_RESTRICT matrices, long long ld, int n, int k, int* TENUON_RESTRICT ipiv,
+    const int* TENUON_RESTRICT moves_in, int* TENUON_RESTRICT moves_out, int* TENUON_RESTRICT info, LuBatch batch) {
     __shared__ LuPivotRows<Real> exchange[2];
     __shared__ int counts[2];
-    const int c0 = k + kLuPanel + static_cast<int>(blockIdx.x) * kLuPanel;
+    const long long system = blockIdx.x;
+    const long long work = system * batch.work;
+    Real* const a = matrices + system * batch.matrix;
+    const int c0 = k + kLuPanel + static_cast<int>(blockIdx.y) * kLuPanel;
     const int nc = min(kLuPanel, n - c0);
     if (k >= 0) {
         if (SLOTS == 0 || moves_in != nullptr) {
-            lu_update_columns<Real>(a, ld, n, k, c0, nc, moves_in);
+            lu_update_columns<Real>(a, ld, n, k, c0, nc, moves_in + work);
         }
     } else if (threadIdx.x == 0) {
-        *info = 0;
+        info[work] = 0;
     }
     if constexpr (SLOTS > 0) {
-        if (blockIdx.x == 0) {
+        if (blockIdx.y == 0) {
             __syncthreads();
-            lu_factor_panel<SLOTS, Real>(a, ld, n, c0, nc, ipiv, moves_out, info, exchange, counts);
+            lu_factor_panel<SLOTS, Real>(
+                a, ld, n, c0, nc, ipiv + system * n, moves_out + work, info + work, exchange, counts);
         }
     }
 }
 
-/// Block 0 writes the row permutation: row i of the permuted system is row perm[i]. It also
-/// copies the status code to info_out. Block b > 0 applies the interchanges of the panels
-/// b, b + 1, ... to the columns of panel b - 1.
+/// Block (s, 0) writes the row permutation of system s: row i of the permuted system is row
+/// perm[i]. It also copies the status code to info_out[s]. Block (s, b) with b > 0 applies the
+/// interchanges of the panels b, b + 1, ... to the columns of panel b - 1.
 template <typename Real>
 __global__ void __launch_bounds__(kLuThreads) lu_finish_kernel(
-    Real* TENUON_RESTRICT a, long long ld, int n, const int* TENUON_RESTRICT moves, int* TENUON_RESTRICT perm,
-    const int* TENUON_RESTRICT info, int* TENUON_RESTRICT info_out) {
+    Real* TENUON_RESTRICT matrices, long long ld, int n, const int* TENUON_RESTRICT all_moves,
+    int* TENUON_RESTRICT all_perm, const int* TENUON_RESTRICT info, int* TENUON_RESTRICT info_out, LuBatch batch) {
     constexpr int kValues = 6 * 8192 / static_cast<int>(sizeof(Real));
     __shared__ Real buffer[kValues];
     __shared__ int order[kLuMaxRows<Real>];
     __shared__ int moved;
+    const long long system = blockIdx.x;
+    Real* const a = matrices + system * batch.matrix;
+    const int* const moves = all_moves + system * batch.work;
+    int* const perm = all_perm + system * batch.work;
     const int t = static_cast<int>(threadIdx.x);
-    const int block = static_cast<int>(blockIdx.x);
+    const int block = static_cast<int>(blockIdx.y);
     const int first = block * kLuPanel;
     const int rows = n - first;
     const int panels = (n + kLuPanel - 1) / kLuPanel;
@@ -786,7 +806,7 @@ __global__ void __launch_bounds__(kLuThreads) lu_finish_kernel(
             perm[i] = order[i];
         }
         if (t == 0) {
-            *info_out = *info;
+            info_out[system] = info[system * batch.work];
         }
         return;
     }
@@ -813,13 +833,13 @@ __global__ void __launch_bounds__(kLuThreads) lu_finish_kernel(
     }
 }
 
-/// Solve L U x = y with the factors for one vector. x is in shared memory: it holds y at the
-/// start and the solution at the end. The first sweep solves with L. The second sweep solves
-/// with U and counts rows and columns from the end, so U is a lower triangle too and both
-/// sweeps run the same code. In one phase, group 0 completes the next kLuGroup rows, and the
-/// other groups subtract the columns that the phase before completed from the rows below
-/// them. The function starts and ends with a barrier.
-template <typename Real>
+/// Solve L U x = y, or U^T L^T x = y for TRANS = true, with the factors for one vector. x is in
+/// shared memory: it holds y at the start and the solution at the end. The first sweep solves
+/// with L or U^T. The second sweep solves with U or L^T and counts rows and columns from the
+/// end, so this matrix is a lower triangle too and both sweeps run the same code. In one phase,
+/// group 0 completes the next kLuGroup rows, and the other groups subtract the columns that the
+/// phase before completed from the rows below them. The function starts and ends with a barrier.
+template <bool TRANS, typename Real>
 __device__ TENUON_FORCEINLINE void lu_solve_sweeps(
     const Real* TENUON_RESTRICT a, long long ld, int n, Real* x) noexcept {
     using M = tenuon::core::Math<Real>;
@@ -831,6 +851,7 @@ __device__ TENUON_FORCEINLINE void lu_solve_sweeps(
     TENUON_NO_UNROLL
     for (int phase = 0; phase < 2 * ((n + kLuGroup - 1) / kLuGroup); ++phase) {
         const bool forward = phase < (n + kLuGroup - 1) / kLuGroup;
+        const bool with_pivot = forward == TRANS;  // U has the pivots, L has a unit diagonal
         const int k = (forward ? phase : (phase - (n + kLuGroup - 1) / kLuGroup)) * kLuGroup;
 
         // Group 0 reads the diagonal block. Thread i has row k + i, counted from the start
@@ -841,12 +862,15 @@ __device__ TENUON_FORCEINLINE void lu_solve_sweeps(
         Real l[kLuGroup];
         Real pivot = Real(1);
         if (diagonal) {
-            const Real* const block = a + static_cast<long long>(forward ? k : (n - k - size)) * ld;
+            const int corner = forward ? k : (n - k - size);
+            const Real* const block =
+                TRANS ? (a + corner + static_cast<long long>(own_row) * ld) : (a + static_cast<long long>(corner) * ld);
             const int lane = lu_opaque((t < size) ? t : -1);
             TENUON_UNROLL
             for (int q = 0; q < kLuGroup; ++q) {
                 const int column = forward ? min(q, size - 1) : (size - 1 - min(q, size - 1));
-                const Real v = *lu_at(block, lu_row_bytes<Real>(own_row) + static_cast<unsigned int>(column) * step);
+                const Real v = TRANS ? block[column]
+                                     : *lu_at(block, lu_row_bytes<Real>(own_row) + static_cast<unsigned int>(column) * step);
                 l[q] = (q < lane) ? v : Real(0);
                 pivot = (q == lane) ? v : pivot;
             }
@@ -864,10 +888,12 @@ __device__ TENUON_FORCEINLINE void lu_solve_sweeps(
             TENUON_NO_UNROLL
             for (int i = k + t; i < n; i += diagonal ? n : (kLuThreads - kLuGroup)) {
                 const int row = forward ? i : (n - 1 - i);
+                const Real* const values = a + done + static_cast<long long>(row) * ld;  // of the transposed row
                 Real c[kLuGroup];
                 TENUON_UNROLL
                 for (int q = 0; q < kLuGroup; ++q) {
-                    c[q] = *lu_at(block, lu_row_bytes<Real>(row) + static_cast<unsigned int>(q) * step);
+                    c[q] = TRANS ? values[q]
+                                 : *lu_at(block, lu_row_bytes<Real>(row) + static_cast<unsigned int>(q) * step);
                 }
                 // Two sums hide the latency of the fused operations.
                 Real even = x[row];
@@ -884,7 +910,7 @@ __device__ TENUON_FORCEINLINE void lu_solve_sweeps(
         // Complete the rows of the diagonal block.
         if (diagonal) {
             Real v[1] = {(t < size) ? x[own_row] : Real(0)};
-            if (!forward) {
+            if (with_pivot) {
                 if (!lu_regular(pivot)) {
                     // Scale the row, so the reciprocal of the pivot is a normal number.
                     lu_keep_branch();
@@ -912,19 +938,33 @@ __device__ TENUON_FORCEINLINE void lu_solve_sweeps(
     }
 }
 
-/// Solve A x = b with the factors for column blockIdx.x of B.
-template <typename Real>
+/// Read x[i] = b[perm[i]] for A x = b. The transposed system is U^T L^T P x = b, so the
+/// permutation belongs to the result.
+template <bool TRANS>
+__device__ TENUON_FORCEINLINE int lu_source_row(const int* perm, int i) noexcept {
+    return TRANS ? i : perm[i];
+}
+
+template <bool TRANS>
+__device__ TENUON_FORCEINLINE int lu_target_row(const int* perm, int i) noexcept {
+    return TRANS ? perm[i] : i;
+}
+
+/// Solve op(A) x = b with the factors. Block (s, c) works on column c of B of system s.
+template <bool TRANS, typename Real>
 __global__ void __launch_bounds__(kLuThreads) lu_solve_kernel(
-    const Real* TENUON_RESTRICT a, long long ld, int n, const int* TENUON_RESTRICT perm,
-    Real* TENUON_RESTRICT b, long long ldb) {
+    const Real* TENUON_RESTRICT matrices, long long ld, int n, const int* TENUON_RESTRICT all_perm,
+    Real* TENUON_RESTRICT b, long long ldb, LuBatch batch) {
     __shared__ Real x[kLuMaxRows<Real>];
-    Real* const rhs = b + static_cast<long long>(blockIdx.x) * ldb;
+    const long long system = blockIdx.x;
+    const int* const perm = all_perm + system * batch.work;
+    Real* const rhs = b + system * batch.rhs + static_cast<long long>(blockIdx.y) * ldb;
     for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
-        x[i] = rhs[perm[i]];
+        x[i] = rhs[lu_source_row<TRANS>(perm, i)];
     }
-    lu_solve_sweeps<Real>(a, ld, n, x);
+    lu_solve_sweeps<TRANS, Real>(matrices + system * batch.matrix, ld, n, x);
     for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
-        rhs[i] = x[i];
+        rhs[lu_target_row<TRANS>(perm, i)] = x[i];
     }
 }
 
@@ -935,54 +975,64 @@ __global__ void __launch_bounds__(kLuThreads) lu_solve_kernel(
 template <int SLOTS, typename Real>
 void lu_launch_step(
     Real* a, long long ld, int n, int k, int* ipiv, const int* moves_in, int* moves_out, int* info,
-    const tenuon::core::Stream& stream) {
+    const LuBatch& batch, const tenuon::core::Stream& stream) {
     const int rows = n - (k + kLuPanel);
     if constexpr (SLOTS < kLuMaxSlots<Real>) {
         if (rows > SLOTS * kLuThreads) {
-            lu_launch_step<2 * SLOTS>(a, ld, n, k, ipiv, moves_in, moves_out, info, stream);
+            lu_launch_step<2 * SLOTS>(a, ld, n, k, ipiv, moves_in, moves_out, info, batch, stream);
             return;
         }
     }
+    const auto systems = static_cast<unsigned int>(batch.count);
     int blocks = (k < 0) ? 1 : ((rows + kLuPanel - 1) / kLuPanel);
     if (SLOTS == 1 && std::is_same_v<Real, double> && k >= 0) {
-        lu_step_kernel<Real, 0><<<static_cast<unsigned int>(blocks), kLuThreads, 0, stream.native_handle()>>>(
-            a, ld, n, k, ipiv, moves_in, moves_out, info);
+        const dim3 grid(systems, static_cast<unsigned int>(blocks));
+        lu_step_kernel<Real, 0><<<grid, kLuThreads, 0, stream.native_handle()>>>(
+            a, ld, n, k, ipiv, moves_in, moves_out, info, batch);
         TENUON_GPU_CHECK(cudaGetLastError());
         blocks = 1;
         moves_in = nullptr;
     }
-    lu_step_kernel<Real, SLOTS><<<static_cast<unsigned int>(blocks), kLuThreads, 0, stream.native_handle()>>>(
-        a, ld, n, k, ipiv, moves_in, moves_out, info);
+    const dim3 grid(systems, static_cast<unsigned int>(blocks));
+    lu_step_kernel<Real, SLOTS><<<grid, kLuThreads, 0, stream.native_handle()>>>(
+        a, ld, n, k, ipiv, moves_in, moves_out, info, batch);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 /// Factor the n x n column-major matrix a in place (n <= kLuMaxRows<Real> and
 /// ld <= kLuMaxStride). ipiv has n entries and work has lu_workspace_ints(n) entries.
 /// info_out receives zero, or the one-based index of the first zero pivot. It can be pinned
-/// host memory. The call does not wait for the stream.
+/// host memory. The call does not wait for the stream. For a batch, ipiv and info_out have
+/// entries for all systems.
 template <typename Real>
 void lu_factorize_blocked(
-    Real* a, long long ld, int n, int* ipiv, int* work, int* info_out, const tenuon::core::Stream& stream) {
+    Real* a, long long ld, int n, int* ipiv, int* work, int* info_out, const tenuon::core::Stream& stream,
+    const LuBatch& batch = {}) {
     int* const perm = work;
     int* const info = work + n;
     int* const moves = info + 1;
     for (int k = -kLuPanel; k + kLuPanel < n; k += kLuPanel) {
         int* const next = moves + (k / kLuPanel + 1) * kLuMoveInts;
-        lu_launch_step<1>(a, ld, n, k, ipiv, (k < 0) ? next : (next - kLuMoveInts), next, info, stream);
+        lu_launch_step<1>(a, ld, n, k, ipiv, (k < 0) ? next : (next - kLuMoveInts), next, info, batch, stream);
     }
     const int panels = (n + kLuPanel - 1) / kLuPanel;
-    lu_finish_kernel<Real><<<static_cast<unsigned int>(panels), kLuThreads, 0, stream.native_handle()>>>(
-        a, ld, n, moves, perm, info, info_out);
+    const dim3 grid(static_cast<unsigned int>(batch.count), static_cast<unsigned int>(panels));
+    lu_finish_kernel<Real><<<grid, kLuThreads, 0, stream.native_handle()>>>(
+        a, ld, n, moves, perm, info, info_out, batch);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
-/// Solve A X = B in place with the factors and the workspace of lu_factorize_blocked.
+/// Solve op(A) X = B in place with the factors and the workspace of lu_factorize_blocked.
 template <typename Real>
 void lu_solve_blocked(
-    const Real* a, long long ld, int n, const int* work, Real* b, long long ldb, int nrhs,
-    const tenuon::core::Stream& stream) {
-    lu_solve_kernel<Real><<<static_cast<unsigned int>(nrhs), kLuThreads, 0, stream.native_handle()>>>(
-        a, ld, n, work, b, ldb);
+    const Real* a, long long ld, int n, const int* work, Real* b, long long ldb, int nrhs, bool trans,
+    const tenuon::core::Stream& stream, const LuBatch& batch = {}) {
+    const dim3 grid(static_cast<unsigned int>(batch.count), static_cast<unsigned int>(nrhs));
+    if (trans) {
+        lu_solve_kernel<true, Real><<<grid, kLuThreads, 0, stream.native_handle()>>>(a, ld, n, work, b, ldb, batch);
+    } else {
+        lu_solve_kernel<false, Real><<<grid, kLuThreads, 0, stream.native_handle()>>>(a, ld, n, work, b, ldb, batch);
+    }
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 

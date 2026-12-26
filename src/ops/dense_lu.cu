@@ -1051,9 +1051,9 @@ template <typename Real>
 void solve_factored(
     rocblas_handle& handle, Real* a, Index ld, Index n, const DeviceBuffer<rocblas_int>& ipiv,
     const DeviceBuffer<std::uint8_t>& work, Real* b, Index ldb, Index nrhs, bool trans, const Stream& stream) {
-    if (uses_blocked_kernels<Real>(n, ld) && !trans) {
+    if (uses_blocked_kernels<Real>(n, ld)) {
         detail::lu_solve_blocked<Real>(
-            a, ld, n, reinterpret_cast<const int*>(work.data()), b, ldb, nrhs, stream);
+            a, ld, n, reinterpret_cast<const int*>(work.data()), b, ldb, nrhs, trans, stream);
         return;
     }
     const rocblas_handle h = library_handle(handle, stream);
@@ -1329,7 +1329,7 @@ void DenseLU<Real>::solve_mixed(
         const Index ld = copy_stride<float>(n);
         const cudaStream_t s = stream.native_handle();
         const auto columns = static_cast<unsigned int>(nrhs);
-        const bool blocked = uses_blocked_kernels<float>(n, ld) && !trans;
+        const bool blocked = uses_blocked_kernels<float>(n, ld);
         const auto* const perm = reinterpret_cast<const int*>(dev_workspace_.data());
         const bool with_norm = !norm_known_[trans ? 1 : 0];
         const double scale = std::sqrt(static_cast<double>(n)) * std::numeric_limits<double>::epsilon();
@@ -1337,14 +1337,24 @@ void DenseLU<Real>::solve_mixed(
         // x = op(LU32) \ float(b) or x += op(LU32) \ float(r).
         const auto solve_step = [&](bool first) {
             if (blocked && first) {
-                detail::lu_refine_start_kernel<float><<<columns, detail::kLuThreads, 0, s>>>(
-                    n, low_.data(), ld, perm, rhs.ptr, rhs.ld, saved, state, with_norm);
+                if (trans) {
+                    detail::lu_refine_start_kernel<true, float><<<columns, detail::kLuThreads, 0, s>>>(
+                        n, low_.data(), ld, perm, rhs.ptr, rhs.ld, saved, state, with_norm);
+                } else {
+                    detail::lu_refine_start_kernel<false, float><<<columns, detail::kLuThreads, 0, s>>>(
+                        n, low_.data(), ld, perm, rhs.ptr, rhs.ld, saved, state, with_norm);
+                }
                 TENUON_GPU_CHECK(cudaGetLastError());
                 return;
             }
             if (blocked) {
-                detail::lu_refine_correct_kernel<float><<<columns, detail::kLuThreads, 0, s>>>(
-                    n, low_.data(), ld, perm, low, rhs.ptr, rhs.ld, state);
+                if (trans) {
+                    detail::lu_refine_correct_kernel<true, float><<<columns, detail::kLuThreads, 0, s>>>(
+                        n, low_.data(), ld, perm, low, rhs.ptr, rhs.ld, state);
+                } else {
+                    detail::lu_refine_correct_kernel<false, float><<<columns, detail::kLuThreads, 0, s>>>(
+                        n, low_.data(), ld, perm, low, rhs.ptr, rhs.ld, state);
+                }
                 TENUON_GPU_CHECK(cudaGetLastError());
                 return;
             }
@@ -1450,6 +1460,23 @@ void dense_lu_batch_solve(
         throw std::invalid_argument("dense_lu_batch_solve received a null device pointer");
     }
 
+    detail::LuBatch layout;
+    layout.count = static_cast<int>(batch);
+    layout.matrix = static_cast<long long>(n) * n;
+    layout.rhs = static_cast<long long>(n) * nrhs;
+    const auto pivots = static_cast<std::size_t>(batch) * static_cast<std::size_t>(n);
+    if (uses_blocked_kernels<Real>(n, n)) {
+        const std::size_t ints = detail::lu_workspace_ints(n);
+        layout.work = static_cast<long long>(ints);
+        DeviceBuffer<int> work(static_cast<std::size_t>(batch) * ints + pivots, stream, Backend::Rocm);
+        int* const ipiv = work.data() + static_cast<std::size_t>(batch) * ints;
+        detail::lu_factorize_blocked<Real>(matrices, n, n, ipiv, work.data(), dev_info_out, stream, layout);
+        detail::lu_solve_blocked<Real>(matrices, n, n, work.data(), rhs, n, nrhs, trans, stream, layout);
+        work.clear_and_free(stream);
+        return;
+    }
+
+    // Large systems use the batched library functions.
     struct BatchHandle {
         rocblas_handle handle = nullptr;
         ~BatchHandle() noexcept {
@@ -1460,22 +1487,26 @@ void dense_lu_batch_solve(
     } context;
     const rocblas_handle h = library_handle(context.handle, stream);
     const rocblas_operation op = trans ? rocblas_operation_transpose : rocblas_operation_none;
-    const std::size_t mat_stride = static_cast<std::size_t>(n) * static_cast<std::size_t>(n);
-    const std::size_t rhs_stride = static_cast<std::size_t>(n) * static_cast<std::size_t>(nrhs);
-    DeviceBuffer<rocblas_int> ipiv(static_cast<std::size_t>(n), stream, Backend::Rocm);
-
-    for (Index k = 0; k < batch; ++k) {
-        Real* a_k = matrices + static_cast<std::size_t>(k) * mat_stride;
-        Real* b_k = rhs + static_cast<std::size_t>(k) * rhs_stride;
-        if constexpr (std::is_same_v<Real, float>) {
-            check_rocblas(rocsolver_sgetrf(h, n, n, a_k, n, ipiv.data(), dev_info_out + k), "rocsolver_sgetrf");
-            check_rocblas(rocsolver_sgetrs(h, op, n, nrhs, a_k, n, ipiv.data(), b_k, n), "rocsolver_sgetrs");
-        } else {
-            check_rocblas(rocsolver_dgetrf(h, n, n, a_k, n, ipiv.data(), dev_info_out + k), "rocsolver_dgetrf");
-            check_rocblas(rocsolver_dgetrs(h, op, n, nrhs, a_k, n, ipiv.data(), b_k, n), "rocsolver_dgetrs");
-        }
+    DeviceBuffer<rocblas_int> ipiv(pivots, stream, Backend::Rocm);
+    if constexpr (std::is_same_v<Real, float>) {
+        check_rocblas(
+            rocsolver_sgetrf_strided_batched(
+                h, n, n, matrices, n, layout.matrix, ipiv.data(), n, dev_info_out, layout.count),
+            "rocsolver_sgetrf_strided_batched");
+        check_rocblas(
+            rocsolver_sgetrs_strided_batched(
+                h, op, n, nrhs, matrices, n, layout.matrix, ipiv.data(), n, rhs, n, layout.rhs, layout.count),
+            "rocsolver_sgetrs_strided_batched");
+    } else {
+        check_rocblas(
+            rocsolver_dgetrf_strided_batched(
+                h, n, n, matrices, n, layout.matrix, ipiv.data(), n, dev_info_out, layout.count),
+            "rocsolver_dgetrf_strided_batched");
+        check_rocblas(
+            rocsolver_dgetrs_strided_batched(
+                h, op, n, nrhs, matrices, n, layout.matrix, ipiv.data(), n, rhs, n, layout.rhs, layout.count),
+            "rocsolver_dgetrs_strided_batched");
     }
-
     ipiv.clear_and_free(stream);
 }
 

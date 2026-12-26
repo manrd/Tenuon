@@ -117,9 +117,9 @@ __global__ void __launch_bounds__(kLuThreads) lu_refine_add_kernel(
     }
 }
 
-/// First step with the factors of lu_factorize_blocked: saved = b, b = A \ float(b) for column
-/// blockIdx.x of B, clear the state.
-template <typename Low>
+/// First step with the factors of lu_factorize_blocked: saved = b, b = op(A) \ float(b) for
+/// column blockIdx.x of B, clear the state.
+template <bool TRANS, typename Low>
 __global__ void __launch_bounds__(kLuThreads) lu_refine_start_kernel(
     int n, const Low* TENUON_RESTRICT lu, long long ldl, const int* TENUON_RESTRICT perm,
     double* TENUON_RESTRICT b, long long ldb, double* TENUON_RESTRICT saved, LuRefineWord* TENUON_RESTRICT state,
@@ -129,19 +129,19 @@ __global__ void __launch_bounds__(kLuThreads) lu_refine_start_kernel(
     double* const rhs = b + c * ldb;
     for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
         saved[i + static_cast<long long>(c) * n] = rhs[i];
-        x[i] = static_cast<Low>(rhs[perm[i]]);
+        x[i] = static_cast<Low>(rhs[lu_source_row<TRANS>(perm, i)]);
     }
     if (threadIdx.x == 0) {
-        lu_refine_clear(state, c, clear_norm, false);
+        lu_refine_clear(state, c, clear_norm, TRANS);
     }
-    lu_solve_sweeps<Low>(lu, ldl, n, x);
+    lu_solve_sweeps<TRANS, Low>(lu, ldl, n, x);
     for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
-        rhs[i] = static_cast<double>(x[i]);
+        rhs[lu_target_row<TRANS>(perm, i)] = static_cast<double>(x[i]);
     }
 }
 
-/// Correction with the factors of lu_factorize_blocked: x += A \ r for column blockIdx.x.
-template <typename Low>
+/// Correction with the factors of lu_factorize_blocked: x += op(A) \ r for column blockIdx.x.
+template <bool TRANS, typename Low>
 __global__ void __launch_bounds__(kLuThreads) lu_refine_correct_kernel(
     int n, const Low* TENUON_RESTRICT lu, long long ldl, const int* TENUON_RESTRICT perm,
     const Low* TENUON_RESTRICT r, double* TENUON_RESTRICT x, long long ldx,
@@ -154,11 +154,11 @@ __global__ void __launch_bounds__(kLuThreads) lu_refine_correct_kernel(
     const Low* const rc = r + static_cast<long long>(c) * n;
     double* const xc = x + c * ldx;
     for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
-        d[i] = rc[perm[i]];
+        d[i] = rc[lu_source_row<TRANS>(perm, i)];
     }
-    lu_solve_sweeps<Low>(lu, ldl, n, d);
+    lu_solve_sweeps<TRANS, Low>(lu, ldl, n, d);
     for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
-        xc[i] += static_cast<double>(d[i]);
+        xc[lu_target_row<TRANS>(perm, i)] += static_cast<double>(d[i]);
     }
 }
 

@@ -266,6 +266,75 @@ void test_solve_sizes(const char* name) {
               << ", worst backward error " << worst << " eps\n";
 }
 
+/// Batches of systems, also with a singular system between the others. The status codes and the
+/// solutions of the other systems must not change.
+template <typename Real>
+void test_batch(const char* name) {
+    const Stream st(tenuon::test::gpu_backend());
+    constexpr int kMax = tenuon::ops::detail::kLuMaxRows<Real>;
+    struct Shape {
+        int batch;
+        int n;
+        int nrhs;
+    };
+    const Shape shapes[] = {{1, 1, 1},   {5, 1, 2},   {300, 7, 1}, {64, 16, 3},  {1, 33, 40},
+                            {17, 48, 6}, {8, 257, 6}, {3, 640, 2}, {2, kMax, 1}, {3, kMax + 1, 2}};
+    double worst = 0.0;
+    for (const Shape& shape : shapes) {
+        for (const bool trans : {false, true}) {
+            const int n = shape.n;
+            const int singular = (shape.batch > 2 && n > 1) ? (shape.batch / 2) : -1;
+            const int column = n / 3;
+            std::vector<HostMatrix<Real>> a;
+            std::vector<HostMatrix<Real>> b;
+            HostMatrix<Real> all_a(n, n * shape.batch, 0);
+            HostMatrix<Real> all_b(n, shape.nrhs * shape.batch, 0);
+            for (int k = 0; k < shape.batch; ++k) {
+                const auto seed = static_cast<unsigned int>(100 * n + k);
+                a.push_back(make_matrix<Real>(n, 0, (k % 2 == 0) ? Kind::Random : Kind::Reversed, seed));
+                b.push_back(make_rhs<Real>(n, shape.nrhs, 0, seed + 1U));
+                if (k == singular) {
+                    for (int i = 0; i < n; ++i) {
+                        a.back().at(i, column) = Real(0);
+                    }
+                }
+                std::copy(a.back().v.begin(), a.back().v.end(),
+                          all_a.v.begin() + static_cast<std::ptrdiff_t>(k) * n * n);
+                std::copy(b.back().v.begin(), b.back().v.end(),
+                          all_b.v.begin() + static_cast<std::ptrdiff_t>(k) * n * shape.nrhs);
+            }
+            GpuMatrix<Real> ga(all_a, st);
+            GpuMatrix<Real> gb(all_b, st);
+            DeviceBuffer<int> info(static_cast<std::size_t>(shape.batch), st, tenuon::test::gpu_backend());
+            tenuon::ops::dense_lu_batch_solve<Real>(
+                shape.batch, n, shape.nrhs, ga.buffer.data(), gb.buffer.data(), info.data(), st, trans);
+            gb.to_host(all_b, st);
+            std::vector<int> h_info(static_cast<std::size_t>(shape.batch), -1);
+            info.copy_to_host(h_info.data(), h_info.size(), st);
+            st.synchronize();
+            for (int k = 0; k < shape.batch; ++k) {
+                const auto item = static_cast<std::size_t>(k);
+                if (k == singular) {
+                    TENUON_TEST_CHECK(h_info[item] == column + 1);
+                    continue;
+                }
+                TENUON_TEST_CHECK(h_info[item] == 0);
+                HostMatrix<Real> x = b[item];
+                const auto first = all_b.v.begin() + static_cast<std::ptrdiff_t>(k) * n * shape.nrhs;
+                std::copy(first, first + static_cast<std::ptrdiff_t>(n) * shape.nrhs, x.v.begin());
+                const double error = backward_error(a[item], x, b[item], trans);
+                if (!(error <= 4.0 * std::sqrt(static_cast<double>(n)) + 4.0)) {
+                    std::cerr << "batch " << shape.batch << ", n = " << n << ", system " << k << ", trans " << trans
+                              << ": backward error " << error << " eps\n";
+                    TENUON_TEST_CHECK(false);
+                }
+                worst = std::max(worst, error);
+            }
+        }
+    }
+    std::cout << "  " << name << ": worst backward error " << worst << " eps\n";
+}
+
 /// Pivots near the limits of the number range. The scale of the matrix and of the
 /// right-hand side does not change the solution, so the check uses the values before the
 /// scale. Subnormal numbers have a fixed spacing, which limits the accuracy. The large
@@ -602,6 +671,8 @@ int main() {
 #endif
         test_solve_sizes<double>("float64 solve");
         test_solve_sizes<float>("float32 solve");
+        test_batch<double>("float64 batches");
+        test_batch<float>("float32 batches");
         test_pivot_range<double>("float64 pivots near the range limits");
         test_pivot_range<float>("float32 pivots near the range limits");
         test_singular<double>();
