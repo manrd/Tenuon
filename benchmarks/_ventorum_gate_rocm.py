@@ -51,7 +51,7 @@ RAMP_CALLS = (3, 10)  # smallest and largest number of the untimed calls, one fo
 LONG_S = 0.100  # a call of this duration needs no untimed call before it
 SLOW_FACTOR = 2.5  # ratio of two times that no noise can change
 SLOW_MS = 5.0  # a competitor with a shorter call always gets all rounds
-SLOW_S = 1.0  # total time of the steady rounds of a competitor that is not a contender
+SLOW_S = 0.5  # total time of the steady rounds of a competitor that is not a contender
 SLOW_ROUNDS = 3  # smallest number of these rounds
 ROW_TIMEOUT_S = 600.0
 RESERVE_LIMIT = 3 << 30  # larger PyTorch caches go back to the device between competitors
@@ -1288,7 +1288,7 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
         f"Tenuon and all contenders get all rounds. A competitor with a warm time above {SLOW_MS:.0f} ms is not a"
         f" contender when it is more than {SLOW_FACTOR} times slower than the best competitor, or when the best"
         f" competitor is more than {SLOW_FACTOR} times slower than Tenuon. It gets the rounds that fit in"
-        f" {SLOW_S:.0f} s, and at least {SLOW_ROUNDS} rounds.",
+        f" {SLOW_S:g} s, and at least {SLOW_ROUNDS} rounds.",
         f"The CPU kernels of the consumer use {count['consumer']} threads ({choice}). The Tenuon CPU backend uses"
         f" {count['tenuon_cpu']} threads (its default). An OpenMP kernel that uses all cores can wait for a delayed"
         " thread. Then a smaller thread count is faster. The option `--consumer-threads` measures this.",

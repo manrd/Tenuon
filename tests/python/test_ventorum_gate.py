@@ -156,7 +156,7 @@ def test_spread_is_relative_to_the_median():
     ({"tenuon": 10.0, "near": 9.0, "far": 22.0}, {"tenuon": 15, "near": 15, "far": 15}),
     ({"tenuon": 10.0, "near": 9.0, "far": 500.0}, {"tenuon": 15, "near": 15, "far": 3}),
     ({"tenuon": 28.0, "a": 1400.0, "b": 2500.0}, {"tenuon": 15, "a": 3, "b": 3}),
-    ({"tenuon": 28.0, "a": 100.0}, {"tenuon": 15, "a": 10}),
+    ({"tenuon": 28.0, "a": 100.0}, {"tenuon": 15, "a": 5}),
     ({"tenuon": 0.1, "a": 4.0, "b": 0.2}, {"tenuon": 15, "a": 15, "b": 15}),
     ({"tenuon": 5000.0}, {"tenuon": 15}),
 ])
