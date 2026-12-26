@@ -1,6 +1,7 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 // Regression tests for the stream-ordered GPU caching pool (tenuon/core/gpu_pool.hpp).
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -153,6 +154,24 @@ void test_pool_reuse_and_stream_order() {
     const GpuPoolStats st5 = gpu_pool_stats();
     TENUON_TEST_CHECK(st5.cached_bytes == st4.cached_bytes);
     TENUON_TEST_CHECK(st5.live_bytes + (1U << 20U) == st4.live_bytes);
+
+    // 6. A small request uses an idle block of another small size, but not a large block.
+    s1.synchronize();
+    gpu_pool_trim();
+    void* f = detail::gpu_allocate(std::size_t{100000}, s1.native_handle());
+    detail::gpu_free(f, s1.native_handle());
+    const GpuPoolStats st6 = gpu_pool_stats();
+    void* g = detail::gpu_allocate(512U, s1.native_handle());
+    TENUON_TEST_CHECK(g == f);
+    TENUON_TEST_CHECK(gpu_pool_stats().driver_allocations == st6.driver_allocations);
+    void* h = detail::gpu_allocate(std::size_t{8} << 20U, s1.native_handle());
+    detail::gpu_free(h, s1.native_handle());
+    void* k = detail::gpu_allocate(512U, s1.native_handle());
+    TENUON_TEST_CHECK(k != h);
+    detail::gpu_free(g, s1.native_handle());
+    detail::gpu_free(k, s1.native_handle());
+    s1.synchronize();
+    TENUON_TEST_CHECK(gpu_pool_stats().live_bytes == st5.live_bytes);
 
     gpu_pool_trim();
 }

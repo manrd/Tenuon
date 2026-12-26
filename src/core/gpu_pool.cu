@@ -66,9 +66,11 @@ std::string gpu_allocator_name() {
 
 namespace {
 
-// Size classes: 512-byte steps up to 1 MiB, then 2 MiB steps. A cached block serves a
-// request when it is at least as large and not more than twice as large (or exactly
-// the size class below 1 MiB), which bounds the waste of large blocks.
+// Size classes: 512-byte steps up to 1 MiB, then 2 MiB steps. The smallest cached block that
+// is large enough serves a request, when it is not larger than twice the size class or 2 MiB.
+// This limit bounds the unused memory of a block. A small request can use an idle block of
+// another size, because the driver is slow: with ROCm 7.2 under WSL2 the first allocation of
+// a process and each allocation of 2 MiB or more need about 0.5 ms.
 constexpr std::size_t kSmallStep = 512U;
 constexpr std::size_t kSmallLimit = std::size_t{1} << 20U;
 constexpr std::size_t kLargeStep = std::size_t{2} << 20U;
@@ -101,7 +103,7 @@ public:
         const std::size_t cls = size_class(bytes);
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const std::size_t limit = (cls <= kSmallLimit) ? cls : 2U * cls;
+            const std::size_t limit = (2U * cls > kLargeStep) ? 2U * cls : kLargeStep;
             for (auto it = free_.lower_bound(cls); it != free_.end() && it->first <= limit; ++it) {
                 CachedBlock& blk = it->second;
                 bool ready = (blk.stream == stream);
