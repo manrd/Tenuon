@@ -18,7 +18,12 @@
 // A leg with a coincident node, or with a distance or a core radius outside the range of the
 // compact forms, uses eval_seg_scully_vjp or eval_ray_scully_vjp in a second pass over the
 // target group. The order of all additions is fixed, so the results are repeatable.
+//
+// vjp_finish_kernel adds the partial sums with one lane for each output value. Small problems
+// have many target slices, so one lane for all components of a source took most of the time.
 
+#include <algorithm>
+#include <cstdint>
 #include <type_traits>
 
 #include "tenuon/ops/biot_savart_fixed.cuh"
@@ -368,7 +373,7 @@ template <typename Real, PathKind KIND>
     };
     PairSums<Real> rest = PairSums<Real>::zero();
     PairSums<Real> side = PairSums<Real>::zero();
-    PairSums<Real>& near = kChain ? side : rest;
+    PairSums<Real>& inner = kChain ? side : rest;
     V3 g_pos = V3::zero();
     const auto add_leg = [&](unsigned int leg, unsigned int nodes, const Node& n0, const Node& n1, typename VjpSource<Real, KIND>::Length length,
                              const V3& adjoint, Adjoint& g0, Adjoint& g1, PairSums<Real>& sums, int cell) {
@@ -396,7 +401,7 @@ template <typename Real, PathKind KIND>
     if constexpr (kNodes) {
         const Node n_ak = target_node(next_position(p, kChain ? g_pos.x : g_prev.s), s.ak, Bit::AK, off);
         Adjoint g_ak = Adjoint::zero();
-        add_leg(Leg::KA, Bit::AE | Bit::AK, prev, n_ak, Source::KA, u_side, g_prev, g_ak, near, Cell::L_KA);
+        add_leg(Leg::KA, Bit::AE | Bit::AK, prev, n_ak, Source::KA, u_side, g_prev, g_ak, inner, Cell::L_KA);
         close_node(prev, g_prev, acc, c_prev, g_pos);
         prev = n_ak;
         g_prev = g_ak;
@@ -405,7 +410,7 @@ template <typename Real, PathKind KIND>
     {
         const Node n_a = target_node(next_position(p, kNodes ? g_pos.x : g_prev.s), s.a, Bit::A, off);
         Adjoint g_a = Adjoint::zero();
-        add_leg(Leg::A, Bit::AK | Bit::A, prev, n_a, Source::A, u_side, g_prev, g_a, near, Cell::L_A);
+        add_leg(Leg::A, Bit::AK | Bit::A, prev, n_a, Source::A, u_side, g_prev, g_a, inner, Cell::L_A);
         close_node(prev, g_prev, acc, c_prev, g_pos);
         const Node n_b = target_node(next_position(p, g_pos.x), s.b, Bit::B, off);
         Adjoint g_b = Adjoint::zero();
@@ -413,13 +418,13 @@ template <typename Real, PathKind KIND>
         close_node(n_a, g_a, acc, Cell::A, g_pos);
         prev = target_node(next_position(p, g_pos.x), kNodes ? s.bk : s.bt, Bit::BK, off);
         g_prev = Adjoint::zero();
-        add_leg(Leg::B, Bit::B | Bit::BK, n_b, prev, Source::B, u_side, g_b, g_prev, near, Cell::L_B);
+        add_leg(Leg::B, Bit::B | Bit::BK, n_b, prev, Source::B, u_side, g_b, g_prev, inner, Cell::L_B);
         close_node(n_b, g_b, acc, Cell::B, g_pos);
     }
     if constexpr (kNodes) {
         const Node n_be = target_node(next_position(p, g_pos.x), s.far_b(), Bit::BE, off);
         Adjoint g_be = Adjoint::zero();
-        add_leg(Leg::KB, Bit::BK | Bit::BE, prev, n_be, Source::KB, u_side, g_prev, g_be, near, Cell::L_KB);
+        add_leg(Leg::KB, Bit::BK | Bit::BE, prev, n_be, Source::KB, u_side, g_prev, g_be, inner, Cell::L_KB);
         close_node(prev, g_prev, acc, Cell::BK, g_pos);
         prev = n_be;
         g_prev = g_be;
@@ -683,6 +688,160 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
         }
     }
 #endif
+}
+
+/// Sum of n numbers with a fixed distance in memory, in ascending order. The loads of eight
+/// numbers overlap.
+template <typename Real>
+__device__ TENUON_FORCEINLINE Real strided_sum(const Real* first, std::size_t distance, tenuon::core::Index n) noexcept {
+    constexpr int kAhead = 8;
+    Real total = Real(0);
+    #pragma unroll 1
+    for (tenuon::core::Index b = 0; b < n; b += kAhead) {
+        Real v[kAhead];
+        TENUON_UNROLL
+        for (int k = 0; k < kAhead; ++k) {
+            v[k] = first[static_cast<std::size_t>(b + k < n ? b + k : n - 1) * distance];
+        }
+        TENUON_UNROLL
+        for (int k = 0; k < kAhead; ++k) {
+            total += (b + k < n) ? v[k] : Real(0);
+        }
+    }
+    return total;
+}
+
+/// Arguments of vjp_finish_kernel.
+template <typename Real>
+struct VjpFinishArgs {
+    tenuon::core::Index nt;
+    tenuon::core::Index ns;
+    tenuon::core::Index n_tiles;
+    tenuon::core::Index n_slices;
+    /// Gradient components of a source in use: 17, 23 (leg nodes) or 29 (leg chains).
+    std::uint32_t columns;
+    const Real* tgt_part;
+    const Real* src_part;
+    /// Output arrays: target, vector and core of the targets; the five vectors, the core and
+    /// the weight of the sources; the two leg nodes and the two chain ends.
+    Real* out[14];
+};
+
+/// Final sums of the path gradient. Each lane adds the partial sums of one output value.
+template <typename Real>
+__global__ void vjp_finish_kernel([[maybe_unused]] VjpFinishArgs<Real> by_value) {
+#if TENUON_FIXED_POINT_F64
+    constexpr std::uint32_t kTarget = 7U;
+    constexpr std::uint32_t kSource = 29U;
+    const VjpFinishArgs<Real>& args = tenuon::core::kernel_argument_block(by_value);
+    std::uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
+    const std::uint32_t split = static_cast<std::uint32_t>(args.nt) * kTarget;
+    const bool target = e < split;
+    e -= target ? 0U : split;
+    const std::uint32_t columns = target ? kTarget : args.columns;
+    const std::uint32_t row = e / columns;
+    const std::uint32_t c = e - row * columns;
+    const std::uint32_t rows = static_cast<std::uint32_t>(target ? args.nt : args.ns);
+    if (row >= rows) {
+        return;
+    }
+    // Array and component of the column.
+    std::uint32_t array = 0U;
+    std::uint32_t k = 0U;
+    std::uint32_t width = 3U;
+    if (target) {
+        array = c / 3U;
+        k = c % 3U;
+        width = (c == 6U) ? 1U : 3U;
+    } else if (c == 15U || c == 16U) {
+        array = c - 7U;
+        width = 1U;
+    } else {
+        const std::uint32_t v = (c < 15U) ? c : c - 2U;
+        array = v / 3U + ((c < 15U) ? 3U : 5U);
+        k = v % 3U;
+    }
+    const std::uint32_t stride = target ? kTarget : kSource;
+    const Real total = strided_sum((target ? args.tgt_part : args.src_part) + static_cast<std::size_t>(row) * stride + c,
+                                   static_cast<std::size_t>(rows) * stride, target ? args.n_tiles : args.n_slices);
+    Real* const out = args.out[array];
+    if (out != nullptr) {
+        out[static_cast<std::size_t>(row) * width + k] = total;
+    }
+#endif
+}
+
+/// Slices of the targets for a gradient kernel.
+struct VjpSlices {
+    std::int64_t size;
+    std::int64_t count;
+};
+
+/// Slices that end first when n_units compute units share the n_tiles * count equal blocks.
+/// setup is the time of an empty block and finish the time of one more partial sum. The unit
+/// of both is the time of one target. The number of blocks stays below eight for each unit, so
+/// the memory for the partial sums does not grow with the number of pairs.
+[[nodiscard]] inline VjpSlices balanced_slices(
+    std::int64_t nt, std::int64_t n_tiles, std::int64_t n_units, double setup, double finish) noexcept {
+    const std::int64_t most = std::clamp<std::int64_t>(8 * n_units / n_tiles, 1, std::min<std::int64_t>(nt, 65535));
+    VjpSlices best{nt, 1};
+    double best_time = 0.0;
+    for (std::int64_t n = 1; n <= most; ++n) {
+        const std::int64_t size = (nt + n - 1) / n;
+        const std::int64_t count = (nt + size - 1) / size;
+        const std::int64_t rounds = (n_tiles * count + n_units - 1) / n_units;
+        const double time = static_cast<double>(rounds) * (static_cast<double>(size) + setup) +
+                            static_cast<double>(count) * finish;
+        if (n == 1 || time < best_time) {
+            best = {size, count};
+            best_time = time;
+        }
+    }
+    return best;
+}
+
+/// Launch of the path gradient on an RDNA GPU.
+template <typename Real>
+void launch_vjp_compact(
+    const MaskedTargetView<Real>& targets,
+    const MaskedPolylineView<Real>& sources,
+    const Real* adj_matrix,
+    tenuon::core::Index n_cols,
+    bool has_adj_matrix,
+    const PolylineVjpOut<Real>& out,
+    const tenuon::core::Stream& stream) {
+    const auto cs = stream.native_handle();
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index ns = sources.size;
+    const std::int64_t n_tiles = (static_cast<std::int64_t>(ns) + kVjpBlock - 1) / kVjpBlock;
+    constexpr bool kDouble = sizeof(Real) == sizeof(double);
+    const VjpSlices slices = balanced_slices(nt, n_tiles, tenuon::core::current_device_sm_count(),
+                                             kDouble ? 0.5 : 8.0, kDouble ? 0.02 : 0.2);
+    tenuon::core::ScratchArena arena(stream.backend());
+    auto tgt_part = arena.allocate<Real>(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(nt) * 7U, stream);
+    auto src_part = arena.allocate<Real>(static_cast<std::size_t>(slices.count) * static_cast<std::size_t>(ns) * 29U, stream);
+    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(slices.count));
+    const TiledVjpArgs<Real> args{targets, sources, adj_matrix, n_cols, has_adj_matrix,
+                                  static_cast<tenuon::core::Index>(slices.size), tgt_part.data(), src_part.data()};
+    const bool nodes = sources.has_nodes();
+    const bool chain = sources.has_chain();
+    if (chain) {
+        vjp_compact_kernel<Real, PathKind::Chain><<<grid, kVjpBlock, 0, cs>>>(args);
+    } else if (nodes) {
+        vjp_compact_kernel<Real, PathKind::Nodes><<<grid, kVjpBlock, 0, cs>>>(args);
+    } else {
+        vjp_compact_kernel<Real, PathKind::Plain><<<grid, kVjpBlock, 0, cs>>>(args);
+    }
+    TENUON_GPU_CHECK(cudaGetLastError());
+    const std::uint32_t columns = chain ? 29U : (nodes ? 23U : 17U);
+    const VjpFinishArgs<Real> finish{
+        nt, ns, static_cast<tenuon::core::Index>(n_tiles), static_cast<tenuon::core::Index>(slices.count), columns,
+        tgt_part.data(), src_part.data(),
+        {out.g_targets, out.g_vec, out.g_target_rc2, out.g_seg_a, out.g_seg_b, out.g_end_a, out.g_end_b, out.g_ray_dir,
+         out.g_src_rc2, out.g_weight, out.g_node_a, out.g_node_b, out.g_chain_end_a, out.g_chain_end_b}};
+    const std::int64_t values = 7 * static_cast<std::int64_t>(nt) + static_cast<std::int64_t>(columns) * ns;
+    vjp_finish_kernel<Real><<<static_cast<int>((values + 127) / 128), 128, 0, cs>>>(finish);
+    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 }  // namespace tenuon::ops::detail

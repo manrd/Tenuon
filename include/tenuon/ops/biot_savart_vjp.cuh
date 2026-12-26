@@ -2356,6 +2356,12 @@ void biot_savart_open_polyline_vjp_cuda(
     if (nt <= 0 || ns <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (tenuon::core::current_device_is_rdna()) {
+        detail::launch_vjp_compact<Real>(targets, sources, adj_matrix, n_cols, has_adj_matrix, out, stream);
+        return;
+    }
+#endif
     const auto cs = stream.native_handle();
     // Single pass over source tiles (one source per thread) and target slices.
     // The slice count fills the device and stays bounded, so the partial
@@ -2374,21 +2380,7 @@ void biot_savart_open_polyline_vjp_cuda(
     const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(n_slices));
     const detail::TiledVjpArgs<Real> args{targets, sources, adj_matrix, n_cols, has_adj_matrix,
                                           static_cast<tenuon::core::Index>(slice), tgt_part.data(), src_part.data()};
-#if TENUON_ROCM_DEVICE_COMPILATION
-    if (tenuon::core::current_device_is_rdna()) {
-        using detail::PathKind;
-        if (sources.has_chain()) {
-            detail::vjp_compact_kernel<Real, PathKind::Chain><<<grid, kBlock, 0, cs>>>(args);
-        } else if (sources.has_nodes()) {
-            detail::vjp_compact_kernel<Real, PathKind::Nodes><<<grid, kBlock, 0, cs>>>(args);
-        } else {
-            detail::vjp_compact_kernel<Real, PathKind::Plain><<<grid, kBlock, 0, cs>>>(args);
-        }
-    } else
-#endif
-    {
-        detail::vjp_tiled_kernel<Real, kBlock><<<grid, kBlock, 0, cs>>>(args);
-    }
+    detail::vjp_tiled_kernel<Real, kBlock><<<grid, kBlock, 0, cs>>>(args);
     TENUON_GPU_CHECK(cudaGetLastError());
     detail::vjp_target_finish_kernel<Real><<<static_cast<int>((nt + 127) / 128), 128, 0, cs>>>(
         nt, static_cast<tenuon::core::Index>(n_tiles), tgt_part.data(), out.g_targets, out.g_vec, out.g_target_rc2);
