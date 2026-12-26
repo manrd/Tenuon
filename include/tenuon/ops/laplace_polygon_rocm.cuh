@@ -257,13 +257,21 @@ __device__ __forceinline__ void sweep_panel(
             store(t, val);
         }
     }
-    while (rest != 0U) {
-        const int t = __ffsll(static_cast<long long>(rest)) - 1;
-        rest &= rest - 1U;
-        const PanelTarget& p = targets[t];
-        PanelValues val;
-        eval_panel_reference<kWhat>(elem, V3{p.x, p.y, p.z}, opt, val);
-        store(t, val);
+    if (rest != 0U) {
+        // Read the polygon again here. Without this step, the compiler keeps all its values in
+        // registers during the loops above, and the kernel spills.
+        const Polygon3DElement<double>* again = &elem;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm("" : "+v"(again));
+#endif
+        while (rest != 0U) {
+            const int t = __ffsll(static_cast<long long>(rest)) - 1;
+            rest &= rest - 1U;
+            const PanelTarget& p = targets[t];
+            PanelValues val;
+            eval_panel_reference<kWhat>(*again, V3{p.x, p.y, p.z}, opt, val);
+            store(t, val);
+        }
     }
 }
 
