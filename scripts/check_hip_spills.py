@@ -1,101 +1,129 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Audit hipcc -Rpass-analysis=amdgpu-resource-usage build logs for zero spills."""
+"""Audit HIP build logs for scratch and register spills.
+
+The HIP targets compile with ``-Rpass-analysis=kernel-resource-usage``. For each
+device kernel, Clang prints one remark block. A block starts with a
+``Function Name:`` line, and later lines give ``ScratchSize [bytes/lane]``,
+``Dynamic Stack``, ``SGPRs Spill`` and ``VGPRs Spill``.
+
+The audit fails when:
+
+* the log has no kernel record (a zero kernel count is a failure, not a pass),
+* a kernel uses scratch memory, a dynamic stack, or spills SGPRs or VGPRs,
+* a kernel record does not give all of the spill fields.
+
+Older LLVM releases used ``-Rpass-analysis=amdgpu-resource-usage``. With the
+ROCm 7 Clang, that name prints nothing.
+"""
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import sys
+from dataclasses import dataclass, field
 
-KERNEL_RE = re.compile(
-    r"remark:.*?\b(?:in function|for)\s+'([^']+)'|^\s*name:\s*([A-Za-z0-9_:$<>]+)",
-    re.IGNORECASE,
+REMARK_TAG = "kernel-resource-usage"
+NAME_RE = re.compile(r"remark:\s*Function Name:\s*(\S+)")
+FIELD_RE = re.compile(
+    r"remark:\s*(TotalSGPRs|SGPRs|VGPRs|AGPRs|ScratchSize \[bytes/lane\]|Dynamic Stack|"
+    r"Occupancy \[waves/SIMD\]|SGPRs Spill|VGPRs Spill|LDS Size \[bytes/block\]):\s*(\S+)"
 )
-REMARK_FN_RE = re.compile(
-    r"remark:\s*(?:<[^>]+>:\d+:\d+:)?\s*.*?\b([A-Za-z_][A-Za-z0-9_:$<>]*)\b.*?"
-    r"\[-Rpass-analysis=amdgpu-resource-usage\]",
-    re.IGNORECASE,
-)
-SCRATCH_RE = re.compile(r"\bScratchSize\s*[:=]\s*(\d+)", re.IGNORECASE)
-SGPR_SPILL_RE = re.compile(r"\b(?:SGPRSpill|sgpr_spill_count)\s*[:=]\s*(\d+)", re.IGNORECASE)
-VGPR_SPILL_RE = re.compile(r"\b(?:VGPRSpill|vgpr_spill_count)\s*[:=]\s*(\d+)", re.IGNORECASE)
-HEADER_FN_RE = re.compile(r"^\s*function\s+'([^']+)'\s*:", re.IGNORECASE)
-YAML_NAME_RE = re.compile(r"^\s*\.name\s*:\s*(\S+)")
+REQUIRED_FIELDS = ("ScratchSize [bytes/lane]", "SGPRs Spill", "VGPRs Spill")
+
+
+@dataclass
+class KernelRecord:
+    """Resource-usage fields of one device kernel compilation."""
+
+    name: str
+    fields: dict[str, str] = field(default_factory=dict)
+
+    def int_field(self, key: str) -> int:
+        """Return an integer field, or -1 when the field is absent or not an integer."""
+        try:
+            return int(self.fields[key])
+        except (KeyError, ValueError):
+            return -1
+
+
+def parse_hip_resource_log(text: str) -> list[KernelRecord]:
+    """Parse all kernel resource-usage remark blocks of a build log."""
+    records: list[KernelRecord] = []
+    current: KernelRecord | None = None
+    for line in text.splitlines():
+        if REMARK_TAG not in line:
+            continue
+        m_name = NAME_RE.search(line)
+        if m_name:
+            current = KernelRecord(m_name.group(1))
+            records.append(current)
+            continue
+        m_field = FIELD_RE.search(line)
+        if m_field and current is not None:
+            current.fields[m_field.group(1)] = m_field.group(2)
+    return records
+
+
+def find_violations(records: list[KernelRecord]) -> list[str]:
+    """Return one message for each spill, scratch use, dynamic stack or incomplete record."""
+    violations: list[str] = []
+    for rec in records:
+        missing = [k for k in REQUIRED_FIELDS if k not in rec.fields]
+        if missing:
+            violations.append(f"{rec.name}: incomplete record, missing {missing}")
+            continue
+        scratch = rec.int_field("ScratchSize [bytes/lane]")
+        sgpr_spill = rec.int_field("SGPRs Spill")
+        vgpr_spill = rec.int_field("VGPRs Spill")
+        if scratch != 0:
+            violations.append(f"{rec.name}: ScratchSize={rec.fields['ScratchSize [bytes/lane]']} bytes/lane")
+        if sgpr_spill != 0:
+            violations.append(f"{rec.name}: SGPRs Spill={rec.fields['SGPRs Spill']}")
+        if vgpr_spill != 0:
+            violations.append(f"{rec.name}: VGPRs Spill={rec.fields['VGPRs Spill']}")
+        if rec.fields.get("Dynamic Stack", "False") != "False":
+            violations.append(f"{rec.name}: Dynamic Stack={rec.fields['Dynamic Stack']}")
+    return violations
 
 
 def parse_hip_spill_log(text: str) -> tuple[int, list[str]]:
-    """Parse AMDGPU resource-usage remarks or YAML metadata for spill counts."""
-    current_kernel = "<unknown>"
-    checked_kernels: set[str] = set()
-    block_idx = 0
-    violations: list[str] = []
-
-    for line in text.splitlines():
-        mh = HEADER_FN_RE.search(line)
-        if mh:
-            current_kernel = mh.group(1)
-            checked_kernels.add(f"{current_kernel}#{block_idx}")
-            block_idx += 1
-            continue
-
-        my = YAML_NAME_RE.search(line)
-        if my:
-            current_kernel = my.group(1)
-            checked_kernels.add(f"{current_kernel}#{block_idx}")
-            block_idx += 1
-            continue
-
-        mk = KERNEL_RE.search(line)
-        if mk:
-            current_kernel = mk.group(1) or mk.group(2)
-            checked_kernels.add(f"{current_kernel}#{block_idx}")
-            block_idx += 1
-            continue
-
-        ms = SCRATCH_RE.search(line)
-        msg = SGPR_SPILL_RE.search(line)
-        mvg = VGPR_SPILL_RE.search(line)
-
-        if ms or msg or mvg:
-            if current_kernel == "<unknown>":
-                mr = REMARK_FN_RE.search(line)
-                if mr:
-                    current_kernel = mr.group(1)
-            if not any(k.startswith(current_kernel + "#") for k in checked_kernels):
-                checked_kernels.add(f"{current_kernel}#{block_idx}")
-                block_idx += 1
-            elif ms and msg and mvg:
-                # Each single-line remark or summary counts as a kernel record.
-                pass
-
-        if ms:
-            val = int(ms.group(1))
-            if val > 0:
-                violations.append(f"{current_kernel}: ScratchSize={val}B")
-        if msg:
-            val = int(msg.group(1))
-            if val > 0:
-                violations.append(f"{current_kernel}: SGPRSpill={val}")
-        if mvg:
-            val = int(mvg.group(1))
-            if val > 0:
-                violations.append(f"{current_kernel}: VGPRSpill={val}")
-
-    return len(checked_kernels), violations
+    """Return the number of kernel records and the list of violations."""
+    records = parse_hip_resource_log(text)
+    return len(records), find_violations(records)
 
 
-def main() -> int:
-    """Parse hipcc build output and return zero only when all kernels have no spills."""
-    if len(sys.argv) != 2:
-        print("Usage: check_hip_spills.py <build_log_path>", file=sys.stderr)
-        return 2
+def main(argv: list[str] | None = None) -> int:
+    """Audit a build log. Return zero only when every kernel has no spills."""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("log", type=pathlib.Path, help="build log with kernel-resource-usage remarks")
+    ap.add_argument("--table", action="store_true", help="print VGPRs, occupancy and LDS per unique kernel")
+    args = ap.parse_args(argv)
 
-    text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-    checked, violations = parse_hip_spill_log(text)
+    text = args.log.read_text(encoding="utf-8", errors="replace")
+    records = parse_hip_resource_log(text)
+    violations = find_violations(records)
+    unique = sorted({r.name for r in records})
 
-    print(f"Audited {checked} HIP kernel compilations for scratch/register spills.")
-    if checked == 0:
-        print("ERROR: No AMDGPU resource-usage entries found in build log!", file=sys.stderr)
+    print(f"Audited {len(records)} HIP kernel compilations ({len(unique)} unique kernels).")
+    if args.table:
+        seen: set[str] = set()
+        print(f"{'VGPRs':>6} {'SGPRs':>6} {'Occ':>4} {'LDS':>7}  kernel")
+        for r in sorted(records, key=lambda x: -x.int_field("VGPRs")):
+            if r.name in seen:
+                continue
+            seen.add(r.name)
+            print(
+                f"{r.fields.get('VGPRs', '?'):>6} {r.fields.get('TotalSGPRs', r.fields.get('SGPRs', '?')):>6} "
+                f"{r.fields.get('Occupancy [waves/SIMD]', '?'):>4} {r.fields.get('LDS Size [bytes/block]', '?'):>7}  {r.name}"
+            )
+    if not records:
+        print(
+            "ERROR: No kernel-resource-usage records found in the build log. "
+            "Build with -DTENUON_HIP_SPILL_VERBOSE=ON.",
+            file=sys.stderr,
+        )
         return 1
     if violations:
         print("ERROR: Register or scratch spills detected:", file=sys.stderr)
