@@ -281,10 +281,10 @@ void bind_laplace(nb::module_& m) {
         m,
         "DenseLU",
         "GPU-resident dense LU factorization and multi-RHS solve via cuSOLVER or rocSOLVER.\n\n"
-        "When ``mixed_precision=True`` with ``dtype='float64'`` on cuSOLVER, matrices with\n"
-        "``N >= 256`` are factorized using a float32 copy without overwriting the input\n"
-        "matrix. The input matrix must stay unchanged until the last ``solve()`` call.\n"
-        "Matrices with ``N < 256`` use the direct float64 LU factorization.")
+        "When ``mixed_precision=True`` with ``dtype='float64'``, matrices with ``N >= 256``\n"
+        "(cuSOLVER) or ``N >= 128`` (ROCm) are factorized using a float32 copy without\n"
+        "overwriting the input matrix. The input matrix must stay unchanged until the last\n"
+        "``solve()`` call. Smaller matrices use the direct float64 LU factorization.")
         .def(nb::init<const std::string&, bool>(), nb::arg("dtype") = "float64",
              nb::kw_only(), nb::arg("mixed_precision") = false)
         .def("factorize", &PyDenseLU::factorize,

@@ -813,23 +813,18 @@ __global__ void __launch_bounds__(kLuThreads) lu_finish_kernel(
     }
 }
 
-/// Solve A x = b with the factors for column blockIdx.x of B. The vector stays in shared
-/// memory. The first sweep solves with L. The second sweep solves with U and counts rows
-/// and columns from the end, so U is a lower triangle too and both sweeps run the same
-/// code. In one phase, group 0 completes the next kLuGroup rows, and the other groups
-/// subtract the columns that the phase before completed from the rows below them.
+/// Solve L U x = y with the factors for one vector. x is in shared memory: it holds y at the
+/// start and the solution at the end. The first sweep solves with L. The second sweep solves
+/// with U and counts rows and columns from the end, so U is a lower triangle too and both
+/// sweeps run the same code. In one phase, group 0 completes the next kLuGroup rows, and the
+/// other groups subtract the columns that the phase before completed from the rows below
+/// them. The function starts and ends with a barrier.
 template <typename Real>
-__global__ void __launch_bounds__(kLuThreads) lu_solve_kernel(
-    const Real* TENUON_RESTRICT a, long long ld, int n, const int* TENUON_RESTRICT perm,
-    Real* TENUON_RESTRICT b, long long ldb) {
+__device__ TENUON_FORCEINLINE void lu_solve_sweeps(
+    const Real* TENUON_RESTRICT a, long long ld, int n, Real* x) noexcept {
     using M = tenuon::core::Math<Real>;
-    __shared__ Real x[kLuMaxRows<Real>];
     const int t = static_cast<int>(threadIdx.x);
     const unsigned int step = lu_column_bytes<Real>(ld);
-    Real* const rhs = b + static_cast<long long>(blockIdx.x) * ldb;
-    for (int i = t; i < n; i += kLuThreads) {
-        x[i] = rhs[perm[i]];
-    }
     __syncthreads();
 
     const bool diagonal = t < kLuGroup;
@@ -915,7 +910,20 @@ __global__ void __launch_bounds__(kLuThreads) lu_solve_kernel(
         }
         __syncthreads();
     }
-    for (int i = t; i < n; i += kLuThreads) {
+}
+
+/// Solve A x = b with the factors for column blockIdx.x of B.
+template <typename Real>
+__global__ void __launch_bounds__(kLuThreads) lu_solve_kernel(
+    const Real* TENUON_RESTRICT a, long long ld, int n, const int* TENUON_RESTRICT perm,
+    Real* TENUON_RESTRICT b, long long ldb) {
+    __shared__ Real x[kLuMaxRows<Real>];
+    Real* const rhs = b + static_cast<long long>(blockIdx.x) * ldb;
+    for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
+        x[i] = rhs[perm[i]];
+    }
+    lu_solve_sweeps<Real>(a, ld, n, x);
+    for (int i = static_cast<int>(threadIdx.x); i < n; i += kLuThreads) {
         rhs[i] = x[i];
     }
 }

@@ -232,3 +232,130 @@ def test_batch_solve(dtype, trans, batch, n, nrhs):
         assert info[k] == 0
         op_a = mats[k].T if trans else mats[k]
         assert _backward_error(op_a, x[k], rhs[k]) <= 4.0 * np.sqrt(n) + 4.0
+
+
+@pytest.mark.parametrize("trans", [False, True])
+@pytest.mark.parametrize("n", [256, 300, 513, 700, 1100])
+def test_mixed_precision_accuracy(n, trans):
+    """Refinement with a float32 LU gives float64 accuracy and does not change the matrix."""
+    rng = np.random.default_rng(n)
+    for kind, nrhs in (("dominant", 6), ("reversed", 1), ("dominant", 11)):
+        a = _matrix(rng, n, kind)
+        b = rng.standard_normal((n, nrhs))
+        ag, bg = _colmajor(a, "float64"), _colmajor(b, "float64")
+        lu = ops.DenseLU("float64", mixed_precision=True)
+        assert lu.mixed_precision
+        lu.factorize(ag)
+        lu.solve(bg, trans=trans)
+        assert np.array_equal(ag.cpu().numpy(), a)
+        assert not lu.refinement_fallback
+        assert 1 <= lu.last_refinement_iterations <= 10
+        op_a = a.T if trans else a
+        x = bg.cpu().numpy()
+        x_ref = np.linalg.solve(op_a, b)
+        assert np.max(np.abs(x - x_ref)) / np.max(np.abs(x_ref)) <= 1.0e-13
+        # The stopping test permits a residual of sqrt(n) eps |A| |x|.
+        assert _backward_error(op_a, x, b) <= np.sqrt(n) + 1.0
+
+
+def test_mixed_precision_repeated_solves():
+    """One factorization solves for A and for its transpose, with more columns in a later call."""
+    n = 320
+    rng = np.random.default_rng(8)
+    a = _matrix(rng, n, "dominant")
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    ag = _colmajor(a, "float64")
+    for _ in range(2):
+        lu.factorize(ag)
+        for nrhs, trans in ((1, False), (3, True), (2, False), (40, False), (40, True), (6, False)):
+            b = rng.standard_normal((n, nrhs))
+            bg = _colmajor(b, "float64")
+            lu.solve(bg, trans=trans)
+            assert not lu.refinement_fallback
+            assert 1 <= lu.last_refinement_iterations <= 10
+            assert _backward_error(a.T if trans else a, bg.cpu().numpy(), b) <= np.sqrt(n) + 1.0
+
+
+def test_mixed_precision_small_matrix_uses_float64():
+    n = 40
+    rng = np.random.default_rng(3)
+    a = rng.standard_normal((n, n)) + 5.0 * np.eye(n)
+    b = rng.standard_normal((n, 3))
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    ag, bg = _colmajor(a, "float64"), _colmajor(b, "float64")
+    lu.factorize(ag)
+    lu.solve(bg)
+    assert lu.last_refinement_iterations == 0
+    assert not np.array_equal(ag.cpu().numpy(), a)
+    assert _backward_error(a, bg.cpu().numpy(), b) <= 4.0 * np.sqrt(n) + 4.0
+
+
+@pytest.mark.parametrize("trans", [False, True])
+def test_mixed_precision_fallback_on_hard_matrix(trans):
+    """A condition number near 1e12 defeats the float32 factors: the solver uses the float64 LU."""
+    n = 280
+    rng = np.random.default_rng(1)
+    q1, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    q2, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    a = q1 @ np.diag(np.logspace(0, -12, n)) @ q2
+    op_a = a.T if trans else a
+    b = op_a @ rng.standard_normal((n, 2))
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    ag = _colmajor(a, "float64")  # The matrix must stay unchanged until the last solve.
+    lu.factorize(ag)
+    x64 = np.linalg.solve(op_a, b)
+    for k in range(2):  # The second call uses the float64 factors of the first call.
+        bg = _colmajor(b, "float64")
+        lu.solve(bg, trans=trans)
+        x = bg.cpu().numpy()
+        assert lu.refinement_fallback
+        assert k == 0 or lu.last_refinement_iterations == 0
+        assert np.max(np.abs(x - x64)) <= 1.0e-3 * np.max(np.abs(x64))
+        res = np.linalg.norm(op_a @ x - b) / (np.linalg.norm(op_a) * np.linalg.norm(x) + np.linalg.norm(b))
+        assert res <= 1.0e-14
+
+
+@pytest.mark.parametrize("scale", [1.0e200, 1.0e-200])
+def test_mixed_precision_outside_the_float32_range(scale):
+    """The float32 copy overflows or becomes zero: the solver uses the float64 LU."""
+    n = 260
+    rng = np.random.default_rng(6)
+    a = _matrix(rng, n, "dominant") * scale
+    b = rng.standard_normal((n, 2))
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    ag = _colmajor(a, "float64")
+    lu.factorize(ag)
+    bg = _colmajor(b, "float64")
+    lu.solve(bg)
+    assert lu.refinement_fallback
+    assert not lu.is_singular
+    assert _backward_error(a, bg.cpu().numpy(), b) <= 4.0 * np.sqrt(n) + 4.0
+
+
+def test_mixed_precision_singular_matrix():
+    n = 260
+    rng = np.random.default_rng(2)
+    ok = _matrix(rng, n, "dominant")
+    bad = ok.copy()
+    bad[:, 9] = 0.0
+    with pytest.raises(RuntimeError, match=r"U\(10,10\)"):
+        ops.DenseLU("float64", mixed_precision=True).factorize(_colmajor(bad, "float64"))
+
+    lu = ops.DenseLU("float64", mixed_precision=True)
+    bad_g = _colmajor(bad, "float64")
+    lu.factorize(bad_g, sync_info=False)
+    assert lu.last_info == 0
+    assert lu.sync_info() == 10
+    assert lu.is_singular
+    assert lu.refinement_fallback
+
+    # The same object works for the next matrix, also without an explicit sync_info().
+    ok_g = _colmajor(ok, "float64")
+    lu.factorize(ok_g, sync_info=False)
+    b = rng.standard_normal((n, 2))
+    bg = _colmajor(b, "float64")
+    lu.solve(bg)
+    assert lu.last_info == 0
+    assert not lu.is_singular
+    assert not lu.refinement_fallback
+    assert _backward_error(ok, bg.cpu().numpy(), b) <= np.sqrt(n) + 1.0

@@ -391,6 +391,49 @@ void test_deferred_status() {
     }
 }
 
+/// Mixed precision: float64 accuracy with float32 factors, no change of the matrix, and a
+/// solver that moves to another object between the calls.
+void test_mixed_precision() {
+    const Stream st(tenuon::test::gpu_backend());
+    double worst = 0.0;
+    int cases = 0;
+    DenseLU<double> first;
+    for (const int n : {256, 257, 511, 640, 2047, 2049}) {
+        for (const Kind kind : {Kind::Dominant, Kind::Reversed}) {
+            const unsigned int seed = 77U * static_cast<unsigned int>(n) + static_cast<unsigned int>(kind);
+            const int pad = (cases % 2) * 9;
+            const HostMatrix<double> a = make_matrix<double>(n, pad, kind, seed);
+            GpuMatrix<double> ga(a, st);
+            first.set_mixed_precision(true);
+            const bool wait = (cases % 3) != 0;
+            first.factorize(ga.view(), st, /*check_singular=*/true, /*sync_info=*/wait);
+            DenseLU<double> second(std::move(first));
+            for (const bool trans : {false, true, false}) {
+                const HostMatrix<double> b = make_rhs<double>(n, (cases % 4 == 1) ? 19 : 1 + cases % 7, pad, seed + 1U);
+                GpuMatrix<double> gb(b, st);
+                second.solve(gb.view(), st, trans);
+                HostMatrix<double> x = b;
+                gb.to_host(x, st);
+                TENUON_TEST_CHECK(padding_is_unchanged(x));
+                TENUON_TEST_CHECK(!second.refinement_fallback());
+                TENUON_TEST_CHECK(second.last_refinement_iterations() >= 1);
+                TENUON_TEST_CHECK(second.last_refinement_iterations() <= 10);
+                // The stopping test permits a residual of sqrt(n) eps |A| |x|.
+                const double error = backward_error(a, x, b, trans);
+                TENUON_TEST_CHECK(error <= std::sqrt(static_cast<double>(n)) + 1.0);
+                worst = std::max(worst, error);
+                ++cases;
+            }
+            TENUON_TEST_CHECK(second.last_info() == 0);
+            HostMatrix<double> unchanged = a;
+            ga.to_host(unchanged, st);
+            TENUON_TEST_CHECK(unchanged.v == a.v);
+            first = std::move(second);
+        }
+    }
+    std::cout << "  mixed precision: " << cases << " solves, worst backward error " << worst << " eps\n";
+}
+
 template <typename Exception, typename Call>
 bool throws(Call&& call) {
     try {
@@ -565,6 +608,7 @@ int main() {
         test_singular<float>();
         test_deferred_status<double>();
         test_deferred_status<float>();
+        test_mixed_precision();
         test_arguments();
     }
 #endif

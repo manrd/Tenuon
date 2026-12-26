@@ -66,14 +66,15 @@ public:
     int sync_info(const tenuon::core::Stream& stream) const;
 
     /// Select the mixed-precision mode for the next factorize() call.
-    /// The mode has an effect only for Real = double on the cuSOLVER backend.
+    /// The mode has an effect only for Real = double.
     /// When enabled, factorize() computes a float32 LU of a float32 copy of the
     /// matrix and does not overwrite the matrix. The matrix must stay unchanged
     /// until the last solve(). solve() then applies float64 iterative refinement
     /// until the residual meets the float64 stopping test. If the refinement does
     /// not converge, solve() computes a float64 LU of the matrix and uses it.
-    /// Matrices with fewer than 256 rows always use the float64 LU, because it
-    /// is faster than the refinement at that size.
+    /// Small matrices always use the float64 LU, because it is faster than the
+    /// refinement at that size. The limit is 256 rows with cuSOLVER and 128 rows
+    /// with ROCm.
     /// References: J. Langou et al., "Exploiting the performance of 32 bit floating
     /// point arithmetic in obtaining 64 bit accuracy", SC 2006; N. J. Higham,
     /// "Accuracy and Stability of Numerical Algorithms", 2nd ed., SIAM 2002, ch. 12.
@@ -112,12 +113,31 @@ private:
     mutable tenuon::core::DeviceBuffer<std::uint8_t> work_lu64_{tenuon::core::Backend::Cpu};
     mutable std::vector<std::uint8_t> host_lu64_{};
 #elif defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
+    void factorize_mixed(
+        tenuon::core::MatrixView<Real> matrix,
+        const tenuon::core::Stream& stream,
+        bool check_singular,
+        bool sync_info);
+    void factorize_fallback(const tenuon::core::Stream& stream, bool check_singular = true) const;
+    void solve_mixed(
+        tenuon::core::MatrixView<Real> rhs,
+        const tenuon::core::Stream& stream,
+        bool trans = false) const;
     // Only systems above the size limit of dense_lu_blocked.cuh create the library handle.
     mutable rocblas_handle handle_ = nullptr;
     void* params_ = nullptr;
-    // Pinned host memory. The GPU writes the status code to it, so no copy is necessary.
+    // Pinned host memory. The GPU writes its status words to it, so no copy is necessary.
     int* host_info_ = nullptr;
     tenuon::core::DeviceBuffer<rocblas_int> ipiv_{tenuon::core::Backend::Cpu};
+    // Mixed-precision state (used only for Real = double).
+    tenuon::core::DeviceBuffer<float> low_{tenuon::core::Backend::Cpu};
+    mutable tenuon::core::DeviceBuffer<float> low_rhs_{tenuon::core::Backend::Cpu};
+    mutable tenuon::core::DeviceBuffer<Real> work_{tenuon::core::Backend::Cpu};
+    mutable tenuon::core::DeviceBuffer<unsigned long long> state_{tenuon::core::Backend::Cpu};
+    mutable bool norm_known_[2] = {false, false};  // for A and for its transpose
+    mutable tenuon::core::DeviceBuffer<Real> lu64_{tenuon::core::Backend::Cpu};
+    mutable tenuon::core::DeviceBuffer<rocblas_int> ipiv64_{tenuon::core::Backend::Cpu};
+    mutable tenuon::core::DeviceBuffer<std::uint8_t> work_lu64_{tenuon::core::Backend::Cpu};
 #else
     void* handle_ = nullptr;
     void* params_ = nullptr;

@@ -15,6 +15,7 @@
     #include <vector>
 
     #include "tenuon/ops/dense_lu_blocked.cuh"
+    #include "tenuon/ops/dense_lu_refine.cuh"
 #endif
 
 namespace tenuon::ops {
@@ -921,6 +922,22 @@ using tenuon::core::DeviceBuffer;
 using tenuon::core::Index;
 using tenuon::core::Stream;
 
+// Mixed-precision limits. Below kMixedMinRows a float64 LU needs less time than a float32 LU
+// and the refinement, so it is used instead.
+constexpr int kMaxRefineIterations = 10;
+constexpr Index kMixedMinRows = 128;
+
+// Words of the pinned host memory of one solver: the status code of the factorization, the
+// outcome of the refinement and its number of iterations.
+constexpr int kHostRefine = 1;
+
+/// Leading dimension of a private copy of a matrix: each column starts at a cache line.
+template <typename Real>
+constexpr Index copy_stride(Index n) noexcept {
+    constexpr Index line = static_cast<Index>(tenuon::core::kAlignmentBytes / sizeof(Real));
+    return ((n + line - 1) / line) * line;
+}
+
 inline void check_rocblas(rocblas_status status, const char* call) {
     if (status != rocblas_status_success) {
         throw std::runtime_error(
@@ -1067,6 +1084,13 @@ template <typename Real>
 DenseLU<Real>::DenseLU()
     : host_info_(acquire_host_info()),
       ipiv_(Backend::Rocm),
+      low_(Backend::Rocm),
+      low_rhs_(Backend::Rocm),
+      work_(Backend::Rocm),
+      state_(Backend::Rocm),
+      lu64_(Backend::Rocm),
+      ipiv64_(Backend::Rocm),
+      work_lu64_(Backend::Rocm),
       dev_workspace_(Backend::Rocm),
       dev_info_(Backend::Rocm) {}
 
@@ -1081,6 +1105,14 @@ DenseLU<Real>::DenseLU(DenseLU&& other) noexcept
       params_(std::exchange(other.params_, nullptr)),
       host_info_(std::exchange(other.host_info_, nullptr)),
       ipiv_(std::move(other.ipiv_)),
+      low_(std::move(other.low_)),
+      low_rhs_(std::move(other.low_rhs_)),
+      work_(std::move(other.work_)),
+      state_(std::move(other.state_)),
+      norm_known_{other.norm_known_[0], other.norm_known_[1]},
+      lu64_(std::move(other.lu64_)),
+      ipiv64_(std::move(other.ipiv64_)),
+      work_lu64_(std::move(other.work_lu64_)),
       lu_view_(other.lu_view_),
       dev_workspace_(std::move(other.dev_workspace_)),
       dev_info_(std::move(other.dev_info_)),
@@ -1102,6 +1134,15 @@ DenseLU<Real>& DenseLU<Real>::operator=(DenseLU&& other) noexcept {
         params_ = std::exchange(other.params_, nullptr);
         host_info_ = std::exchange(other.host_info_, nullptr);
         ipiv_ = std::move(other.ipiv_);
+        low_ = std::move(other.low_);
+        low_rhs_ = std::move(other.low_rhs_);
+        work_ = std::move(other.work_);
+        state_ = std::move(other.state_);
+        norm_known_[0] = other.norm_known_[0];
+        norm_known_[1] = other.norm_known_[1];
+        lu64_ = std::move(other.lu64_);
+        ipiv64_ = std::move(other.ipiv64_);
+        work_lu64_ = std::move(other.work_lu64_);
         lu_view_ = other.lu_view_;
         dev_workspace_ = std::move(other.dev_workspace_);
         dev_info_ = std::move(other.dev_info_);
@@ -1157,6 +1198,12 @@ void DenseLU<Real>::factorize(
     }
     // The GPU writes to the status word until a caller waits for the stream.
     info_synced_ = false;
+    if constexpr (std::is_same_v<Real, double>) {
+        if (mixed_requested_ && matrix.rows >= kMixedMinRows) {
+            factorize_mixed(matrix, stream, check_singular, sync_info);
+            return;
+        }
+    }
     factorize_in_place<Real>(
         handle_, matrix.ptr, matrix.ld, matrix.rows, ipiv_, dev_workspace_, host_info_, stream);
     if (sync_info) {
@@ -1180,7 +1227,182 @@ int DenseLU<Real>::sync_info(const tenuon::core::Stream& stream) const {
     stream.synchronize();
     last_info_ = *host_info_;
     info_synced_ = true;
+    if constexpr (std::is_same_v<Real, double>) {
+        if (mixed_active_ && !fallback_active_ && last_info_ > 0) {
+            factorize_fallback(stream, /*check_singular=*/false);
+        }
+    }
     return last_info_;
+}
+
+template <typename Real>
+void DenseLU<Real>::factorize_mixed(
+    tenuon::core::MatrixView<Real> matrix,
+    const tenuon::core::Stream& stream,
+    bool check_singular,
+    bool sync_info) {
+    if constexpr (std::is_same_v<Real, double>) {
+        const Index n = matrix.rows;
+        const Index ld = copy_stride<float>(n);
+        low_.resize(static_cast<std::size_t>(ld) * static_cast<std::size_t>(n), stream);
+        detail::lu_to_float(n, matrix.ptr, matrix.ld, low_.data(), ld, stream);
+        factorize_in_place<float>(handle_, low_.data(), ld, n, ipiv_, dev_workspace_, host_info_, stream);
+
+        lu_view_ = matrix;
+        n_ = n;
+        mixed_active_ = true;
+        norm_known_[0] = false;
+        norm_known_[1] = false;
+        if (sync_info) {
+            stream.synchronize();
+            last_info_ = *host_info_;
+            info_synced_ = true;
+            check_factorization_info(last_info_, /*check_singular=*/false);
+            if (last_info_ > 0) {
+                // The float32 factor is singular (or the float32 copy overflowed).
+                // Use the float64 LU instead. It throws when A is singular and check_singular is true.
+                factorize_fallback(stream, check_singular);
+            }
+        }
+        factorized_ = true;
+    } else {
+        (void)matrix;
+        (void)stream;
+        (void)check_singular;
+        (void)sync_info;
+    }
+}
+
+template <typename Real>
+void DenseLU<Real>::factorize_fallback(const tenuon::core::Stream& stream, bool check_singular) const {
+    if constexpr (std::is_same_v<Real, double>) {
+        const Index ld = copy_stride<double>(n_);
+        lu64_.resize(static_cast<std::size_t>(ld) * static_cast<std::size_t>(n_), stream);
+        detail::lu_copy(n_, n_, lu_view_.ptr, lu_view_.ld, lu64_.data(), ld, stream);
+        info_synced_ = false;
+        factorize_in_place<double>(handle_, lu64_.data(), ld, n_, ipiv64_, work_lu64_, host_info_, stream);
+        stream.synchronize();
+        last_info_ = *host_info_;
+        info_synced_ = true;
+        check_factorization_info(last_info_, check_singular);
+        fallback_active_ = true;
+    } else {
+        (void)stream;
+        (void)check_singular;
+    }
+}
+
+template <typename Real>
+void DenseLU<Real>::solve_mixed(
+    tenuon::core::MatrixView<Real> rhs, const tenuon::core::Stream& stream, bool trans) const {
+    if constexpr (std::is_same_v<Real, double>) {
+        if (!info_synced_) {
+            (void)sync_info(stream);
+        }
+        const Index n = n_;
+        const Index nrhs = rhs.cols;
+        const auto direct_solve = [&] {
+            solve_factored<double>(
+                handle_, lu64_.data(), copy_stride<double>(n), n, ipiv64_, work_lu64_, rhs.ptr, rhs.ld, nrhs,
+                trans, stream);
+        };
+        if (fallback_active_) {
+            last_iters_ = 0;
+            direct_solve();
+            return;
+        }
+
+        finish_default_stream(stream);
+        const auto elements = static_cast<std::size_t>(n) * static_cast<std::size_t>(nrhs);
+        const std::size_t state_words = detail::lu_refine_state_words(nrhs);
+        if (state_words > state_.capacity()) {
+            state_.clear_and_free(stream);  // The new buffer does not contain the norms.
+            norm_known_[0] = false;
+            norm_known_[1] = false;
+        }
+        state_.resize(state_words, stream);
+        work_.resize(elements, stream);
+        low_rhs_.resize(elements, stream);
+        double* const saved = work_.data();
+        float* const low = low_rhs_.data();
+        unsigned long long* const state = state_.data();
+        const Index ld = copy_stride<float>(n);
+        const cudaStream_t s = stream.native_handle();
+        const auto columns = static_cast<unsigned int>(nrhs);
+        const bool blocked = uses_blocked_kernels<float>(n, ld) && !trans;
+        const auto* const perm = reinterpret_cast<const int*>(dev_workspace_.data());
+        const bool with_norm = !norm_known_[trans ? 1 : 0];
+        const double scale = std::sqrt(static_cast<double>(n)) * std::numeric_limits<double>::epsilon();
+
+        // x = op(LU32) \ float(b) or x += op(LU32) \ float(r).
+        const auto solve_step = [&](bool first) {
+            if (blocked && first) {
+                detail::lu_refine_start_kernel<float><<<columns, detail::kLuThreads, 0, s>>>(
+                    n, low_.data(), ld, perm, rhs.ptr, rhs.ld, saved, state, with_norm);
+                TENUON_GPU_CHECK(cudaGetLastError());
+                return;
+            }
+            if (blocked) {
+                detail::lu_refine_correct_kernel<float><<<columns, detail::kLuThreads, 0, s>>>(
+                    n, low_.data(), ld, perm, low, rhs.ptr, rhs.ld, state);
+                TENUON_GPU_CHECK(cudaGetLastError());
+                return;
+            }
+            if (first) {
+                detail::lu_refine_begin_kernel<float><<<columns, detail::kLuThreads, 0, s>>>(
+                    n, rhs.ptr, rhs.ld, saved, low, state, with_norm, trans);
+                TENUON_GPU_CHECK(cudaGetLastError());
+            }
+            // The factors are not const for the library, but it does not change them.
+            solve_factored<float>(
+                handle_, const_cast<float*>(low_.data()), ld, n, ipiv_, dev_workspace_, low, n, nrhs, trans, stream);
+            detail::lu_refine_add_kernel<float><<<columns, detail::kLuThreads, 0, s>>>(
+                n, low, rhs.ptr, rhs.ld, state, first);
+            TENUON_GPU_CHECK(cudaGetLastError());
+        };
+        const auto residual_step = [&](int iteration) {
+            detail::lu_refine_residual(
+                n, nrhs, lu_view_.ptr, lu_view_.ld, saved, rhs.ptr, rhs.ld, low, state, with_norm && iteration == 0,
+                scale, iteration, host_info_ + kHostRefine, trans, stream);
+        };
+
+        volatile int* const outcome = host_info_ + kHostRefine;
+        outcome[0] = detail::kLuRefineContinue;
+        solve_step(true);
+        residual_step(0);
+        norm_known_[trans ? 1 : 0] = true;
+        // Two iterations are usual. The kernels of an unnecessary iteration return at once,
+        // but the library functions always do all their work.
+        int iteration = 0;
+        int next_wait = blocked ? 2 : 1;
+        for (;;) {
+            while (iteration < next_wait) {
+                solve_step(false);
+                residual_step(++iteration);
+            }
+            stream.synchronize();
+            if (outcome[0] != detail::kLuRefineContinue) {
+                iteration = outcome[1];
+                break;
+            }
+            if (iteration == kMaxRefineIterations) {
+                break;
+            }
+            next_wait = iteration + 1;
+        }
+        last_iters_ = iteration;
+        if (outcome[0] != detail::kLuRefineConverged) {
+            // The refinement did not reach float64 accuracy: factorize A in
+            // float64 and solve again from the saved right-hand side.
+            factorize_fallback(stream, /*check_singular=*/true);
+            detail::lu_copy(n, nrhs, saved, n, rhs.ptr, rhs.ld, stream);
+            direct_solve();
+        }
+    } else {
+        (void)rhs;
+        (void)stream;
+        (void)trans;
+    }
 }
 
 template <typename Real>
@@ -1198,6 +1420,10 @@ void DenseLU<Real>::solve(
     }
     if (rhs.ld < rhs.rows) {
         throw std::invalid_argument("DenseLU::solve requires a leading dimension of at least the row count");
+    }
+    if (mixed_active_) {
+        solve_mixed(rhs, stream, trans);
+        return;
     }
     solve_factored<Real>(
         handle_, lu_view_.ptr, lu_view_.ld, n_, ipiv_, dev_workspace_, rhs.ptr, rhs.ld, rhs.cols, trans, stream);
