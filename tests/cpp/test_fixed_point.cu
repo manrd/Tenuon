@@ -1,0 +1,387 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
+// Accuracy tests of the block fixed-point line-integral forms (fixed_point.hpp and
+// biot_savart_fixed.hpp). The reference uses long double. Every check runs on the host.
+// When a GPU is present, a kernel evaluates the same cases, and the same limits apply.
+// CUDA builds do not use these forms.
+#include <iostream>
+
+#if defined(__CUDACC__)
+int main() {
+    std::cout << "test_fixed_point: not used on CUDA\n";
+    return 0;
+}
+#else
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <random>
+#include <vector>
+
+#include "gpu_test_backend.hpp"
+#include "tenuon/core/config.hpp"
+#include "tenuon/core/device_buffer.hpp"
+#include "tenuon/core/stream.hpp"
+#include "tenuon/ops/biot_savart_fixed.hpp"
+
+#define TENUON_TEST_CHECK(cond)                                                 \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            std::cerr << "CHECK FAILED at " << __FILE__ << ":" << __LINE__      \
+                      << ": " << #cond << "\n";                                 \
+            std::exit(1);                                                       \
+        }                                                                       \
+    } while (0)
+
+namespace {
+
+namespace fx = tenuon::ops::fixed;
+using Vec = tenuon::core::Vec3<double>;
+using Real = long double;
+
+// MSVC has no extended long double. The reference then has its own rounding errors.
+constexpr bool kExtended = std::numeric_limits<Real>::digits > 60;
+
+/// One path: a ray from v[0], three segments and a ray from v[3], or a part of it.
+enum class Shape { Segment, RayAdd, RaySubtract, Path };
+
+struct Case {
+    Vec target;
+    Vec v[4];
+    Vec dir;
+    double rc2;
+    double scale;
+    Shape shape;
+};
+
+TENUON_HD Vec evaluate(const Case& c) {
+    fx::Path path(c.target - c.v[0], c.rc2);
+    if (c.shape == Shape::RayAdd) {
+        path.ray<false>(c.dir);
+        return path.result(c.scale);
+    }
+    if (c.shape == Shape::RaySubtract || c.shape == Shape::Path) {
+        path.ray<true>(c.dir);
+        if (c.shape == Shape::RaySubtract) {
+            return path.result(c.scale);
+        }
+    }
+    const int last = (c.shape == Shape::Segment) ? 1 : 3;
+    for (int m = 1; m <= last; ++m) {
+        path.segment(c.target - c.v[m], c.v[m] - c.v[m - 1]);
+    }
+    if (c.shape == Shape::Path) {
+        path.settle();
+        path.ray<false>(c.dir);
+    }
+    return path.result(c.scale);
+}
+
+// ---------------------------------------------------------------------------
+// Reference in extended precision
+// ---------------------------------------------------------------------------
+
+struct Ext {
+    Real x, y, z;
+};
+
+Ext difference(const Vec& a, const Vec& b) {
+    return {Real(a.x) - Real(b.x), Real(a.y) - Real(b.y), Real(a.z) - Real(b.z)};
+}
+
+Real dot(const Ext& a, const Ext& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+Ext cross(const Ext& a, const Ext& b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+Ext segment_reference(const Ext& r1, const Ext& r2, const Ext& r0, Real rc2) {
+    const Real d1 = dot(r1, r1);
+    const Real d2 = dot(r2, r2);
+    const Real dt = dot(r1, r2);
+    const Ext c = cross(r0, d1 < d2 ? r1 : r2);
+    const Real cc = dot(c, c);
+    if (cc == 0) {
+        return {0, 0, 0};
+    }
+    const Real n1 = std::sqrt(d1);
+    const Real n2 = std::sqrt(d2);
+    const Real p = n1 * n2;
+    const bool before = dot(r0, r1) < 0;
+    Real k = 0;
+    if (before || dot(r0, r2) > 0) {
+        const Real d = before ? d1 : d2;
+        k = (n1 + n2) / (p * (p + dt)) * (d / (d + rc2));
+    } else {
+        const Real den = cc + rc2 * dot(r0, r0);
+        k = dt >= 0 ? (n1 + n2) * (cc / den) / (p * (p + dt)) : (n1 + n2) * (p - dt) / (p * den);
+    }
+    return {c.x * k, c.y * k, c.z * k};
+}
+
+Ext ray_reference(const Ext& r, const Ext& dir, Real rc2) {
+    const Ext c = cross(dir, r);
+    const Real cc = dot(c, c);
+    if (cc == 0) {
+        return {0, 0, 0};
+    }
+    const Real d = dot(r, r);
+    const Real n = std::sqrt(d);
+    const Real a = dot(dir, r);
+    const Real k = a < 0 ? d / (n * (n - a) * (d + rc2)) : (n + a) / (n * (cc + rc2));
+    return {c.x * k, c.y * k, c.z * k};
+}
+
+/// Sum of the parts and the sum of their magnitudes.
+struct Reference {
+    Ext value;
+    Real magnitude;
+};
+
+Reference reference(const Case& c) {
+    Reference sum = {{0, 0, 0}, 0};
+    auto add = [&](const Ext& v, Real s) {
+        sum.value = {sum.value.x + s * v.x, sum.value.y + s * v.y, sum.value.z + s * v.z};
+        sum.magnitude += std::fabs(s) * std::sqrt(dot(v, v));
+    };
+    const Ext dir = {Real(c.dir.x), Real(c.dir.y), Real(c.dir.z)};
+    const Real scale = c.scale;
+    if (c.shape != Shape::Segment) {
+        add(ray_reference(difference(c.target, c.v[0]), dir, Real(c.rc2)),
+            c.shape == Shape::RayAdd ? scale : -scale);
+    }
+    if (c.shape == Shape::Segment || c.shape == Shape::Path) {
+        const int last = (c.shape == Shape::Segment) ? 1 : 3;
+        for (int m = 1; m <= last; ++m) {
+            add(segment_reference(difference(c.target, c.v[m - 1]), difference(c.target, c.v[m]),
+                                  difference(c.v[m], c.v[m - 1]), Real(c.rc2)), scale);
+        }
+    }
+    if (c.shape == Shape::Path) {
+        add(ray_reference(difference(c.target, c.v[3]), dir, Real(c.rc2)), scale);
+    }
+    return sum;
+}
+
+// ---------------------------------------------------------------------------
+// Cases
+// ---------------------------------------------------------------------------
+
+struct Group {
+    const char* name;
+    double length;   // size of a segment, the coordinates are in [-1.5, 1.5]
+    double flat;     // factor for the y and z coordinates
+    double decades;  // range of the length scale
+};
+
+constexpr Group kGroups[] = {
+    {"unit segments", 0.3, 1.0, 0.0},
+    {"long segments", 2.0, 1.0, 0.0},
+    {"short segments", 1.0e-3, 1.0, 0.0},
+    {"flat geometry", 0.3, 1.0e-3, 0.0},
+    {"very flat geometry", 0.3, 1.0e-6, 0.0},
+    {"length scale 1e-70 to 1e70", 0.3, 1.0, 70.0},
+};
+
+// Limits of the error of a sum relative to the magnitude of its parts. The worst cases have
+// a target near the line of a segment, where the cross product has few digits.
+constexpr double kRmsLimit = 4.0e-16;
+constexpr double kWorstLimit = 4.0e-14;
+
+std::vector<Case> make_cases(const Group& g, Shape shape) {
+    std::mt19937_64 rng(97U + static_cast<unsigned int>(shape));
+    std::uniform_real_distribution<double> uni(-1.0, 1.0);
+    std::vector<Case> cases(8192);
+    int i = 0;
+    for (Case& c : cases) {
+        const double size = std::pow(10.0, g.decades * uni(rng));
+        auto random = [&](double a) {
+            return Vec{a * uni(rng) * size, a * uni(rng) * size * g.flat, a * uni(rng) * size * g.flat};
+        };
+        c.target = random(1.5);
+        c.v[0] = random(1.5);
+        for (int m = 1; m < 4; ++m) {
+            c.v[m] = c.v[m - 1] + random(g.length);
+        }
+        const Vec d = random(1.0);
+        const double n = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+        c.dir = {d.x / n, d.y / n, d.z / n};
+        const double rc = ((i++ % 5) == 0) ? 0.0 : (0.05 + 0.04 * uni(rng)) * size;
+        c.rc2 = rc * rc;
+        c.scale = uni(rng);
+        c.shape = shape;
+    }
+    return cases;
+}
+
+void check_cases(const char* where, const Group& g, Shape shape, const std::vector<Case>& cases,
+                 const std::vector<Vec>& got) {
+    Real sum = 0;
+    Real worst = 0;
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const Reference ref = reference(cases[i]);
+        if (!(ref.magnitude > 0)) {
+            continue;
+        }
+        const Ext e = {Real(got[i].x) - ref.value.x, Real(got[i].y) - ref.value.y, Real(got[i].z) - ref.value.z};
+        const Real err = std::sqrt(dot(e, e)) / ref.magnitude;
+        sum += err * err;
+        worst = std::max(worst, err);
+        ++count;
+    }
+    const double rms = static_cast<double>(std::sqrt(sum / static_cast<Real>(count)));
+    std::cout << "  " << where << " " << g.name << ", shape " << static_cast<int>(shape) << ": rms " << rms
+              << ", worst " << static_cast<double>(worst) << "\n";
+    // Without extended precision the reference loses digits near the line of a segment.
+    TENUON_TEST_CHECK(rms <= kRmsLimit * (kExtended ? 1.0 : 1000.0));
+    TENUON_TEST_CHECK(static_cast<double>(worst) <= kWorstLimit * (kExtended ? 1.0 : 1000.0));
+}
+
+/// Cases whose result does not depend on rounding errors.
+std::vector<Case> make_exact_cases() {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const Vec o = {0.0, 0.0, 0.0};
+    const Vec x = {1.0, 0.0, 0.0};
+    const Vec y = {0.0, 1.0, 0.0};
+    return {
+        {o, {o, x, x, x}, x, 0.01, 1.0, Shape::Segment},                      // target on a node
+        {{2.0, 0.0, 0.0}, {o, x, x, x}, x, 0.0, 1.0, Shape::Segment},         // target on the line
+        {{0.5, 0.0, 0.0}, {o, x, x, x}, x, 0.0, 1.0, Shape::Segment},         // target on the segment
+        {y, {x, x, x, x}, x, 0.01, 1.0, Shape::Segment},                      // segment of length zero
+        {{2.0, 0.0, 0.0}, {o, x, x, x}, x, 0.0, 1.0, Shape::RayAdd},          // target on the ray
+        {y, {o, x, x, x}, x, 0.01, 0.0, Shape::Segment},                      // factor zero
+        {{nan, 0.0, 0.0}, {o, x, x, x}, x, 0.01, 1.0, Shape::Segment},
+        {{0.0, inf, 0.0}, {o, x, x, x}, x, 0.01, 1.0, Shape::Segment},
+        {y, {o, x, x, x}, {nan, 0.0, 0.0}, 0.01, 1.0, Shape::RayAdd},
+        {y, {o, x, x, x}, x, nan, 1.0, Shape::Segment},
+        {y, {o, x, x, x}, x, 0.01, nan, Shape::Segment},
+    };
+}
+
+void check_exact_cases(const std::vector<Vec>& got) {
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        if (i < 6U) {
+            TENUON_TEST_CHECK(got[i].x == 0.0 && got[i].y == 0.0 && got[i].z == 0.0);
+        } else {
+            TENUON_TEST_CHECK(std::isnan(got[i].x) && std::isnan(got[i].y) && std::isnan(got[i].z));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elementary functions
+// ---------------------------------------------------------------------------
+
+/// Largest value and root mean square of a relative error.
+struct Error {
+    Real worst = 0;
+    Real sum = 0;
+    int count = 0;
+
+    void add(Real value, Real ref) {
+        const Real e = std::fabs(value - ref) / std::fabs(ref);
+        worst = std::max(worst, e);
+        sum += e * e;
+        ++count;
+    }
+    void check(const char* name) const {
+        const double rms = static_cast<double>(std::sqrt(sum / static_cast<Real>(count)));
+        std::cout << "  host " << name << ": rms " << rms << ", worst " << static_cast<double>(worst) << "\n";
+        const double add = kExtended ? 0.0 : 3.0e-16;
+        TENUON_TEST_CHECK(rms <= 3.0e-17 + add);
+        TENUON_TEST_CHECK(static_cast<double>(worst) <= 2.3e-16 + add);
+    }
+};
+
+void test_elementary_functions() {
+    std::mt19937_64 rng(3U);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    Error root;
+    Error quotient;
+    for (int i = 0; i < 400000; ++i) {
+        const auto d = static_cast<fx::I64>(std::exp2(56.0 + 3.99 * uni(rng)));
+        root.add(static_cast<Real>(fx::root(d)), std::ldexp(std::sqrt(static_cast<Real>(d)), 32));
+
+        const auto u = static_cast<fx::U64>(std::exp2(50.0 + 11.99 * uni(rng)));
+        const auto v = static_cast<fx::U64>(std::exp2(56.0 + 5.99 * uni(rng)));
+        const fx::Quotient q = fx::quotient(u, v);
+        quotient.add(std::ldexp(static_cast<Real>(q.k), -31 - q.j), static_cast<Real>(u) / static_cast<Real>(v));
+
+        // A float64 number goes through the vector format and back without a change.
+        const double x = (uni(rng) - 0.5) * std::exp2(600.0 * (uni(rng) - 0.5));
+        const fx::I32 e = fx::exponent_field(x);
+        TENUON_TEST_CHECK(fx::to_double(fx::to_fixed(x, e, e), e - 1083, fx::make_factor(1.0)) == x);
+    }
+    root.check("root");
+    quotient.check("quotient");
+    // Subnormal and overflowing results.
+    const fx::Factor one = fx::make_factor(1.0);
+    TENUON_TEST_CHECK(fx::to_double(3, -1074, one) == 3.0 * std::numeric_limits<double>::denorm_min());
+    TENUON_TEST_CHECK(fx::to_double(-3, 1100, one) == -std::numeric_limits<double>::infinity());
+    TENUON_TEST_CHECK(fx::to_double(-3, 0, fx::make_factor(-2.0)) == 6.0);
+}
+
+#if TENUON_GPU_DEVICE_COMPILATION
+__global__ void evaluate_kernel(const Case* cases, Vec* out, int n) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        out[i] = evaluate(cases[i]);
+    }
+}
+
+std::vector<Vec> evaluate_on_gpu(const std::vector<Case>& cases) {
+    using namespace tenuon::core;
+    const Backend gpu = tenuon::test::gpu_backend();
+    Stream st(gpu);
+    const std::size_t n = cases.size();
+    DeviceBuffer<Case> in(n, st, gpu);
+    DeviceBuffer<Vec> out(n, st, gpu);
+    in.copy_from_host(cases.data(), n, st);
+    evaluate_kernel<<<static_cast<unsigned int>((n + 127U) / 128U), 128, 0, st.native_handle()>>>(
+        in.data(), out.data(), static_cast<int>(n));
+    TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+    st.synchronize();
+    std::vector<Vec> got(n);
+    out.copy_to_host(got.data(), n, st);
+    st.synchronize();
+    return got;
+}
+#endif
+
+std::vector<Vec> evaluate_on_host(const std::vector<Case>& cases) {
+    std::vector<Vec> got(cases.size());
+    std::transform(cases.begin(), cases.end(), got.begin(), [](const Case& c) { return evaluate(c); });
+    return got;
+}
+
+}  // namespace
+
+int main() {
+    test_elementary_functions();
+    for (const Group& g : kGroups) {
+        for (const Shape shape : {Shape::Segment, Shape::RayAdd, Shape::RaySubtract, Shape::Path}) {
+            const std::vector<Case> cases = make_cases(g, shape);
+            check_cases("host", g, shape, cases, evaluate_on_host(cases));
+#if TENUON_GPU_DEVICE_COMPILATION
+            if (tenuon::test::has_gpu()) {
+                check_cases(tenuon::test::gpu_label(), g, shape, cases, evaluate_on_gpu(cases));
+            }
+#endif
+        }
+    }
+    check_exact_cases(evaluate_on_host(make_exact_cases()));
+#if TENUON_GPU_DEVICE_COMPILATION
+    if (tenuon::test::has_gpu()) {
+        check_exact_cases(evaluate_on_gpu(make_exact_cases()));
+    }
+#endif
+    std::cout << "test_fixed_point: passed\n";
+    return 0;
+}
+
+#endif  // !defined(__CUDACC__)
