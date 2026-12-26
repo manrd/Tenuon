@@ -229,7 +229,7 @@ def _finished_run(folder, records):
         rocm._write(rocm.row_file(folder, rec["operator"], rec["size"], rec["dtype"]), rec)
     rocm._write(folder / "environment.json", {
         "environment": _ENVIRONMENT, "controls": [{"check": "a control", "result": "ok"}], "availability": {},
-        "cpu_threads": {"tenuon_cpu": 6},
+        "cpu_threads": {"tenuon_cpu": 6}, "idle": {"cores": 1.95, "busy_ms": 0.0612, "pause_ms": 0.587},
     })
 
 
@@ -250,8 +250,8 @@ def test_run_writes_the_matrix_and_the_report(tmp_path, monkeypatch, capsys):
     assert "null" not in text and "NaN" not in text
     report = (tmp_path / "report.md").read_text(encoding="utf-8")
     for part in ("ROCm gate report", "## Measurement method", "## Rows that do not pass", "Warp: not available on ROCm",
-                 "a control", "6 threads", "ventorum_torch"):
-        assert part in report
+                 "a control", "6 threads", "ventorum_torch", "1.9 CPU cores", "0.06 ms", "0.59 ms"):
+        assert part in " ".join(report.split())
     assert "None" not in report and "\u2014" not in report
     assert socket.gethostname().lower() not in (text + report).lower()
     assert "2 of 2 rows pass" in capsys.readouterr().out

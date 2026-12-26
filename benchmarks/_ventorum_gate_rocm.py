@@ -23,6 +23,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import textwrap
 import time
 import traceback
 from collections.abc import Callable
@@ -815,7 +816,7 @@ def _environment(cfg: dict[str, Any], snapshot: adapters.Snapshot | None) -> dic
     elif env["tenuon_commit"] == "unknown":
         env["tenuon_commit"] = str(tenuon.build_info().get("git_commit") or "unknown")
     env["tenuon_version"] = str(tenuon.__version__)
-    record: dict[str, Any] = {"environment": env, "controls": _controls(tenuon, torch)}
+    record: dict[str, Any] = {"environment": env, "idle": _idle_state(torch), "controls": _controls(tenuon, torch)}
     record["availability"] = dict(snapshot.notes) if snapshot is not None else {}
     record["cpu_threads"] = {"tenuon_cpu": int(tenuon.get_num_threads())}
     if snapshot is not None:
@@ -823,6 +824,38 @@ def _environment(cfg: dict[str, Any], snapshot: adapters.Snapshot | None) -> dic
             adapters.set_threads(int(cfg["consumer_threads"]))
         record["cpu_threads"]["consumer"] = adapters.threads()
     return record
+
+
+def _idle_state(torch: Any) -> dict[str, float]:
+    """Measure the two reasons for the timing method.
+
+    Returns
+    -------
+    dict of str to float
+        ``cores``: the CPU cores that this process uses while it only waits. ``busy_ms``
+        and ``pause_ms``: the time of a small kernel call directly after other calls and
+        after a pause.
+    """
+    x = torch.ones(64, device="cuda")
+
+    def call() -> float:
+        t0 = time.perf_counter()
+        x.add_(1.0)
+        torch.cuda.synchronize()
+        return (time.perf_counter() - t0) * 1.0e3
+
+    def after(pause_s: float) -> float:
+        for _ in range(2 * RAMP_CALLS[1]):
+            call()
+        if pause_s:
+            time.sleep(pause_s)
+        return call()
+
+    busy, pause = (statistics.median(after(p) for _ in range(15)) for p in (0.0, IDLE_S))
+    cpu, wall = time.process_time(), time.perf_counter()
+    time.sleep(0.3)
+    cores = (time.process_time() - cpu) / (time.perf_counter() - wall)
+    return {"cores": cores, "busy_ms": busy, "pause_ms": pause}
 
 
 def _controls(tenuon: Any, torch: Any) -> list[dict[str, str]]:
@@ -1214,63 +1247,74 @@ def compensated_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: (r["operator"], r["size"], r["path"]))
 
 
-def method_lines(config: dict[str, Any], cpu_threads: dict[str, int] | None = None) -> list[str]:
-    """Return the description of the timing method for the report."""
-    count = {"tenuon_cpu": "all", "consumer": "all", **(cpu_threads or {})}
-    choice = "the count of the option `--consumer-threads`" if config.get("consumer_threads") else "their default"
-    return [
-        "- Two fresh processes measure each row. One holds the CPU competitors and the other one holds the",
-        "  device competitors. The cold time is the first call of a competitor in its process. The warm time",
-        "  is the second call, directly after the first call. The calls of Tenuon come last.",
-        "- The ROCm runtime can keep threads that wait in a busy loop and take CPU cores (for example in WSL).",
-        "  So the process of the CPU competitors and the main process have no device context. In the steady",
-        "  rounds each process is paused while the other one runs.",
-        "- The time of a device competitor is the wall time between two device synchronizations. It holds",
-        "  the hand-over of the arrays and the allocation of the output. The inputs are on the device.",
-        f"- The steady time is the median of {config['rounds']} rounds after {config['warmup']} warm-up rounds."
-        " The rounds alternate the competitors and change their order.",
-        "- The GPU goes to a power-saving state after about 1 ms without work. The next kernel then waits",
-        "  about 0.5 ms. So each timed steady call of every competitor directly follows untimed calls of the",
-        f"  same competitor: {RAMP_CALLS[0]} to {RAMP_CALLS[1]} calls, until {RAMP_S * 1e3:.0f} ms pass. A competitor makes"
-        f" one untimed call if a call needs more than {RAMP_S * 1e3:.0f} ms,",
-        f"  and none if it needs more than {LONG_S * 1e3:.0f} ms.",
-        "- The worker threads of a CPU competitor continue to spin for some milliseconds. So a wait of"
-        f" {IDLE_S * 1e3:.0f} ms follows",
-        f"  each CPU competitor. The LLVM OpenMP threads of the Tenuon CPU backend get a spin time of {BLOCK_MS} ms",
-        "  (`KMP_BLOCKTIME`). This is longer than each gap between two consecutive calls, so it does not change",
-        "  their speed.",
-        "- Tenuon and all contenders get all rounds. A competitor with a warm time above"
-        f" {SLOW_MS:.0f} ms is not a contender",
-        f"  when it is more than {SLOW_FACTOR} times slower than the best competitor, or when the best competitor is more",
-        f"  than {SLOW_FACTOR} times slower than Tenuon. It gets the rounds that fit in {SLOW_S:.0f} s, and at least"
-        f" {SLOW_ROUNDS} rounds.",
-        f"- The CPU kernels of the consumer use {count['consumer']} threads ({choice}). The Tenuon CPU backend uses",
-        f"  {count['tenuon_cpu']} threads (its default). An OpenMP kernel that uses all cores can wait for a delayed thread.",
-        "  Then a smaller thread count is faster for small sizes. The option `--consumer-threads` measures this.",
-        "- All competitors of a float32 row and the float64 reference use the same rounded input values.",
-        "- The time of Tenuon for a polygon operator includes the panel geometry. The PyTorch competitor",
-        "  gets the prepared geometry.",
-    ]
+def _bullets(texts: list[str]) -> list[str]:
+    """Return the lines of a Markdown list."""
+    wrap = {"width": 100, "subsequent_indent": "  ", "break_long_words": False, "break_on_hyphens": False}
+    return [line for text in texts for line in textwrap.wrap("- " + text, **wrap)]
+
+
+def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
+    """Return the description of the timing method for the report.
+
+    *record* is the environment record. Its optional part ``idle`` has the measured
+    reasons for the method (see :func:`_idle_state`).
+    """
+    count = {"tenuon_cpu": "all", "consumer": "all", **record.get("cpu_threads", {})}
+    choice = "the value of `--consumer-threads`" if config.get("consumer_threads") else "its default"
+    idle, cores, wake = record.get("idle"), "", ""
+    if idle:
+        cores = f" In this run an idle process with a device context used {idle['cores']:.1f} CPU cores."
+        wake = (f" In this run a small kernel call needed {idle['busy_ms']:.2f} ms directly after other calls and"
+                f" {idle['pause_ms']:.2f} ms after a pause of {IDLE_S * 1e3:.0f} ms.")
+    return _bullets([
+        "Two fresh processes measure each row. One holds the CPU competitors and the other one holds the device"
+        " competitors. The cold time is the first call of a competitor in its process. The warm time is the second"
+        " call, directly after the first call. The calls of Tenuon come last.",
+        "The threads of the ROCm runtime can wait in a busy loop and take CPU cores." + cores + " So the process of"
+        " the CPU competitors and the main process have no device context. In the steady rounds each process is paused"
+        " while the other one runs.",
+        "The time of a device competitor is the wall time between two device synchronizations. It holds the hand-over"
+        " of the arrays and the allocation of the output. The inputs are on the device.",
+        f"The steady time is the median of {config['rounds']} rounds after {config['warmup']} warm-up rounds. The"
+        " rounds alternate the competitors and change their order.",
+        "The GPU saves power when it has no work, and the next kernel then starts late." + wake + " So each timed"
+        " steady call of every competitor directly follows untimed calls of the same competitor:"
+        f" {RAMP_CALLS[0]} to {RAMP_CALLS[1]} calls, until {RAMP_S * 1e3:.0f} ms pass. A competitor makes one untimed"
+        f" call if a call needs more than {RAMP_S * 1e3:.0f} ms, and none if it needs more than {LONG_S * 1e3:.0f} ms.",
+        "The worker threads of a CPU competitor continue to spin for some milliseconds. So a wait of"
+        f" {IDLE_S * 1e3:.0f} ms follows each CPU competitor. The LLVM OpenMP threads of the Tenuon CPU backend get a"
+        f" spin time of {BLOCK_MS} ms (`KMP_BLOCKTIME`). This is longer than each gap between two consecutive calls,"
+        " so it does not change their speed.",
+        f"Tenuon and all contenders get all rounds. A competitor with a warm time above {SLOW_MS:.0f} ms is not a"
+        f" contender when it is more than {SLOW_FACTOR} times slower than the best competitor, or when the best"
+        f" competitor is more than {SLOW_FACTOR} times slower than Tenuon. It gets the rounds that fit in"
+        f" {SLOW_S:.0f} s, and at least {SLOW_ROUNDS} rounds.",
+        f"The CPU kernels of the consumer use {count['consumer']} threads ({choice}). The Tenuon CPU backend uses"
+        f" {count['tenuon_cpu']} threads (its default). An OpenMP kernel that uses all cores can wait for a delayed"
+        " thread. Then a smaller thread count is faster. The option `--consumer-threads` measures this.",
+        "All competitors of a float32 row and the float64 reference use the same rounded input values.",
+        "The time of Tenuon for a polygon operator includes the panel geometry. The PyTorch competitor gets the"
+        " prepared geometry.",
+    ])
 
 
 def note_lines(payload: dict[str, Any]) -> list[str]:
     """Return the availability notes of the report."""
     state = payload.get("availability", {})
     cython = state.get("ventorum_cython_cpu", "not built")
-    lines = [
-        "- Warp: not available on ROCm. `ventorum_warp` is not a competitor.",
-        f"- `ventorum_cython_cpu`: {cython}" + (" outside the snapshot." if cython == "built" else "."),
-        "- `ventorum_numpy_cpu`: only for functions without a compiled CPU kernel, up to size"
+    return _bullets([
+        "Warp: not available on ROCm. `ventorum_warp` is not a competitor.",
+        f"`ventorum_cython_cpu`: {cython}" + (" outside the snapshot." if cython == "built" else "."),
+        "`ventorum_numpy_cpu`: only for functions without a compiled CPU kernel, up to size"
         f" {adapters.NUMPY_LIMIT}.",
-        "- The compensated float32 kernels of the consumer (`ventorum/gpu/compensated.py`) are Warp code. They",
-        "  cannot run on ROCm. The section on compensated sums compares with its float32 PyTorch path.",
-        "- Tenuon has no fused normal evaluation for open polylines. The row"
-        " `biot_savart_closed_loop_normal_eval` covers the fused form.",
-        "- The consumer has no algebraic core for segments and rays, and no cutoff core for rays.",
-        "- The matrix-free polygon operators of Tenuon are float64 only, so they have no float32 rows.",
-    ]
-    lines += [f"- `{k}`: {v}" for k, v in sorted(state.items()) if k != "ventorum_cython_cpu"]
-    return lines
+        "The compensated float32 kernels of the consumer (`ventorum/gpu/compensated.py`) are Warp code. They cannot"
+        " run on ROCm. The section on compensated sums compares with its float32 PyTorch path.",
+        "Tenuon has no fused normal evaluation for open polylines. The row `biot_savart_closed_loop_normal_eval`"
+        " covers the fused form.",
+        "The consumer has no algebraic core for segments and rays, and no cutoff core for rays.",
+        "The matrix-free polygon operators of Tenuon are float64 only, so they have no float32 rows.",
+        *(f"`{k}`: {v}" for k, v in sorted(state.items()) if k != "ventorum_cython_cpu"),
+    ])
 
 
 def _collect(folder: Path, rows: list[tuple[str, int, str]]) -> list[dict[str, Any]]:
@@ -1345,7 +1389,7 @@ def run(args: argparse.Namespace, gate: Any) -> int:
         "row_notes": [f"`{r['operator']}` n={r['size']} {r['dtype']}: {n}" for r in records for n in r["notes"]],
         "missing": len(rows) - len(records), "seconds": sum(r["seconds"] for r in records),
     }
-    payload["method"] = method_lines(payload["config"], base.get("cpu_threads"))
+    payload["method"] = method_lines(payload["config"], base)
     payload["coverage"] = note_lines(payload)
     payload["failing"] = failing_table(matrix_rows, payload["tolerance"])
     out_json.write_text(json.dumps({k: payload[k] for k in ("schema", "environment", "tolerance", "rows")}, indent=2,

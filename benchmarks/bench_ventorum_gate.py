@@ -1837,6 +1837,18 @@ def _render_report(payload: dict[str, Any]) -> str:
     stats = payload["summary"]
     is_rocm = env.get("backend") == "rocm" or payload.get("config", {}).get("backend") == "rocm"
     title = "# Tenuon v0.9 ROCm gate report" if is_rocm else "# Tenuon v0.8 CUDA gate report"
+    cold = "measured in fresh processes for each row" if is_rocm else "measured in one worker process per row"
+    if is_rocm:
+        lu_note = [
+            "- `DenseLU` float64 rows set `mixed_precision=True`. The ROCm backend selects the method.",
+            "  The error column is the float64 backward error of the solution.",
+        ]
+    else:
+        lu_note = [
+            "- `DenseLU` float64 rows use `DenseLU(\"float64\", mixed_precision=True)`: a float32 LU",
+            "  with float64 iterative refinement (float64 LU below 256 rows). The error column is the",
+            "  float64 backward error of the solution.",
+        ]
     lines = [
         title,
         "",
@@ -1861,12 +1873,10 @@ def _render_report(payload: dict[str, Any]) -> str:
         "",
         f"- Rounds (steady): `{payload['config']['rounds']}`",
         f"- Warm-up rounds: `{payload['config']['warmup']}`",
-        f"- Cold regime: `{'measured in one worker process per row' if payload['config']['cold'] else 'not measured'}`",
+        f"- Cold regime: `{cold if payload['config']['cold'] else 'not measured'}`",
         f"- Consumer snapshot: `{'loaded from --ventorum-path' if payload['config']['ventorum'] else 'absent'}`",
         "- Timing: end-to-end wall time of one call (synchronize, call, synchronize), in milliseconds.",
-        "- `DenseLU` float64 rows use `DenseLU(\"float64\", mixed_precision=True)`: a float32 LU",
-        "  with float64 iterative refinement (float64 LU below 256 rows). The error column is the",
-        "  float64 backward error of the solution.",
+        *lu_note,
     ]
     if payload.get("method"):
         lines += ["", "## Measurement method", "", *payload["method"]]
