@@ -1,0 +1,1241 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""ROCm rows of bench_ventorum_gate.py: operator table, measurement and run loop.
+
+A row server imports PyTorch, Numba and the consumer snapshot. It does not import
+Tenuon and does not use the device. It forks one fresh child process per row, so the
+cold regime starts from a new Tenuon import and a new HIP context, and a row costs a
+fraction of a second plus its measurement. A platform without ``os.fork`` gets one new
+interpreter per row.
+
+Each finished row is a JSON file in the folder ``<matrix>.rows``. A run with
+``--resume`` skips these rows, so a run can stop and continue.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import math
+import os
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import traceback
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+import _ventorum_gate_adapters as adapters
+from _ventorum_gate_adapters import Comp
+
+#: Exit code of a run that stopped at its time budget with rows left.
+EXIT_PARTIAL = 75
+#: Error value of an output that is not finite (JSON has no NaN).
+NOT_FINITE = 1.0e300
+
+# Measurement method. The report describes these values.
+IDLE_S = 0.030  # wait after a CPU competitor: its worker threads stop to spin
+RAMP_S = 0.010  # duration of the untimed calls before a timed call
+RAMP_CALLS = 10  # largest number of the untimed calls before a timed call
+LONG_S = 0.100  # a call of this duration needs no untimed call before it
+SLOW_FACTOR = 2.5  # ratio of two times that no noise can change
+SLOW_MS = 5.0  # a competitor with a shorter call always gets all rounds
+SLOW_S = 1.0  # total time of the steady rounds of a competitor that is not a contender
+SLOW_ROUNDS = 3  # smallest number of these rounds
+ROW_TIMEOUT_S = 600.0
+RESERVE_LIMIT = 3 << 30  # larger PyTorch caches go back to the device between competitors
+CASES_PER_BATCH = 8
+CHAINS_PER_BATCH = 16
+RIGHT_SIDES = 6
+
+EVAL = (64, 160, 960, 4000, 16000)
+MATRIX = (64, 160, 960, 4000, 8000)
+TENSOR = (64, 160, 960, 2000, 4000)
+BATCH = (64, 160, 480, 960, 2000)
+PLANE = (64, 160, 512, 960, 2000)
+CHAIN = (16, 32, 64, 128, 256)
+SOLVE = (64, 160, 960, 2000, 4000)
+SOLVE_BATCH = (64, 128, 256, 512, 960)
+BOTH = ("float64", "float32")
+
+
+# --------------------------------------------------------------------------
+# Inputs (the generators of the gate script, plus what the ROCm rows add)
+# --------------------------------------------------------------------------
+def _polyline_inputs(gate: Any, n: int) -> dict[str, Any]:
+    x = gate._polyline_inputs(n)
+    rng = np.random.default_rng(gate.SEED + 1000 + n)
+    angle = np.linspace(-0.1, 0.1, CASES_PER_BATCH)
+    rays = np.stack([np.cos(angle), np.zeros_like(angle), np.sin(angle)], axis=1)
+    return {
+        **x,
+        "sources": np.ascontiguousarray(x["vertices"][:, 0]),
+        "axis": np.array([1.0, 0.0, 0.0]),
+        "ray_dirs": rays,
+        "axes": rays.copy(),
+        "strengths": rng.uniform(-2.0, 2.0, size=(CASES_PER_BATCH, n)),
+    }
+
+
+def _polygon_inputs(gate: Any, n: int) -> dict[str, Any]:
+    x = gate._polygon_inputs(n)
+    other = x["corners"].copy()
+    other[:, :, 0] += 2.2
+    other[:, :, 1] *= -1.0
+    rng = np.random.default_rng(gate.SEED + 1100 + n)
+    return {**x, "corners_b": other, "mu": rng.normal(size=x["sigma"].shape)}
+
+
+def _plane_inputs(gate: Any, n: int) -> dict[str, Any]:
+    rng = np.random.default_rng(gate.SEED + 1200 + n)
+    return {**gate._panel2d_inputs(n), "strength_1": rng.normal(size=n), "strength_2": rng.normal(size=n)}
+
+
+def _on_segment_inputs(gate: Any, n: int) -> dict[str, Any]:
+    """Return targets on the segments with a normal distance of round-off size of both signs."""
+    x = _plane_inputs(gate, n)
+    along = x["seg_end"] - x["seg_start"]
+    normal = np.stack([along[:, 1], -along[:, 0]], axis=1)
+    side = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)[:, None]
+    return {**x, "targets": 0.5 * (x["seg_start"] + x["seg_end"]) + 1.0e-15 * side * normal}
+
+
+def _layout_inputs(gate: Any, n: int) -> dict[str, Any]:
+    rng = np.random.default_rng(gate.SEED + 1300 + n)
+    return {"a": rng.standard_normal((n, n)), "b": rng.standard_normal((n, n))}
+
+
+def block_topology(n: int, split: int, wall: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the elimination order (n,) and the two parents (n, 2) of each block row.
+
+    The blocks before *split* go backward and the blocks after it go forward, with two
+    parents each. The block *wall* joins the two ends, and the blocks after it are a
+    simple chain.
+    """
+    g = np.arange(n)
+    order = np.where(g <= split, split - g, g).astype(np.int64)
+    parents = np.full((n, 2), -1, dtype=np.int64)
+    for k in range(1, 3):
+        back = np.where(g + k <= split, g + k, -1)
+        ahead = np.where(g - k > split, g - k, -1)
+        parents[:, k - 1] = np.where(g <= split, back, ahead)
+    tail = g > wall
+    parents[tail] = np.stack([g[tail] - 1, np.full(int(tail.sum()), -1)], axis=1)
+    if wall < n:
+        parents[wall] = (0, wall - 1)
+    return order, parents
+
+
+def _block_inputs(split: Callable[[int], int], wall: Callable[[int], int]) -> Callable[[Any, int], dict[str, Any]]:
+    def make(gate: Any, n: int) -> dict[str, Any]:
+        rng = np.random.default_rng(gate.SEED + 1400 + n)
+        batch, s, w = CHAINS_PER_BATCH, split(n), wall(n)
+        order, parents = block_topology(n, s, w)
+        jac = np.zeros((batch, 3 * n, 3 * n))
+        for g in range(n):
+            rows = slice(3 * g, 3 * g + 3)
+            jac[:, rows, 1::3] = 0.05 * rng.standard_normal((batch, 3, n))
+            for u, scale in ((g, 1.0), *((int(p), 0.25) for p in parents[g] if p >= 0)):
+                jac[:, rows, 3 * u] = scale * rng.standard_normal((batch, 3))
+                jac[:, rows, 3 * u + 2] = scale * rng.standard_normal((batch, 3))
+        index = np.arange(3 * n)
+        jac[:, index, index] += 6.0
+        return {
+            "jac": jac, "rhs": rng.standard_normal((batch, 3 * n)),
+            "order": np.tile(order, (batch, 1)), "parents": np.tile(parents, (batch, 1, 1)),
+            "split": np.full(batch, s, dtype=np.int64), "wall": np.array([w], dtype=np.int64),
+        }
+
+    return make
+
+
+def _solve_inputs(batch: int | None) -> Callable[[Any, int], dict[str, Any]]:
+    def make(gate: Any, n: int) -> dict[str, Any]:
+        rng = np.random.default_rng(gate.SEED + 1500 + n)
+        lead = () if batch is None else (batch,)
+        a = rng.standard_normal((*lead, n, n)) / math.sqrt(n) + 4.0 * np.eye(n)
+        return {"a": a, "b": rng.standard_normal((*lead, n, RIGHT_SIDES))}
+
+    return make
+
+
+# --------------------------------------------------------------------------
+# Tenuon calls. A binder gets the module tenuon.ops, the inputs and the row dtype and
+# returns the call to time.
+# --------------------------------------------------------------------------
+Binder = Callable[[Any, dict[str, Any], str], Callable[[], Any]]
+
+
+def _value(x: dict[str, Any], key: Any) -> Any:
+    if not isinstance(key, str):
+        return key
+    if key == "n_cols":
+        return int(np.asarray(x[key]).reshape(-1)[0])
+    if key == "axis":
+        return tuple(float(v) for v in x[key])
+    return x[key]
+
+
+def _call(function: str, args: tuple[Any, ...], arrays: dict[str, str] | None = None, *, groups: bool = False,
+          out: bool = False, **fixed: Any) -> Binder:
+    """Bind one operator: array arguments by input key, fixed options by value."""
+
+    def bind(ops: Any, x: dict[str, Any], dtype: str) -> Callable[[], Any]:
+        fn = getattr(ops, function)
+        pos = tuple(_value(x, k) for k in args)
+        kw = {name: _value(x, key) for name, key in (arrays or {}).items()} | fixed
+        if groups:
+            kw |= {k: x[k] for k in ("src_group", "target_group", "target_rc2")} | {"use_cross_group": True}
+        if out:
+            kw["out_dtype"] = dtype
+        return lambda: fn(*pos, **kw)
+
+    return bind
+
+
+def _polygon_call(function: str, sets: tuple[str, ...] = ("corners",), args: tuple[Any, ...] = (), *,
+                  listed: bool = False, out: bool = False, **fixed: Any) -> Binder:
+    """Bind one polygon operator. The panel geometry is a part of the timed call."""
+
+    def bind(ops: Any, x: dict[str, Any], dtype: str) -> Callable[[], Any]:
+        fn, geometry = getattr(ops, function), ops.precompute_polygons_3d
+        targets, corners = x["targets"], [x[k] for k in sets]
+        tail = tuple(_value(x, k) for k in args)
+        kw = {"far_field_ratio": adapters.FAR_RATIO, **fixed}
+        if out:
+            kw["out_dtype"] = dtype
+        if listed:
+            return lambda: fn(targets, [geometry(c) for c in corners], *tail, **kw)
+        return lambda: fn(targets, *[geometry(c) for c in corners], *tail, **kw)
+
+    return bind
+
+
+def _vjp_call(chained: bool) -> Binder:
+    def bind(ops: Any, x: dict[str, Any], dtype: str) -> Callable[[], Any]:
+        gate = importlib.import_module("bench_ventorum_gate")
+        return lambda: gate._tenuon_vjp(x, chained)
+
+    return bind
+
+
+def _lu_call(trans: bool) -> Binder:
+    """Bind DenseLU as the gate does for CUDA: float64 rows use the mixed-precision mode."""
+
+    def bind(ops: Any, x: dict[str, Any], dtype: str) -> Callable[[], Any]:
+        a, b = x["a"], x["b"]
+        a_work, b_work = a.clone(), b.clone()
+        lu = ops.DenseLU(dtype, mixed_precision=(dtype == "float64"))
+
+        def call() -> Any:
+            a_work.copy_(a)
+            b_work.copy_(b)
+            lu.factorize(a_work)
+            lu.solve(b_work, trans=trans)
+            return b_work
+
+        return call
+
+    return bind
+
+
+def _lu_batch_call(ops: Any, x: dict[str, Any], dtype: str) -> Callable[[], Any]:
+    a, b = x["a"], x["b"]
+    a_work, b_work = a.clone(), b.clone()
+
+    def call() -> Any:
+        a_work.copy_(a)
+        b_work.copy_(b)
+        return ops.dense_lu_batch_solve(a_work, b_work)[0]
+
+    return call
+
+
+# --------------------------------------------------------------------------
+# Operator table
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Op:
+    """One operator of the ROCm gate.
+
+    ``family`` and ``options`` select the builder of the consumer competitors.
+    ``wide`` keeps float64 inputs in the float32 rows (float32 output only). ``solve``
+    marks the dense solves: backward error, column-major inputs, no CPU backend.
+    """
+
+    name: str
+    sizes: tuple[int, ...]
+    make: Callable[[Any, int], dict[str, Any]]
+    bind: Binder
+    family: str
+    options: dict[str, Any] = field(default_factory=dict)
+    dtypes: tuple[str, ...] = BOTH
+    wide: bool = False
+    solve: str = ""
+    pick: Callable[[Any], Any] | None = None
+
+
+_OL = "biot_savart_open_polyline_"
+_CL = "biot_savart_closed_loop_"
+_LP = "laplace_polygon_"
+_L2 = "laplace_2d_segment_"
+_SUM = {"ray_dir": "ray_dir", "strength": "strength", "rc2": "rc2"}
+_MAT = {"ray_dir": "ray_dir", "scale": "sign", "rc2": "rc2"}
+_PLAIN = {"ray_dir": "ray_dir", "rc2": "rc2"}
+_COL = {"col_index": "column", "n_cols": "n_cols"}
+_TV = ("targets", "vertices")
+_TNV = ("targets", "normals", "vertices")
+_PROJ = ("targets", "normals", "sources", "strength", "axis", "rc2")
+_SEG = ("targets", "seg_a", "seg_b", "strength", "rc")
+_PLANE = ("targets", "seg_start", "seg_end")
+_F32 = ("float32",)
+_F64 = ("float64",)
+
+
+def _table() -> dict[str, Op]:
+    def loops(gate: Any, n: int) -> dict[str, Any]:
+        return gate._closed_loop_inputs(n)
+
+    def segments(gate: Any, n: int) -> dict[str, Any]:
+        return gate._segment_inputs(n)
+
+    def rays(gate: Any, n: int) -> dict[str, Any]:
+        return gate._ray_inputs(n)
+
+    def lines(gate: Any, n: int) -> dict[str, Any]:
+        return gate._line_singularity_inputs(n)
+
+    def vjp(chained: bool) -> Callable[[Any, int], dict[str, Any]]:
+        return lambda gate, n: gate._vjp_inputs(n, n, chained)
+
+    line, poly, plane, layout = _polyline_inputs, _polygon_inputs, _plane_inputs, _layout_inputs
+    ops = [
+        Op(_OL + "eval", EVAL, line, _call(_OL + "eval", _TV, _SUM, groups=True), "polyline", {"kind": "eval"}),
+        Op(_OL + "matrix", MATRIX, line, _call(_OL + "matrix", _TNV, _MAT | _COL, groups=True), "polyline",
+           {"kind": "matrix", "columns": True}),
+        Op(_OL + "matrix_plain", MATRIX, line, _call(_OL + "matrix", _TNV, _PLAIN), "polyline",
+           {"kind": "matrix", "plain": True}),
+        Op(_OL + "tensor", TENSOR, line, _call(_OL + "tensor", _TV, _MAT, groups=True), "polyline", {"kind": "tensor"}),
+        Op(_OL + "tensor_columns", TENSOR, line, _call(_OL + "tensor", _TV, _MAT | _COL, groups=True), "polyline",
+           {"kind": "tensor", "columns": True}),
+        Op("biot_savart_2d_proj", EVAL, line, _call("biot_savart_2d_proj", _PROJ, groups=True), "projected"),
+        # float64 geometry with float32 output, and float64 accumulation of float32 inputs.
+        Op(_OL + "eval_mixed", EVAL, line, _call(_OL + "eval", _TV, _SUM, groups=True, out=True), "polyline",
+           {"kind": "eval"}, _F32, wide=True),
+        Op(_OL + "matrix_mixed", MATRIX, line, _call(_OL + "matrix", _TNV, _MAT | _COL, groups=True, out=True),
+           "polyline", {"kind": "matrix", "columns": True}, _F32, wide=True),
+        Op(_OL + "tensor_mixed", TENSOR, line, _call(_OL + "tensor", _TV, _MAT, groups=True, out=True), "polyline",
+           {"kind": "tensor"}, _F32, wide=True),
+        Op("biot_savart_2d_proj_mixed", EVAL, line, _call("biot_savart_2d_proj", _PROJ, groups=True, out=True),
+           "projected", {}, _F32, wide=True),
+        Op(_OL + "eval_acc64", EVAL, line, _call(_OL + "eval", _TV, _SUM, groups=True, accumulate="float64"),
+           "polyline", {"kind": "eval"}, _F32),
+        Op("biot_savart_2d_proj_acc64", EVAL, line,
+           _call("biot_savart_2d_proj", _PROJ, groups=True, accumulate="float64"), "projected", {}, _F32),
+        Op(_OL + "eval_batch", BATCH, line, _call(_OL + "eval_batch", (*_TV, "ray_dirs", "strengths"), {"rc2": "rc2"}),
+           "polyline", {"kind": "eval", "batch": True}),
+        Op(_OL + "matrix_batch", BATCH, line, _call(_OL + "matrix_batch", (*_TNV, "ray_dirs"), {"rc2": "rc2"}),
+           "polyline", {"kind": "matrix", "batch": True}),
+        Op(_OL + "tensor_batch", BATCH, line, _call(_OL + "tensor_batch", (*_TV, "ray_dirs"), {"rc2": "rc2"}),
+           "polyline", {"kind": "tensor", "batch": True}),
+        Op("biot_savart_2d_proj_batch", BATCH, line,
+           _call("biot_savart_2d_proj_batch", ("targets", "normals", "sources", "strengths", "axes"), {"rc2": "rc2"}),
+           "projected", {"batch": True}),
+        Op(_CL + "eval", EVAL, loops, _call(_CL + "eval", ("targets", "corners"), {"weight": "weight", "rc2": "rc2"}),
+           "closed_loop", {"kind": "eval"}),
+        Op(_CL + "normal_eval", EVAL, loops,
+           _call(_CL + "normal_eval", ("targets", "normals", "corners"), {"weight": "weight", "rc2": "rc2"}),
+           "closed_loop", {"kind": "normal_eval"}),
+        Op(_CL + "matrix", MATRIX, loops, _call(_CL + "matrix", ("targets", "normals", "corners"), {"rc2": "rc2"}),
+           "closed_loop", {"kind": "matrix"}),
+        Op(_CL + "tensor", TENSOR, loops, _call(_CL + "tensor", ("targets", "corners"), {"rc2": "rc2"}),
+           "closed_loop", {"kind": "tensor"}),
+        Op("biot_savart_segment_eval", EVAL, segments, _call("biot_savart_segment_eval", _SEG), "filament",
+           {"shape": "segment", "kind": "eval"}),
+        Op("biot_savart_segment_eval_cutoff", EVAL, segments,
+           _call("biot_savart_segment_eval", _SEG, regularization="cutoff"), "cutoff_segment"),
+        Op("biot_savart_segment_matrix", MATRIX, segments,
+           _call("biot_savart_segment_matrix", ("targets", "normals", "seg_a", "seg_b", "rc")), "filament",
+           {"shape": "segment", "kind": "matrix"}),
+        Op("biot_savart_ray_eval", EVAL, rays,
+           _call("biot_savart_ray_eval", ("targets", "origin", "direction", "strength", "rc")), "filament",
+           {"shape": "ray", "kind": "eval"}),
+        Op("biot_savart_ray_matrix", MATRIX, rays,
+           _call("biot_savart_ray_matrix", ("targets", "normals", "origin", "direction", "rc")), "filament",
+           {"shape": "ray", "kind": "matrix"}),
+        Op(_OL + "vjp", TENSOR, vjp(False), _vjp_call(False), "polyline_vjp", {"chained": False}),
+        Op(_OL + "vjp_chained", TENSOR, vjp(True), _vjp_call(True), "polyline_vjp", {"chained": True}),
+        Op("biot_savart_2d_proj_vjp", TENSOR, vjp(False),
+           _call("biot_savart_2d_proj_vjp", ("targets", "target_vec", "p2d_src", "p2d_str", "axis", "adj_2d"),
+                 {"rc2": "src_rc2"}, groups=True), "projected_vjp"),
+        Op(_LP + "matrices", TENSOR, poly, _polygon_call(_LP + "matrices", out=True), "polygons",
+           {"kind": "matrices"}, wide=True),
+        Op(_LP + "matrices_double_only", TENSOR, poly,
+           _polygon_call(_LP + "matrices", out=True, want_single=False), "polygons", {"kind": "double"}, wide=True,
+           pick=lambda out: out[0]),
+        Op(_LP + "matrices_single_only", TENSOR, poly,
+           _polygon_call(_LP + "matrices", out=True, want_double=False), "polygons", {"kind": "single"}, wide=True,
+           pick=lambda out: out[1]),
+        Op(_LP + "eval", TENSOR, poly, _polygon_call(_LP + "eval", args=("sigma", "mu")), "polygons",
+           {"kind": "eval"}, _F64),
+        Op(_LP + "single_matvec", MATRIX, poly, _polygon_call(_LP + "single_matvec", args=("sigma6",)), "polygons",
+           {"kind": "single_matvec"}, _F64),
+        Op(_LP + "double_matvec", MATRIX, poly, _polygon_call(_LP + "double_matvec", args=("sigma6",)), "polygons",
+           {"kind": "double_matvec"}, _F64),
+        Op(_LP + "pair_matvec", MATRIX, poly,
+           _polygon_call(_LP + "pair_matvec", ("corners", "corners_b"), (-1.0, "sigma6")), "polygons",
+           {"kind": "pair_matvec"}, _F64),
+        Op(_LP + "pair_system", TENSOR, poly,
+           _polygon_call(_LP + "pair_system", ("corners", "corners_b"), (-1.0, "sigma6"), out=True), "polygons",
+           {"kind": "pair_system"}, wide=True),
+        Op(_LP + "double_sets", TENSOR, poly,
+           _polygon_call(_LP + "double_sets", ("corners", "corners_b"), listed=True, out=True), "polygons",
+           {"kind": "sets"}, wide=True),
+        Op(_LP + "velocity_single", TENSOR, poly, _polygon_call(_LP + "velocity_single", out=True), "polygons",
+           {"kind": "velocity_single"}, wide=True),
+        Op(_LP + "velocity_double", TENSOR, poly, _polygon_call(_LP + "velocity_double", out=True), "polygons",
+           {"kind": "velocity_double"}, wide=True),
+        Op("matrix_copy_layout", MATRIX, layout, _call("matrix_copy_layout", ("a",)), "layout", {"kind": "copy"}),
+        Op("matrix_add_layout", MATRIX, layout, _call("matrix_add_layout", ("a", "b")), "layout", {"kind": "add"}),
+        Op("laplace_line_singularity_eval", EVAL, lines,
+           _call("laplace_line_singularity_eval", ("targets", "sources", "monopole", "dipole")), "line_sum"),
+        Op(_L2 + "stream_linear", PLANE, plane, _call(_L2 + "stream_linear", _PLANE), "segments_2d",
+           {"kind": "stream_linear"}),
+        Op(_L2 + "stream_const", PLANE, plane, _call(_L2 + "stream_const", _PLANE), "segments_2d",
+           {"kind": "stream_const"}),
+        Op(_L2 + "velocity_linear", PLANE, plane, _call(_L2 + "velocity_linear", _PLANE), "segments_2d",
+           {"kind": "velocity_linear"}),
+        Op(_L2 + "velocity_linear_clean", PLANE, _on_segment_inputs,
+           _call(_L2 + "velocity_linear", _PLANE, clean_eta_tol=1.0e-12), "segments_2d",
+           {"kind": "velocity_linear", "clean": True}, _F64),
+        Op(_L2 + "velocity_const", PLANE, plane, _call(_L2 + "velocity_const", _PLANE), "segments_2d",
+           {"kind": "velocity_const"}),
+        Op(_L2 + "velocity_eval", PLANE, plane,
+           _call(_L2 + "velocity_eval", (*_PLANE, "strength_1", "strength_2")), "segments_2d",
+           {"kind": "velocity_eval"}),
+        Op("block3_schur_reduce_chain", CHAIN, _block_inputs(lambda n: 0, lambda n: 2),
+           _call("block3_schur_reduce", ("jac", "rhs", "order", "parents")), "block_chain", pick=lambda out: out[:2]),
+        Op("block3_schur_reduce_graph", CHAIN, _block_inputs(lambda n: n // 3, lambda n: 2 * n // 3),
+           _call("block3_schur_reduce", ("jac", "rhs", "order", "parents")), "block_chain", pick=lambda out: out[:2]),
+        Op("DenseLU", SOLVE, _solve_inputs(None), _lu_call(False), "dense_lu", solve="A"),
+        Op("DenseLU_trans", SOLVE, _solve_inputs(None), _lu_call(True), "dense_lu", {"trans": True}, solve="T"),
+        Op("dense_lu_batch_solve", SOLVE_BATCH, _solve_inputs(CASES_PER_BATCH), _lu_batch_call, "dense_lu",
+           {"batch": True}, solve="A"),
+    ]
+    return {op.name: op for op in ops}
+
+
+OPS = _table()
+#: Inputs that stay on the host for the device calls.
+HOST_KEYS = ("axis", "n_cols", "split", "wall")
+
+
+def select(names: list[str], only: str | None) -> list[str]:
+    """Return the names that contain one of the comma-separated texts of *only* (``=name`` is exact)."""
+    if not only:
+        return list(names)
+    texts = [t.strip().lower() for t in only.split(",") if t.strip()]
+    return [n for n in names if any(n.lower() == t[1:] if t.startswith("=") else t in n.lower() for t in texts)]
+
+
+def plan(only: str | None = None, max_size: int | None = None, dtypes: tuple[str, ...] = BOTH) -> list[tuple[str, int, str]]:
+    """Return the rows (operator, size, dtype) of one run."""
+    return [
+        (name, size, dtype)
+        for name in select(list(OPS), only)
+        for dtype in OPS[name].dtypes if dtype in dtypes
+        for size in OPS[name].sizes if max_size is None or size <= max_size
+    ]
+
+
+# --------------------------------------------------------------------------
+# Accuracy
+# --------------------------------------------------------------------------
+def _parts(value: Any) -> tuple[Any, ...]:
+    return tuple(value) if isinstance(value, (tuple, list)) else (value,)
+
+
+def max_rel_err(torch: Any, out: Any, ref: Any, device: str = "cuda", block: int = 1 << 25) -> float:
+    """Return the global relative error of the gate, evaluated in blocks on the device.
+
+    The value is the largest absolute difference divided by the largest absolute
+    reference value, with a floor of 1 (the rule of bench_gpu_suite.py), and the
+    largest value over the outputs.
+    """
+    got, want = _parts(out), _parts(ref)
+    if len(got) < len(want):
+        raise ValueError(f"{len(got)} outputs, but the reference has {len(want)}")
+    worst = 0.0
+    for a, r in zip(got, want, strict=False):
+        a = a if isinstance(a, torch.Tensor) else torch.from_numpy(np.array(a, copy=None))
+        r = r if isinstance(r, torch.Tensor) else torch.from_numpy(np.array(r, copy=None))
+        if tuple(a.shape) != tuple(r.shape):
+            raise ValueError(f"output shape {tuple(a.shape)}, but the reference has {tuple(r.shape)}")
+        if r.numel() == 0:
+            continue
+        rows = max(1, block // max(1, r[0].numel()))
+        diff = scale = 0.0
+        for i in range(0, r.shape[0], rows):
+            x = a[i:i + rows].to(device, torch.float64)
+            y = r[i:i + rows].to(device, torch.float64)
+            d, s = float((x - y).abs().max()), float(y.abs().max())
+            if not (math.isfinite(d) and math.isfinite(s)):
+                return NOT_FINITE
+            diff, scale = max(diff, d), max(scale, s)
+        worst = max(worst, diff / max(scale, 1.0))
+    return worst
+
+
+def backward_error(torch: Any, a: Any, b: Any, x: Any) -> float:
+    """Return the largest normwise backward error of the solutions of ``a x = b`` in float64."""
+    x64 = x.to(torch.float64)
+    res = torch.linalg.matrix_norm(a @ x64 - b)
+    size = torch.linalg.matrix_norm(a) * torch.linalg.matrix_norm(x64) + torch.linalg.matrix_norm(b)
+    err = float((res / size.clamp(min=1.0)).max())
+    return err if math.isfinite(err) else NOT_FINITE
+
+
+# --------------------------------------------------------------------------
+# Measurement of one row
+# --------------------------------------------------------------------------
+class Clock:
+    """Wall time of single calls, with the state that a fair time needs before each call."""
+
+    def __init__(self, sync: Callable[[], Any], idle_s: float = IDLE_S) -> None:
+        self.sync = sync
+        self.idle_s = idle_s
+        self.last: Comp | None = None
+
+    def time(self, comp: Comp) -> tuple[float, Any]:
+        """Return the wall time of one call in milliseconds and its output."""
+        self.last = comp
+        if comp.cpu:
+            t0 = time.perf_counter()
+            out = comp.fn()
+            return (time.perf_counter() - t0) * 1.0e3, out
+        self.sync()
+        t0 = time.perf_counter()
+        out = comp.fn()
+        self.sync()
+        return (time.perf_counter() - t0) * 1.0e3, out
+
+    def isolate(self, comp: Comp) -> None:
+        """Wait until the worker threads of another CPU competitor stop to spin."""
+        if self.last is not None and self.last is not comp and self.last.cpu:
+            time.sleep(self.idle_s)
+
+    def steady(self, comp: Comp, expected_ms: float) -> float:
+        """Return the time of one call that directly follows untimed calls of the same competitor."""
+        self.isolate(comp)
+        if expected_ms < LONG_S * 1.0e3:
+            stop = time.perf_counter() + RAMP_S
+            for _ in range(RAMP_CALLS):
+                self.time(comp)
+                if time.perf_counter() >= stop:
+                    break
+        return self.time(comp)[0]
+
+
+def round_plan(warm_ms: dict[str, float], main: str, rounds: int) -> dict[str, int]:
+    """Return the number of steady rounds of each competitor.
+
+    Tenuon (*main*) and all contenders get all rounds. A competitor with a long call is
+    not a contender when it is much slower than the best competitor, or when the best
+    competitor is much slower than Tenuon. It gets the rounds that fit in ``SLOW_S``.
+    """
+    best = min((ms for name, ms in warm_ms.items() if name != main), default=0.0)
+    limit = max(SLOW_MS, SLOW_FACTOR * best if best <= SLOW_FACTOR * warm_ms[main] else 0.0)
+    return {
+        name: rounds if name == main or ms <= limit else min(rounds, max(SLOW_ROUNDS, int(SLOW_S * 1.0e3 / ms)))
+        for name, ms in warm_ms.items()
+    }
+
+
+def steady_rounds(clock: Clock, comps: list[Comp], expected: dict[str, float], counts: dict[str, int], warmup: int,
+                  rounds: int) -> dict[str, list[float]]:
+    """Alternate the competitors round by round and return the samples of each one."""
+    samples: dict[str, list[float]] = {c.name: [] for c in comps}
+    for r in range(-warmup, rounds):
+        for comp in comps if r % 2 == 0 else reversed(comps):
+            n = counts[comp.name]
+            if n < rounds and (r < 0 or r % max(1, rounds // n) != 0 or len(samples[comp.name]) >= n):
+                continue
+            ms = clock.steady(comp, expected[comp.name])
+            if r >= 0:
+                samples[comp.name].append(ms)
+    return samples
+
+
+def _row_inputs(op: Op, gate: Any, size: int, dtype: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the host inputs in the row dtype and the same values in float64."""
+    kind = np.float32 if dtype == "float32" and not op.wide else np.float64
+    row, exact = {}, {}
+    for key, value in op.make(gate, size).items():
+        if isinstance(value, np.ndarray) and value.dtype.kind == "f":
+            row[key] = np.ascontiguousarray(value, dtype=kind)
+            exact[key] = np.ascontiguousarray(row[key], dtype=np.float64)
+        else:
+            row[key] = exact[key] = value
+    return row, exact
+
+
+def _upload(torch: Any, op: Op, row: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in row.items():
+        if not isinstance(value, np.ndarray) or key in HOST_KEYS:
+            out[key] = value
+        elif op.solve:
+            out[key] = torch.from_numpy(np.ascontiguousarray(np.swapaxes(value, -1, -2))).to("cuda").mT
+        else:
+            value = value if value.dtype.kind == "f" else value.astype(np.int64)
+            out[key] = torch.from_numpy(np.ascontiguousarray(value)).to("cuda")
+    return out
+
+
+def _clean_torch(op: Op, suite: Any, torch: Any, x: dict[str, Any], dtype: str) -> list[Comp]:
+    """Return the clean-room PyTorch competitor of a row, where one exists."""
+
+    def add(source: str, fn: Callable[[], Any]) -> list[Comp]:
+        return [Comp("clean_torch", source, fn)]
+
+    if op.name == _OL + "matrix_plain":
+        args = (x["targets"], x["normals"], x["vertices"], x["ray_dir"], x["rc2"])
+        return add("benchmarks/bench_gpu_suite.py:_torch_open_polyline_matrix",
+                   lambda: suite._torch_open_polyline_matrix(torch, *args))
+    if op.name == "laplace_line_singularity_eval":
+        args = (x["targets"], x["sources"], x["monopole"], x["dipole"])
+        return add("benchmarks/bench_gpu_suite.py:_torch_line_singularity_eval",
+                   lambda: suite._torch_line_singularity_eval(torch, *args))
+    if op.family == "layout":
+        a, b = x["a"], x["b"]
+
+        def layout() -> Any:
+            out = torch.empty((a.shape[1], a.shape[0]), dtype=a.dtype, device=a.device)
+            if op.name == "matrix_copy_layout":
+                out.copy_(a.T)
+            else:
+                torch.add(a.T, b.T, out=out)
+            return out.T
+
+        return add("PyTorch: transposed copy" if op.name == "matrix_copy_layout" else "PyTorch: transposed addition", layout)
+    if op.solve:
+        a, b = (x["a"].mT if op.solve == "T" else x["a"]), x["b"]
+        if dtype == "float64" and not op.options.get("batch"):
+
+            def refined() -> Any:
+                lu, piv = torch.linalg.lu_factor(a.to(torch.float32))
+                sol = torch.linalg.lu_solve(lu, piv, b.to(torch.float32)).to(torch.float64)
+                for _ in range(2):
+                    sol = sol + torch.linalg.lu_solve(lu, piv, (b - a @ sol).to(torch.float32)).to(torch.float64)
+                return sol
+
+            return add("PyTorch: float32 torch.linalg LU and two float64 refinements", refined)
+        return add("PyTorch: torch.linalg.lu_factor and lu_solve",
+                   lambda: torch.linalg.lu_solve(*torch.linalg.lu_factor(a), b))
+    return []
+
+
+def _short(exc: BaseException) -> str:
+    text = " ".join(str(exc).split())
+    return f"{type(exc).__name__}: {text}"[:200]
+
+
+def measure_row(cfg: dict[str, Any], snapshot: adapters.Snapshot | None, name: str, size: int, dtype: str) -> dict[str, Any]:
+    """Measure the three regimes of one row in this fresh process."""
+    started = time.perf_counter()
+    import tenuon
+    import torch
+
+    gate = importlib.import_module("bench_ventorum_gate")
+    suite = importlib.import_module("bench_gpu_suite")
+    ops, gate.SEED = tenuon.ops, int(cfg["seed"])
+    if "rocm" not in tenuon.available_backends():
+        raise RuntimeError("the Tenuon package has no usable ROCm backend")
+    op, notes = OPS[name], []
+    if snapshot is not None and cfg.get("consumer_threads"):
+        adapters.set_threads(int(cfg["consumer_threads"]))
+    row, exact = _row_inputs(op, gate, size, dtype)
+    x = _upload(torch, op, row)
+    pick = op.pick or (lambda out: out)
+
+    comps: list[Comp] = []
+    if not op.solve:
+        comps.append(Comp("tenuon_cpu", "Tenuon CPU backend", op.bind(ops, row, dtype), cpu=True, post=pick))
+    comps += _clean_torch(op, suite, torch, x, dtype)
+    if snapshot is not None:
+        pack = adapters.Row(snapshot.mods, torch, exact, dtype, size)
+        try:
+            comps += adapters.BUILDERS[op.family](pack, **op.options)
+        except Exception as exc:  # noqa: BLE001 - the row keeps its other competitors
+            notes.append(f"consumer competitors not built: {_short(exc)}")
+    label = "tenuon_rocm"
+    comps.append(Comp(label, "Tenuon ROCm backend", op.bind(ops, x, dtype), post=pick))
+
+    if op.solve:
+        a64 = torch.from_numpy(exact["a"]).to("cuda")
+        a64, b64 = (a64.mT if op.solve == "T" else a64), torch.from_numpy(exact["b"]).to("cuda")
+    ref: Any = None
+
+    def error(comp: Comp, out: Any) -> float:
+        nonlocal ref
+        value = comp.post(out) if comp.post is not None else out
+        if op.solve:
+            return backward_error(torch, a64, b64, value)
+        if ref is None:
+            # The reference is the Tenuon CPU result in float64. The first competitor is
+            # Tenuon on the CPU, so its cold time is a real first call.
+            reuse = comp.name == "tenuon_cpu" and dtype == "float64"
+            ref = value if reuse else pick(op.bind(ops, exact, "float64")())
+        return max_rel_err(torch, value, ref)
+
+    clock = Clock(torch.cuda.synchronize)
+    times: dict[str, dict[str, float]] = {}
+    errors: dict[str, float] = {}
+    for comp in list(comps):
+        try:
+            clock.isolate(comp)
+            cold, out = clock.time(comp)
+            out = None
+            warm, out = clock.time(comp)
+            errors[comp.name] = error(comp, out)
+            out = None
+            times[comp.name] = {"cold": cold, "warm": warm}
+        except Exception as exc:  # noqa: BLE001 - a competitor may not fit this device
+            if comp.name == label:
+                raise
+            notes.append(f"{comp.name} dropped: {_short(exc)}")
+            comps.remove(comp)
+            errors.pop(comp.name, None)
+        if torch.cuda.memory_reserved() > RESERVE_LIMIT:
+            torch.cuda.empty_cache()
+
+    warm_ms = {name: t["warm"] for name, t in times.items()}
+    counts = round_plan(warm_ms, label, int(cfg["rounds"]))
+    samples = steady_rounds(clock, comps, warm_ms, counts, int(cfg["warmup"]), int(cfg["rounds"]))
+    for key, values in samples.items():
+        times[key]["steady"] = statistics.median(values)
+
+    def entry(comp: Comp) -> dict[str, Any]:
+        return {**times[comp.name], "max_rel_err": errors[comp.name], "source": comp.source,
+                "rounds": len(samples[comp.name])}
+
+    return {
+        "operator": name, "size": size, "dtype": dtype, "tenuon": entry(comps[-1]),
+        "comparators": {c.name: entry(c) for c in comps[:-1]}, "notes": notes,
+        "seconds": time.perf_counter() - started,
+    }
+
+
+def _prime(cfg: dict[str, Any], snapshot: adapters.Snapshot, name: str) -> dict[str, Any]:
+    """Compile the Numba kernels of one operator into the cache (no timing, no device)."""
+    os.environ["TENUON_GPU_PRELOAD"] = "0"
+    gate = importlib.import_module("bench_ventorum_gate")
+    gate.SEED = int(cfg["seed"])
+    op = OPS[name]
+    size = min(op.sizes)
+    _row, exact = _row_inputs(op, gate, size, "float64")
+    done = []
+    for comp in adapters.BUILDERS[op.family](adapters.Row(snapshot.mods, None, exact, "float64", size), **op.options):
+        comp.fn()
+        done.append(comp.name)
+    return {"operator": name, "compiled": done}
+
+
+# --------------------------------------------------------------------------
+# Environment and control checks
+# --------------------------------------------------------------------------
+def _environment(cfg: dict[str, Any], snapshot: adapters.Snapshot | None) -> dict[str, Any]:
+    """Return the environment record and the checks of the controls (in a child process)."""
+    import tenuon
+    import torch
+
+    gate = importlib.import_module("bench_ventorum_gate")
+    ctx = gate.Ctx(dtype_name="float64", torch=torch, warp=None, stream=None, ventorum=None, args=None, backend="rocm")
+    env = gate._environment(ctx)
+    if cfg.get("commit"):
+        env["tenuon_commit"] = str(cfg["commit"])
+    elif env["tenuon_commit"] == "unknown":
+        env["tenuon_commit"] = str(tenuon.build_info().get("git_commit") or "unknown")
+    env["tenuon_version"] = str(tenuon.__version__)
+    record: dict[str, Any] = {"environment": env, "controls": _controls(tenuon, torch)}
+    record["availability"] = dict(snapshot.notes) if snapshot is not None else {}
+    record["cpu_threads"] = {"tenuon_cpu": int(tenuon.get_num_threads())}
+    if snapshot is not None:
+        if cfg.get("consumer_threads"):
+            adapters.set_threads(int(cfg["consumer_threads"]))
+        record["cpu_threads"]["consumer"] = adapters.threads()
+    return record
+
+
+def _controls(tenuon: Any, torch: Any) -> list[dict[str, str]]:
+    """Check the metadata, the thread controls and the entry points with an output argument."""
+    ops, rng, checks = tenuon.ops, np.random.default_rng(7), []
+
+    def check(name: str, fn: Callable[[], bool]) -> None:
+        try:
+            result = "ok" if fn() else "FAILED"
+        except Exception as exc:  # noqa: BLE001 - the report shows the reason
+            result = f"FAILED ({_short(exc)})"
+        checks.append({"check": name, "result": result})
+
+    def dev(a: np.ndarray) -> Any:
+        return torch.from_numpy(np.ascontiguousarray(a)).to("cuda")
+
+    def same(a: Any, b: Any) -> bool:
+        return all(bool(torch.equal(p, q)) for p, q in zip(_parts(a), _parts(b), strict=True))
+
+    n = 200
+    t, s, nrm = rng.normal(size=(n, 3)), rng.normal(size=(n, 3)), rng.normal(size=(n, 3))
+    g, rc2, axis = rng.normal(size=n), np.full(n, 0.01), (1.0, 0.0, 0.0)
+    host = ops.biot_savart_2d_proj(t, nrm, s, g, axis, rc2)
+    check("build_info() names the ROCm build", lambda: bool(tenuon.build_info()) and bool(tenuon.rocm_compiled()))
+    check("capabilities() lists the ROCm backend", lambda: "rocm" in str(tenuon.capabilities()).lower())
+
+    def limited() -> bool:
+        with tenuon.num_threads(2):
+            return bool(np.array_equal(ops.biot_savart_2d_proj(t, nrm, s, g, axis, rc2), host))
+
+    def forced() -> bool:
+        with tenuon.force_parallel():
+            return bool(np.array_equal(ops.biot_savart_2d_proj(t, nrm, s, g, axis, rc2), host))
+
+    check("num_threads(2) gives the same CPU result", limited)
+    check("force_parallel() gives the same CPU result", forced)
+    dt, ds, dn, dg, dr = dev(t), dev(s), dev(nrm), dev(g), dev(rc2)
+
+    def projected() -> bool:
+        out = torch.empty(n, dtype=torch.float64, device="cuda")
+        ops.biot_savart_2d_proj_into(dt, dn, ds, dg, axis, dr, out=out)
+        return same(out, ops.biot_savart_2d_proj(dt, dn, ds, dg, axis, dr))
+
+    def lines() -> bool:
+        out = torch.empty((n, 3), dtype=torch.float64, device="cuda")
+        ops.laplace_line_singularity_eval_into(dt, ds, dg, dn, out)
+        return same(out, ops.laplace_line_singularity_eval(dt, ds, dg, dn))
+
+    def plane() -> bool:
+        a, b, c = dev(t[:, :2] + 9.0), dev(s[:, :2]), dev(s[:, :2] + 0.1)
+        out = torch.empty((n, 2), dtype=torch.float64, device="cuda")
+        ops.laplace_2d_segment_velocity_eval_into(a, b, c, dg, dr, out=out)
+        return same(out, ops.laplace_2d_segment_velocity_eval(a, b, c, dg, dr))
+
+    def chain() -> bool:
+        gate = importlib.import_module("bench_ventorum_gate")
+        x = {k: dev(v) for k, v in OPS["block3_schur_reduce_graph"].make(gate, 16).items()}
+        graph = (x["jac"], 2.0 * x["rhs"], x["order"], x["parents"])
+        saved = ops.block3_schur_reduce(x["jac"], x["rhs"], x["order"], x["parents"])[1:]
+        out = torch.empty_like(saved[0])
+        ops.block3_schur_rhs_reduce_into(*graph, *saved, out)
+        return same(out, ops.block3_schur_rhs_reduce(*graph, *saved))
+
+    check("biot_savart_2d_proj_into equals the allocating call", projected)
+    check("laplace_line_singularity_eval_into equals the allocating call", lines)
+    check("laplace_2d_segment_velocity_eval_into equals the allocating call", plane)
+    check("block3_schur_rhs_reduce_into equals the allocating call", chain)
+
+    def singular_raises() -> bool:
+        lu = ops.DenseLU("float64")
+        try:
+            lu.factorize(torch.zeros((32, 32), dtype=torch.float64, device="cuda").mT)
+        except RuntimeError:
+            return True
+        return False
+
+    def singular_deferred() -> bool:
+        lu = ops.DenseLU("float64")
+        lu.factorize(torch.zeros((32, 32), dtype=torch.float64, device="cuda").mT, check_singular=False, sync_info=False)
+        info = lu.sync_info()
+        return info > 0 and lu.last_info == info and bool(lu.is_singular)
+
+    check("DenseLU.factorize raises for a singular matrix", singular_raises)
+    check("DenseLU reports a singular matrix after a deferred check", singular_deferred)
+    return checks
+
+
+# --------------------------------------------------------------------------
+# Row server
+# --------------------------------------------------------------------------
+def row_file(folder: Path, name: str, size: int, dtype: str) -> Path:
+    """Return the result file of one row."""
+    return folder / f"{name}__{size}__{dtype}.json"
+
+
+def _write(path: Path, data: Any) -> None:
+    text = json.dumps(data, indent=1, allow_nan=False) + "\n"
+    part = path.with_suffix(".part")
+    part.write_text(text, encoding="utf-8")
+    part.replace(path)
+
+
+def _task(cfg: dict[str, Any], snapshot: adapters.Snapshot | None, task: list[Any]) -> None:
+    """Run one task of the server and write its result file (in a child process)."""
+    folder = Path(cfg["folder"])
+    if task[0] == "prime":
+        _write(folder / f"prime__{task[1]}.json", _prime(cfg, snapshot, task[1]))
+    elif task[0] == "environment":
+        _write(folder / "environment.json", _environment(cfg, snapshot))
+    else:
+        name, size, dtype = task[1], int(task[2]), task[3]
+        _write(row_file(folder, name, size, dtype), measure_row(cfg, snapshot, name, size, dtype))
+
+
+def _start(cfg: dict[str, Any], snapshot: adapters.Snapshot | None, task: list[Any]) -> Any:
+    """Start one child for a task: a fork, or a new interpreter where the platform has no fork."""
+    log = Path(cfg["folder"]) / "log.txt"
+    if not hasattr(os, "fork"):
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--config", str(Path(cfg["folder"]) / "config.json"),
+               "--task", json.dumps(task)]
+        with log.open("ab") as sink:
+            return subprocess.Popen(cmd, stdout=sink, stderr=sink)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid:
+        return pid
+    code = 1
+    try:
+        sink = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        os.dup2(sink, 1)
+        os.dup2(sink, 2)
+        _task(cfg, snapshot, task)
+        code = 0
+    except BaseException:  # noqa: BLE001 - the child must end here
+        print("task", task, flush=True)
+        traceback.print_exc()
+        sys.stderr.flush()
+    finally:
+        # The normal exit handlers belong to the server process.
+        os._exit(code)
+
+
+def _finish(child: Any, timeout: float) -> int:
+    """Wait for one child and return its exit code (-1 after a timeout)."""
+    if not isinstance(child, int):
+        try:
+            return child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+            return -1
+    stop, pause = time.monotonic() + timeout, 0.002
+    while True:
+        done, status = os.waitpid(child, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status)
+        if time.monotonic() > stop:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+            return -1
+        time.sleep(pause)
+        pause = min(0.05, 1.3 * pause)
+
+
+class Turns:
+    """Exclusive use of the device in turns, for a machine that several jobs share."""
+
+    def __init__(self, path: str | None, turn_s: float) -> None:
+        self.path, self.turn_s = path, turn_s
+        self.handle: Any = None
+        self.end = 0.0
+
+    def hold(self) -> None:
+        """Take the lock, and give it to other jobs at the end of each turn."""
+        if not self.path:
+            return
+        import fcntl
+
+        if self.handle is not None and time.monotonic() >= self.end:
+            self.release()
+            time.sleep(1.0)
+        if self.handle is None:
+            self.handle = open(self.path, "a")  # noqa: SIM115 - the handle holds the lock
+            fcntl.flock(self.handle, fcntl.LOCK_EX)
+            self.end = time.monotonic() + self.turn_s
+
+    def release(self) -> None:
+        """Release the lock."""
+        if self.handle is not None:
+            self.handle.close()
+            self.handle = None
+
+
+def serve(cfg: dict[str, Any], todo: list[tuple[str, int, str]]) -> int:
+    """Run the rows of *todo* and return 0, 1 for failed rows, or EXIT_PARTIAL."""
+    started, folder = time.monotonic(), Path(cfg["folder"])
+    snapshot = adapters.load(cfg["ventorum"], cfg.get("cython_dir")) if cfg.get("ventorum") else None
+    if snapshot is not None and hasattr(os, "fork"):
+        import torch  # noqa: F401 - the children get the loaded library
+    failed = 0
+    if snapshot is not None:
+        fresh = [n for n in dict.fromkeys(r[0] for r in todo) if not (folder / f"prime__{n}.json").exists()]
+        jobs = max(1, min(6, (os.cpu_count() or 2) // 2))
+        for i in range(0, len(fresh), jobs):
+            running = [(n, _start(cfg, snapshot, ["prime", n])) for n in fresh[i:i + jobs]]
+            for name, child in running:
+                if _finish(child, ROW_TIMEOUT_S):
+                    print(f"warning: the CPU kernels of {name} did not compile, see the log", flush=True)
+                    _write(folder / f"prime__{name}.json", {"operator": name, "compiled": []})
+    if cfg.get("prime_only"):
+        return 0
+    turns = Turns(cfg.get("gpu_lock"), float(cfg["turn_s"]))
+    try:
+        if not (folder / "environment.json").exists():
+            turns.hold()
+            if _finish(_start(cfg, snapshot, ["environment"]), ROW_TIMEOUT_S):
+                print("error: the environment record failed, see the log", flush=True)
+                return 1
+        for index, (name, size, dtype) in enumerate(todo):
+            if cfg.get("budget_s") and time.monotonic() - started > float(cfg["budget_s"]):
+                print(f"time budget reached: {len(todo) - index} rows left", flush=True)
+                return EXIT_PARTIAL
+            for _attempt in range(2):
+                turns.hold()
+                code = _finish(_start(cfg, snapshot, ["row", name, size, dtype]), ROW_TIMEOUT_S)
+                if code == 0:
+                    break
+            if code:
+                failed += 1
+                print(f"error: {name} n={size} {dtype} failed with exit code {code}, see the log", flush=True)
+                continue
+            print(_line(json.loads(row_file(folder, name, size, dtype).read_text(encoding="utf-8"))), flush=True)
+    finally:
+        turns.release()
+    return 1 if failed else 0
+
+
+def _line(row: dict[str, Any]) -> str:
+    """Return the progress line of one row."""
+    parts = []
+    for regime in ("cold", "warm", "steady"):
+        own = row["tenuon"][regime]
+        if row["comparators"]:
+            name, best = min(row["comparators"].items(), key=lambda kv: kv[1][regime])
+            parts.append(f"{regime} {own:.4f} ms x{best[regime] / own:.2f} {name}")
+        else:
+            parts.append(f"{regime} {own:.4f} ms")
+    return (f"{row['operator']} n={row['size']} {row['dtype']}: " + ", ".join(parts)
+            + f", err {row['tenuon']['max_rel_err']:.1e}, {row['seconds']:.1f} s"
+            + "".join(f" [{n}]" for n in row["notes"]))
+
+
+# --------------------------------------------------------------------------
+# Matrix and report
+# --------------------------------------------------------------------------
+def gate_rows(record: dict[str, Any], regimes: tuple[str, ...] = ("cold", "warm", "steady")) -> list[dict[str, Any]]:
+    """Return the schema 1 rows of one measured row."""
+    return [
+        {
+            "operator": record["operator"], "size": record["size"], "dtype": record["dtype"], "regime": regime,
+            "tenuon_ms": record["tenuon"][regime], "tenuon_max_rel_err": record["tenuon"]["max_rel_err"],
+            "comparators": {
+                name: {"ms": c[regime], "max_rel_err": c["max_rel_err"], "source": c["source"]}
+                for name, c in record["comparators"].items()
+            },
+        }
+        for regime in regimes
+    ]
+
+
+def judge(row: dict[str, Any], tolerance: dict[str, float]) -> dict[str, Any]:
+    """Apply the pass rule of tools/gate_check.py to one schema 1 row."""
+    name, best = min(row["comparators"].items(), key=lambda kv: kv[1]["ms"])
+    speedup = best["ms"] / row["tenuon_ms"]
+    valid = row["tenuon_max_rel_err"] <= max(tolerance[row["dtype"]], best["max_rel_err"])
+    return {"best": name, "best_ms": best["ms"], "speedup": speedup, "valid": valid, "pass": valid and speedup >= 1.0}
+
+
+def failing_rows(rows: list[dict[str, Any]], tolerance: dict[str, float]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Return the rows that do not pass, with their judgement, slowest first."""
+    judged = [(row, judge(row, tolerance)) for row in rows if row["comparators"]]
+    return sorted((p for p in judged if not p[1]["pass"]), key=lambda p: p[1]["speedup"])
+
+
+def failing_table(rows: list[dict[str, Any]], tolerance: dict[str, float]) -> list[str]:
+    """Return the Markdown lines of the failing rows, one table for each regime."""
+    failing = failing_rows(rows, tolerance)
+    lines: list[str] = []
+    for regime in ("steady", "warm", "cold"):
+        part = [p for p in failing if p[0]["regime"] == regime]
+        lines += ["", f"### {regime}: {len(part)} rows", ""]
+        if not part:
+            lines.append("All rows pass.")
+            continue
+        lines += ["| Operator | Size | Dtype | Speedup | Tenuon ms | Best competitor | Best ms | Accuracy |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        lines += [
+            f"| `{r['operator']}` | {r['size']} | {r['dtype']} | {j['speedup']:.3f} | {r['tenuon_ms']:.4f} "
+            f"| `{j['best']}` | {j['best_ms']:.4f} | {'valid' if j['valid'] else 'INVALID'} |"
+            for r, j in part
+        ]
+    return lines
+
+
+def compensated_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the float32 accumulation paths side by side (steady regime)."""
+    paths = {"": "tenuon float32, default accumulation", "_acc64": "tenuon float32, accumulate=float64",
+             "_mixed": "tenuon float64 geometry, float32 output"}
+    out = []
+    for base in (_OL + "eval", "biot_savart_2d_proj"):
+        for rec in records:
+            if rec["dtype"] != "float32" or not rec["operator"].startswith(base):
+                continue
+            path = paths.get(rec["operator"][len(base):])
+            if path is None:
+                continue
+            out.append({"operator": base, "size": rec["size"], "path": path, "ms": rec["tenuon"]["steady"],
+                        "max_rel_err": rec["tenuon"]["max_rel_err"]})
+            torch_row = rec["comparators"].get("ventorum_torch")
+            if torch_row and rec["operator"] == base:
+                out.append({"operator": base, "size": rec["size"], "path": "ventorum_torch float32",
+                            "ms": torch_row["steady"], "max_rel_err": torch_row["max_rel_err"]})
+    return sorted(out, key=lambda r: (r["operator"], r["size"], r["path"]))
+
+
+def method_lines(config: dict[str, Any], cpu_threads: dict[str, int] | None = None) -> list[str]:
+    """Return the description of the timing method for the report."""
+    count = {"tenuon_cpu": "all", "consumer": "all", **(cpu_threads or {})}
+    choice = "the count of the option `--consumer-threads`" if config.get("consumer_threads") else "their default"
+    return [
+        "- One fresh process measures each row. The cold time is the first call in this process. The",
+        "  warm time is the second call, directly after the first call.",
+        "- The time of a device competitor is the wall time between two device synchronizations. It holds",
+        "  the hand-over of the arrays and the allocation of the output. The inputs are on the device.",
+        "- The cold and the warm calls of the competitors run before the calls of Tenuon.",
+        f"- The steady time is the median of {config['rounds']} rounds after {config['warmup']} warm-up rounds."
+        " The rounds alternate the competitors and change their order.",
+        "- The GPU goes to a power-saving state after about 1 ms without work. The next kernel then waits",
+        "  about 0.5 ms. The worker threads of a CPU competitor continue to spin for some milliseconds.",
+        f"  For equal conditions, a wait of {IDLE_S * 1e3:.0f} ms follows each CPU competitor, and each timed steady call"
+        " of every",
+        f"  competitor directly follows untimed calls of the same competitor (at most {RAMP_CALLS} calls or"
+        f" {RAMP_S * 1e3:.0f} ms).",
+        "- Tenuon and all contenders get all rounds. A competitor with a warm time above"
+        f" {SLOW_MS:.0f} ms is not a contender",
+        f"  when it is more than {SLOW_FACTOR} times slower than the best competitor, or when the best competitor is more",
+        f"  than {SLOW_FACTOR} times slower than Tenuon. It gets the rounds that fit in {SLOW_S:.0f} s, and at least"
+        f" {SLOW_ROUNDS} rounds.",
+        f"- The CPU kernels of the consumer use {count['consumer']} threads ({choice}). The Tenuon CPU backend uses",
+        f"  {count['tenuon_cpu']} threads (its default). An OpenMP kernel that uses all cores can wait for a delayed thread.",
+        "  Then a smaller thread count is faster for small sizes. The option `--consumer-threads` measures this.",
+        "- All competitors of a float32 row and the float64 reference use the same rounded input values.",
+        "- The time of Tenuon for a polygon operator includes the panel geometry. The PyTorch competitor",
+        "  gets the prepared geometry.",
+    ]
+
+
+def note_lines(payload: dict[str, Any]) -> list[str]:
+    """Return the availability notes of the report."""
+    state = payload.get("availability", {})
+    cython = state.get("ventorum_cython_cpu", "not built")
+    lines = [
+        "- Warp: not available on ROCm. `ventorum_warp` is not a competitor.",
+        f"- `ventorum_cython_cpu`: {cython}" + (" outside the snapshot." if cython == "built" else "."),
+        "- `ventorum_numpy_cpu`: only for functions without a compiled CPU kernel, up to size"
+        f" {adapters.NUMPY_LIMIT}.",
+        "- The compensated float32 kernels of the consumer (`ventorum/gpu/compensated.py`) are Warp code. They",
+        "  cannot run on ROCm. The section on compensated sums compares with its float32 PyTorch path.",
+        "- Tenuon has no fused normal evaluation for open polylines. The row"
+        " `biot_savart_closed_loop_normal_eval` covers the fused form.",
+        "- The consumer has no algebraic core for segments and rays, and no cutoff core for rays.",
+        "- The matrix-free polygon operators of Tenuon are float64 only, so they have no float32 rows.",
+    ]
+    lines += [f"- `{k}`: {v}" for k, v in sorted(state.items()) if k != "ventorum_cython_cpu"]
+    return lines
+
+
+def _collect(folder: Path, rows: list[tuple[str, int, str]]) -> list[dict[str, Any]]:
+    files = (row_file(folder, *r) for r in rows)
+    return [json.loads(f.read_text(encoding="utf-8")) for f in files if f.exists()]
+
+
+def run(args: argparse.Namespace, gate: Any) -> int:
+    """Run the ROCm gate: start the row server, then write the matrix and the report."""
+    out_json = Path(args.out_json).resolve()
+    folder = out_json.with_name(out_json.name + ".rows")
+    folder.mkdir(parents=True, exist_ok=True)
+    rows = plan(args.only, args.max_size)
+    if not args.resume:
+        for old in [*folder.glob("*__*.json"), folder / "environment.json", folder / "log.txt"]:
+            if not old.name.startswith("prime__"):
+                old.unlink(missing_ok=True)
+    snapshot = Path(args.ventorum_path).expanduser().resolve() if args.ventorum_path else None
+    if snapshot is None or not snapshot.is_dir():
+        print("warning: no consumer snapshot loaded, so rows have no consumer comparator", file=sys.stderr)
+        snapshot = None
+    cache = Path(args.cache_dir).expanduser().resolve() if args.cache_dir else folder / "cache"
+    cython = "not built"
+    if snapshot is not None:
+        cython = adapters.build_cython(snapshot, cache / "cython")
+        print(f"Cython kernels of the consumer: {cython}", flush=True)
+    todo = [r for r in rows if not row_file(folder, *r).exists()]
+    cfg = {
+        "folder": str(folder), "ventorum": str(snapshot) if snapshot else "", "cython_dir": str(cache / "cython"),
+        "seed": int(args.seed), "rounds": int(args.rounds), "warmup": int(args.warmup), "budget_s": args.budget_s,
+        "gpu_lock": args.gpu_lock, "turn_s": args.turn_s, "commit": args.commit, "prime_only": args.prime_only,
+        "consumer_threads": args.consumer_threads,
+    }
+    _write(folder / "config.json", {**cfg, "todo": todo})
+    env = {k: v for k, v in os.environ.items() if k != "TENUON_GPU_PRELOAD"}
+    # The caches of Numba and Python stay outside the snapshot, which is read-only.
+    env.setdefault("NUMBA_CACHE_DIR", str(cache / "numba"))
+    env["PYTHONPYCACHEPREFIX"] = str(cache / "pyc")
+    here = Path(__file__).resolve()
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(here.parent), env.get("PYTHONPATH", "")) if p)
+    code = 0
+    if todo or not (folder / "environment.json").exists():
+        code = subprocess.run([sys.executable, str(here), "--config", str(folder / "config.json")], env=env,
+                              check=False).returncode
+    if args.prime_only:
+        return code
+    records = _collect(folder, rows)
+    if not (folder / "environment.json").exists():
+        return code or 1
+    base = json.loads((folder / "environment.json").read_text(encoding="utf-8"))
+    base["availability"]["ventorum_cython_cpu"] = cython
+    matrix_rows = [r for rec in records for r in gate_rows(rec)]
+    payload = {
+        "schema": 1, "environment": base["environment"], "tolerance": dict(gate.TOLERANCE), "rows": matrix_rows,
+        "config": {"backend": "rocm", "rounds": int(args.rounds), "warmup": int(args.warmup), "cold": True,
+                   "ventorum": snapshot is not None, "seed": int(args.seed), "consumer_threads": args.consumer_threads},
+        "summary": gate._summary(matrix_rows), "compensated": compensated_rows(records),
+        "availability": base["availability"], "controls": base["controls"],
+        "row_notes": [f"`{r['operator']}` n={r['size']} {r['dtype']}: {n}" for r in records for n in r["notes"]],
+        "missing": len(rows) - len(records), "seconds": sum(r["seconds"] for r in records),
+    }
+    payload["method"] = method_lines(payload["config"], base.get("cpu_threads"))
+    payload["coverage"] = note_lines(payload)
+    payload["failing"] = failing_table(matrix_rows, payload["tolerance"])
+    out_json.write_text(json.dumps({k: payload[k] for k in ("schema", "environment", "tolerance", "rows")}, indent=2,
+                                   allow_nan=False) + "\n", encoding="utf-8")
+    out_md = Path(args.out_md) if args.out_md else gate._repo_root() / "docs" / "v0.9_gpu_gate_report.md"
+    out_md.parent.mkdir(parents=True, exist_ok=True)
+    out_md.write_text(gate._render_report(payload), encoding="utf-8")
+    print(f"wrote {out_json}")
+    print(f"wrote {out_md}")
+    for regime, s in payload["summary"].items():
+        print(f"{regime}: {s['passed']} of {s['rows']} rows pass, geometric mean speedup {s['geomean_speedup']:.3f}")
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the row server, or one task where the platform has no fork."""
+    ap = argparse.ArgumentParser(description="Row server of bench_ventorum_gate.py (internal).")
+    ap.add_argument("--config", required=True, help="Configuration file of the run.")
+    ap.add_argument("--task", default=None, help="One task as JSON.")
+    args = ap.parse_args(argv)
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    if args.task is None:
+        return serve(cfg, [(r[0], int(r[1]), r[2]) for r in cfg["todo"]])
+    snapshot = adapters.load(cfg["ventorum"], cfg.get("cython_dir")) if cfg.get("ventorum") else None
+    _task(cfg, snapshot, json.loads(args.task))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -25,6 +25,17 @@ Accuracy
 The reference is the Tenuon CPU result in float64. A row is valid when the
 Tenuon error is at most ``max(tolerance, best comparator error)``, with
 ``tolerance`` 1e-12 for float64 and 1e-5 for float32.
+
+ROCm
+----
+With ``--backend rocm`` the module ``_ventorum_gate_rocm`` holds the operator
+table and measures the rows, and the default report is
+``docs/v0.9_gpu_gate_report.md``. The regimes, the accuracy rule, the matrix
+schema and the report are the same. A run can go in parts::
+
+    python benchmarks/bench_ventorum_gate.py --backend rocm --ventorum-path <snapshot> --resume --budget-s 300
+
+The exit code is 75 while rows are left.
 """
 
 from __future__ import annotations
@@ -33,6 +44,8 @@ import argparse
 import importlib
 import json
 import math
+import os
+import re
 import subprocess
 import sys
 import time
@@ -201,14 +214,42 @@ def _resolve_backend(requested: str) -> str:
     return "cuda"
 
 
+def _rocminfo() -> str:
+    """Return the text of ``rocminfo``, or an empty text when the tool is absent."""
+    for tool in ("rocminfo", str(Path(os.environ.get("ROCM_PATH", "/opt/rocm")) / "bin" / "rocminfo")):
+        try:
+            return subprocess.run([tool], capture_output=True, text=True, timeout=30, check=False).stdout
+        except Exception:  # noqa: BLE001 - the tool is optional
+            continue
+    return ""
+
+
+def _rocm_release() -> str:
+    """Return the release of the ROCm installation, or ``"unknown"``."""
+    try:
+        path = Path(os.environ.get("ROCM_PATH", "/opt/rocm")) / ".info" / "version"
+        return path.read_text(encoding="utf-8").strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def _rocm_driver() -> str:
+    """Return the version of the kernel driver, or of the HSA runtime when the driver gives none."""
+    try:
+        return "amdgpu " + Path("/sys/module/amdgpu/version").read_text(encoding="utf-8").strip()
+    except OSError:
+        found = re.search(r"^Runtime Version:\s*(\S+)", _rocminfo(), re.MULTILINE)
+        return f"HSA runtime {found.group(1)}" if found else "unknown"
+
+
 def _detect_rocm_info(torch_mod: Any | None) -> tuple[str, str, int | None]:
     """Detect ROCm version, gfx architecture, and wave size with safe fallbacks."""
-    rocm_v = "unknown"
+    rocm_v = _rocm_release()
     gfx = "unknown"
     wave_size: int | None = None
     if torch_mod is not None:
         hip_v = getattr(getattr(torch_mod, "version", None), "hip", None)
-        if hip_v:
+        if hip_v and rocm_v == "unknown":
             rocm_v = str(hip_v)
         try:
             props = torch_mod.cuda.get_device_properties(0)
@@ -221,24 +262,13 @@ def _detect_rocm_info(torch_mod: Any | None) -> tuple[str, str, int | None]:
         except Exception:  # noqa: BLE001 - metadata is informational only
             pass
     if gfx == "unknown" or wave_size is None:
-        try:
-            out = subprocess.run(
-                ["rocminfo"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            ).stdout
-            for line in out.splitlines():
-                stripped = line.strip()
-                if gfx == "unknown" and stripped.startswith("Name:") and "gfx" in stripped:
-                    gfx = stripped.split(":", 1)[1].strip()
-                elif wave_size is None and stripped.startswith("Wavefront Size:"):
-                    val = stripped.split(":", 1)[1].strip().split()[0]
-                    if val.isdigit():
-                        wave_size = int(val)
-        except Exception:  # noqa: BLE001 - rocminfo may be absent
-            pass
+        text = _rocminfo()
+        names = re.findall(r"^\s*Name:\s*(gfx\w+)", text, re.MULTILINE)
+        waves = re.findall(r"^\s*Wavefront Size:\s*(\d+)", text, re.MULTILINE)
+        if gfx == "unknown" and names:
+            gfx = names[0]
+        if wave_size is None and waves:
+            wave_size = int(waves[0])
     return rocm_v, gfx, wave_size
 
 
@@ -1713,7 +1743,8 @@ def _environment(ctx: Ctx) -> dict[str, Any]:
     torch_v = "not installed"
     warp_v: str | None = "not installed"
     if ctx.backend == "rocm":
-        warp_v = None
+        warp_v = "not available on ROCm"
+        driver = _rocm_driver()
         rocm_v, gfx, wave_size = _detect_rocm_info(ctx.torch)
         if ctx.torch is not None:
             props = ctx.torch.cuda.get_device_properties(0)
@@ -1734,7 +1765,7 @@ def _environment(ctx: Ctx) -> dict[str, Any]:
             "gpu": gpu,
             "sm": sm,
             "gfx": gfx,
-            "wave_size": wave_size,
+            "wave_size": "unknown" if wave_size is None else wave_size,
             "driver": driver,
             "rocm": rocm_v,
             "cuda": cuda,
@@ -1818,7 +1849,7 @@ def _render_report(payload: dict[str, Any]) -> str:
         "| --- | --- |",
     ]
     env_keys = (
-        ("backend", "gpu", "gfx", "wave_size", "rocm", "torch", "warp", "tenuon_commit")
+        ("backend", "gpu", "gfx", "wave_size", "driver", "rocm", "torch", "warp", "tenuon_commit")
         if is_rocm
         else ("gpu", "sm", "driver", "cuda", "torch", "warp", "tenuon_commit")
     )
@@ -1836,6 +1867,10 @@ def _render_report(payload: dict[str, Any]) -> str:
         "- `DenseLU` float64 rows use `DenseLU(\"float64\", mixed_precision=True)`: a float32 LU",
         "  with float64 iterative refinement (float64 LU below 256 rows). The error column is the",
         "  float64 backward error of the solution.",
+    ]
+    if payload.get("method"):
+        lines += ["", "## Measurement method", "", *payload["method"]]
+    lines += [
         "",
         "## Gate summary",
         "",
@@ -1851,6 +1886,10 @@ def _render_report(payload: dict[str, Any]) -> str:
         "numerically valid and the best consumer comparator is at least as slow as",
         "Tenuon. A full pass needs all warm and steady rows passing, 95 percent of the",
         "cold rows passing and a steady geomean of at least 1.5.",
+    ]
+    if "failing" in payload:
+        lines += ["", "## Rows that do not pass", *payload["failing"]]
+    lines += [
         "",
         "## Rows",
         "",
@@ -1902,6 +1941,15 @@ def _render_report(payload: dict[str, Any]) -> str:
             )
     else:
         extra.append("Not measured in this session.")
+    if payload.get("coverage"):
+        extra += ["", "## Coverage and availability", "", *payload["coverage"]]
+    if payload.get("missing"):
+        extra += ["", f"This run is not complete: `{payload['missing']}` rows are missing."]
+    if payload.get("row_notes"):
+        extra += ["", "### Competitors that did not run", "", *(f"- {note}" for note in payload["row_notes"])]
+    if payload.get("controls"):
+        extra += ["", "## Metadata and control checks", "", "| Check | Result |", "| --- | --- |"]
+        extra += [f"| {item['check']} | {item['result']} |" for item in payload["controls"]]
     lines += comp_lines + extra + [""]
     return "\n".join(lines)
 
@@ -1924,8 +1972,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--only", default=None, help="Run only the operators whose name contains this text.")
     ap.add_argument("--max-size", type=int, default=None, help="Skip cases above this size (development runs).")
     ap.add_argument("--quick", action="store_true", help="One round, no cold regime (smoke check).")
-    ap.add_argument("--out-json", default="gate_matrix.json", help="Matrix output path.")
-    ap.add_argument("--out-md", default=None, help="Report output path (default docs/v0.8_gpu_gate_report.md).")
+    ap.add_argument("--out-json", "--out", dest="out_json", default="gate_matrix.json", help="Matrix output path.")
+    ap.add_argument("--out-md", default=None,
+                    help="Report output path (default docs/v0.8_gpu_gate_report.md, for ROCm docs/v0.9_gpu_gate_report.md).")
+    rocm = ap.add_argument_group("ROCm runs")
+    rocm.add_argument("--resume", action="store_true", help="Keep the finished rows of <matrix>.rows and add the others.")
+    rocm.add_argument("--budget-s", type=float, default=None,
+                      help="Start no new row after this time. The exit code is then 75.")
+    rocm.add_argument("--gpu-lock", default=None, help="Lock file of a shared machine: rows run only with this lock.")
+    rocm.add_argument("--turn-s", type=float, default=90.0, help="Longest use of the lock before other jobs get it.")
+    rocm.add_argument("--cache-dir", default=None,
+                      help="Folder of the compiled CPU kernels of the snapshot (default <matrix>.rows/cache).")
+    rocm.add_argument("--prime-only", action="store_true", help="Only compile the CPU kernels of the snapshot.")
+    rocm.add_argument("--consumer-threads", type=int, default=None,
+                      help="Threads of the CPU kernels of the snapshot (default: its own default, all cores).")
+    rocm.add_argument("--commit", default=os.environ.get("TENUON_COMMIT"),
+                      help="Tenuon commit for the record, when the source folder is not a repository.")
     ap.add_argument("--worker", nargs=3, metavar=("OPERATOR", "SIZE", "DTYPE"), default=None, help=argparse.SUPPRESS)
     return ap.parse_args(argv)
 
@@ -1942,6 +2004,8 @@ def main(argv: list[str] | None = None) -> int:
     warmup = 1 if args.quick else max(0, int(args.warmup))
     args.rounds = rounds
     args.warmup = warmup
+    if _resolve_backend(args.backend) == "rocm":
+        return importlib.import_module("_ventorum_gate_rocm").run(args, sys.modules[__name__])
 
     ctx = _make_ctx(args, "float64")
     if ctx.torch is None:
