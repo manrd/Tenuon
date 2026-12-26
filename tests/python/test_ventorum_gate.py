@@ -66,6 +66,15 @@ def test_operator_runs_on_the_cpu_backend(name):
         assert parts and all(np.isfinite(p).all() for p in parts)
 
 
+@pytest.mark.parametrize("n", rocm.PLANE)
+def test_panel_strengths_are_continuous_and_smooth(n):
+    x = rocm._plane_inputs(gate, n)
+    first, second = x["strength_1"], x["strength_2"]
+    assert np.array_equal(second[:-1], first[1:])
+    assert abs(second[-1] - first[0]) <= 1.0e-12 * np.abs(first).max()
+    assert np.abs(second - first).max() <= 50.0 / n * np.ptp(first)
+
+
 @pytest.mark.parametrize(("n", "split", "wall"), [(16, 0, 2), (16, 5, 10), (64, 21, 42)])
 def test_block_topology_parents_come_first(n, split, wall):
     order, parents = rocm.block_topology(n, split, wall)

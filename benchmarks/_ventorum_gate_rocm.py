@@ -98,8 +98,17 @@ def _polygon_inputs(gate: Any, n: int) -> dict[str, Any]:
 
 
 def _plane_inputs(gate: Any, n: int) -> dict[str, Any]:
+    """Return the closed 2D polyline of the gate script with linear segment strengths.
+
+    The strengths are the values of a smooth periodic function at the nodes. Two
+    independent random values at the ends of each short segment are a badly
+    conditioned input: then the rounding error of each implementation is above the
+    tolerance, and the row does not measure the kernels.
+    """
     rng = np.random.default_rng(gate.SEED + 1200 + n)
-    return {**gate._panel2d_inputs(n), "strength_1": rng.normal(size=n), "strength_2": rng.normal(size=n)}
+    turns = np.linspace(0.0, 2.0 * np.pi, n + 1)[:, None] * np.arange(1, 5)
+    nodal = rng.normal() + np.cos(turns) @ rng.normal(size=4) + np.sin(turns) @ rng.normal(size=4)
+    return {**gate._panel2d_inputs(n), "strength_1": nodal[:-1].copy(), "strength_2": nodal[1:].copy()}
 
 
 def _on_segment_inputs(gate: Any, n: int) -> dict[str, Any]:
