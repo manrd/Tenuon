@@ -225,7 +225,7 @@ def test_device_pool_reuse_after_free():
 def _lu_available() -> bool:
     import tenuon
 
-    if not tenuon.cusolver_compiled():
+    if not (tenuon.cusolver_compiled() or tenuon.rocsolver_compiled()):
         return False
     try:
         ops.DenseLU("float64").factorize(torch.eye(4, dtype=torch.float64, device="cuda").t().contiguous().t())
@@ -234,7 +234,7 @@ def _lu_available() -> bool:
         return False
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 @pytest.mark.parametrize("n", [256, 300, 700])
 def test_dense_lu_mixed_precision_accuracy(n):
     rng = np.random.default_rng(n)
@@ -257,7 +257,7 @@ def test_dense_lu_mixed_precision_accuracy(n):
     assert 1 <= lu.last_refinement_iterations <= 10
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_mixed_precision_fallback_on_hard_matrix():
     """A matrix with a condition number near 1e12 defeats float32 refinement.
 
@@ -283,7 +283,7 @@ def test_dense_lu_mixed_precision_fallback_on_hard_matrix():
     assert res <= 1.0e-14
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_mixed_precision_small_matrix_uses_float64():
     n = 40
     rng = np.random.default_rng(3)
@@ -299,7 +299,7 @@ def test_dense_lu_mixed_precision_small_matrix_uses_float64():
     assert np.max(np.abs(bg.cpu().numpy() - x_ref)) / np.max(np.abs(x_ref)) <= 1.0e-13
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_default_mode_unchanged():
     lu = ops.DenseLU("float64")
     assert not lu.mixed_precision
@@ -315,7 +315,7 @@ def test_dense_lu_default_mode_unchanged():
     assert not lu.is_singular
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_dense_lu_transpose_solve_direct(dtype):
     n = 64
@@ -336,7 +336,7 @@ def test_dense_lu_transpose_solve_direct(dtype):
     assert np.max(np.abs(x - x_ref)) / np.max(np.abs(x_ref)) <= tol
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_transpose_solve_mixed_precision():
     n = 300
     rng = np.random.default_rng(19)
@@ -355,7 +355,7 @@ def test_dense_lu_transpose_solve_mixed_precision():
     assert 1 <= lu.last_refinement_iterations <= 10
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_non_throwing_and_async_info():
     n = 32
     rng = np.random.default_rng(23)
@@ -388,7 +388,7 @@ def test_dense_lu_non_throwing_and_async_info():
     assert lu_bad2.is_singular
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 @pytest.mark.parametrize("trans", [False, True])
 def test_dense_lu_batch_solve(trans):
     batch, n, nrhs = 8, 64, 3
