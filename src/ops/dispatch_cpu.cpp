@@ -413,6 +413,50 @@ void launch_laplace_polygon_single_matvec_cpu(
         targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out, num_threads);
 }
 
+void launch_laplace_polygon_double_matvec_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    int num_threads) {
+    if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+        detail::laplace_polygon_double_matvec_cpu_avx2(
+            targets, polys, double_density, n_cols, plane_limit, far_field_ratio, far_mode,
+            out, num_threads);
+        return;
+    }
+    laplace_polygon_double_matvec_cpu(
+        targets, polys, double_density, n_cols, plane_limit, far_field_ratio, far_mode,
+        out, num_threads);
+}
+
+void launch_laplace_polygon_pair_matvec_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    int num_threads) {
+    if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
+        detail::laplace_polygon_pair_matvec_cpu_avx2(
+            targets, polys_a, polys_b, pair_scale, double_density, n_cols,
+            plane_limit, far_field_ratio, far_mode, out, num_threads);
+        return;
+    }
+    laplace_polygon_pair_matvec_cpu(
+        targets, polys_a, polys_b, pair_scale, double_density, n_cols,
+        plane_limit, far_field_ratio, far_mode, out, num_threads);
+}
+
 template <typename OutReal>
 void launch_laplace_polygon_pair_system_cpu(
     tenuon::core::ConstVec3AoS<double> targets,

@@ -605,6 +605,168 @@ void bind_laplace(nb::module_& m) {
         nb::arg("num_threads") = 0);
 
     m.def(
+        "laplace_polygon_double_matvec_into",
+        [](const nb::ndarray<nb::ro>& targets,
+           const PyPolygon3DGeom& poly_geom,
+           const nb::ndarray<nb::ro>& double_density,
+           const std::string& plane_limit,
+           double far_field_ratio,
+           const std::string& far_field_mode,
+           const nb::ndarray<>& out,
+           const tenuon::core::Stream* stream,
+           int num_threads) {
+            require_vec3(targets, "targets");
+            require_c_contiguous(double_density, "double_density");
+            require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            tenuon::ops::validate_far_field_ratio(far_field_ratio);
+            if (!is_float64(targets.dtype()) || !is_float64(double_density.dtype()) ||
+                !is_float64(out.dtype())) {
+                throw nb::value_error("laplace_polygon_double_matvec requires float64 arrays");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            if (backend != poly_geom.backend ||
+                backend_from_dlpack(double_density, "double_density") != backend ||
+                backend_from_dlpack(out, "out") != backend) {
+                throw nb::value_error(
+                    "targets, poly_geom, double_density, and out must share the same backend");
+            }
+            if (double_density.ndim() != 2U ||
+                double_density.shape(0) != static_cast<std::size_t>(poly_geom.count)) {
+                throw nb::value_error("double_density must have shape (N_p, K)");
+            }
+            if (out.ndim() != 2U || out.shape(0) != targets.shape(0) ||
+                out.shape(1) != double_density.shape(1)) {
+                throw nb::value_error("out must have shape (N_t, K)");
+            }
+
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto n_cols = tenuon::core::checked_index(double_density.shape(1), "double_density.cols");
+            const auto pl = parse_plane_limit(plane_limit);
+            const auto fm = parse_far_field_mode(far_field_mode);
+
+            tenuon::core::ConstVec3AoS<double> t_view{static_cast<const double*>(targets.data()), nt};
+            tenuon::ops::Polygon3DView<double> p_view{poly_geom.storage.data(), poly_geom.count};
+
+            nb::gil_scoped_release release;
+            if (backend == tenuon::core::Backend::Cpu) {
+                tenuon::ops::launch_laplace_polygon_double_matvec_cpu(
+                    t_view, p_view, static_cast<const double*>(double_density.data()), n_cols,
+                    pl, far_field_ratio, fm, static_cast<double*>(out.data()), num_threads);
+            } else {
+#if TENUON_GPU_ENABLED
+                const auto& st =
+                    resolve_gpu_stream_for_py(stream, backend, "laplace_polygon_double_matvec");
+                tenuon::ops::launch_laplace_polygon_double_matvec_cuda(
+                    t_view, p_view, static_cast<const double*>(double_density.data()), n_cols,
+                    pl, far_field_ratio, fm, static_cast<double*>(out.data()), st);
+#else
+                (void)stream;
+                throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
+#endif
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("poly_geom"),
+        nb::arg("double_density"),
+        nb::arg("plane_limit") = "minus_normal",
+        nb::arg("far_field_ratio") = 5.0,
+        nb::arg("far_field_mode") = "quadrupole",
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
+        "laplace_polygon_pair_matvec_into",
+        [](const nb::ndarray<nb::ro>& targets,
+           const PyPolygon3DGeom& poly_geom_a,
+           const PyPolygon3DGeom* poly_geom_b,
+           double pair_scale,
+           const nb::ndarray<nb::ro>& double_density,
+           const std::string& plane_limit,
+           double far_field_ratio,
+           const std::string& far_field_mode,
+           const nb::ndarray<>& out,
+           const tenuon::core::Stream* stream,
+           int num_threads) {
+            require_vec3(targets, "targets");
+            require_c_contiguous(double_density, "double_density");
+            require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
+            tenuon::ops::validate_far_field_ratio(far_field_ratio);
+            if (!is_float64(targets.dtype()) || !is_float64(double_density.dtype()) ||
+                !is_float64(out.dtype())) {
+                throw nb::value_error("laplace_polygon_pair_matvec requires float64 arrays");
+            }
+            const auto backend = backend_from_dlpack(targets, "targets");
+            if (backend != poly_geom_a.backend ||
+                backend_from_dlpack(double_density, "double_density") != backend ||
+                backend_from_dlpack(out, "out") != backend) {
+                throw nb::value_error(
+                    "targets, poly_geom_a, double_density, and out must share the same backend");
+            }
+            if (poly_geom_b != nullptr) {
+                if (poly_geom_b->backend != backend) {
+                    throw nb::value_error("poly_geom_b must reside on the same backend as targets");
+                }
+                if (poly_geom_b->count != poly_geom_a.count) {
+                    throw nb::value_error("poly_geom_b count must match poly_geom_a count");
+                }
+            }
+            if (double_density.ndim() != 2U ||
+                double_density.shape(0) != static_cast<std::size_t>(poly_geom_a.count)) {
+                throw nb::value_error("double_density must have shape (N_p, K)");
+            }
+            if (out.ndim() != 2U || out.shape(0) != targets.shape(0) ||
+                out.shape(1) != double_density.shape(1)) {
+                throw nb::value_error("out must have shape (N_t, K)");
+            }
+
+            const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
+            const auto n_cols = tenuon::core::checked_index(double_density.shape(1), "double_density.cols");
+            const auto pl = parse_plane_limit(plane_limit);
+            const auto fm = parse_far_field_mode(far_field_mode);
+
+            tenuon::core::ConstVec3AoS<double> t_view{static_cast<const double*>(targets.data()), nt};
+            tenuon::ops::Polygon3DView<double> pa_view{poly_geom_a.storage.data(), poly_geom_a.count};
+            tenuon::ops::Polygon3DView<double> pb_view{};
+            if (poly_geom_b != nullptr) {
+                pb_view = {poly_geom_b->storage.data(), poly_geom_b->count};
+            }
+
+            nb::gil_scoped_release release;
+            if (backend == tenuon::core::Backend::Cpu) {
+                tenuon::ops::launch_laplace_polygon_pair_matvec_cpu(
+                    t_view, pa_view, pb_view, pair_scale,
+                    static_cast<const double*>(double_density.data()), n_cols,
+                    pl, far_field_ratio, fm, static_cast<double*>(out.data()), num_threads);
+            } else {
+#if TENUON_GPU_ENABLED
+                const auto& st =
+                    resolve_gpu_stream_for_py(stream, backend, "laplace_polygon_pair_matvec");
+                tenuon::ops::launch_laplace_polygon_pair_matvec_cuda(
+                    t_view, pa_view, pb_view, pair_scale,
+                    static_cast<const double*>(double_density.data()), n_cols,
+                    pl, far_field_ratio, fm, static_cast<double*>(out.data()), st);
+#else
+                (void)stream;
+                throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
+#endif
+            }
+        },
+        nb::arg("targets"),
+        nb::arg("poly_geom_a"),
+        nb::arg("poly_geom_b") = nullptr,
+        nb::arg("pair_scale") = 1.0,
+        nb::arg("double_density"),
+        nb::arg("plane_limit") = "minus_normal",
+        nb::arg("far_field_ratio") = 5.0,
+        nb::arg("far_field_mode") = "quadrupole",
+        nb::arg("out"),
+        nb::arg("stream") = nullptr,
+        nb::arg("num_threads") = 0);
+
+    m.def(
         "laplace_polygon_pair_system_into",
         [](const nb::ndarray<nb::ro>& targets,
            const PyPolygon3DGeom& poly_geom_a,

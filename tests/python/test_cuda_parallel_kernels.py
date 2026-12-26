@@ -554,3 +554,63 @@ def test_line_singularity_split_parity(dtype, nt, ns):
     again = ops.laplace_line_singularity_eval(_gpu(t, tdt), _gpu(src, tdt), _gpu(mono, tdt), _gpu(dip, tdt))
     assert _rel(got, ref) <= TOL[dtype]
     assert torch.equal(got, again)
+
+
+@pytest.mark.parametrize("m,n_cols", [(1, 1), (33, 3), (200, 8)])
+@pytest.mark.parametrize("ff_order", ["quadrupole", "monopole"])
+def test_laplace_double_pair_matvec_and_selective_matrices_cuda(m, n_cols, ff_order):
+    import tenuon
+
+    if not tenuon.cuda_compiled():
+        pytest.skip("CUDA backend is not compiled")
+
+    corners, targets = _polygons(m, 51 + m)
+    corners_b = corners.copy()
+    corners_b[:, :, 0] += 2.2
+    corners_b[:, :, 1] *= -1.0
+    rng = np.random.default_rng(100 + m + n_cols)
+    density = rng.standard_normal((m, n_cols)) if n_cols > 1 else rng.standard_normal((m,))
+
+    ga = ops.precompute_polygons_3d(corners)
+    gb = ops.precompute_polygons_3d(corners_b)
+    gag = ops.precompute_polygons_3d(_gpu(corners))
+    gbg = ops.precompute_polygons_3d(_gpu(corners_b))
+    tg, dg = _gpu(targets), _gpu(density)
+
+    ref_d = ops.laplace_polygon_double_matvec(
+        targets, ga, density, far_field_ratio=4.0, far_field_order=ff_order
+    )
+    got_d = ops.laplace_polygon_double_matvec(
+        tg, gag, dg, far_field_ratio=4.0, far_field_order=ff_order
+    )
+    again_d = ops.laplace_polygon_double_matvec(
+        tg, gag, dg, far_field_ratio=4.0, far_field_order=ff_order
+    )
+    assert _rel(got_d, ref_d) <= 1.0e-12
+    assert torch.equal(got_d, again_d)
+
+    for geom_b, geom_bg in ((None, None), (gb, gbg)):
+        for scale in (1.25, -0.75):
+            ref_p = ops.laplace_polygon_pair_matvec(
+                targets, ga, geom_b, scale, density,
+                far_field_ratio=4.0, far_field_order=ff_order,
+            )
+            got_p = ops.laplace_polygon_pair_matvec(
+                tg, gag, geom_bg, scale, dg,
+                far_field_ratio=4.0, far_field_order=ff_order,
+            )
+            assert _rel(got_p, ref_p) <= 1.0e-12
+
+    ref_c, ref_b = ops.laplace_polygon_matrices(
+        targets, ga, far_field_ratio=4.0, far_field_mode=ff_order
+    )
+    c_none, b_only = ops.laplace_polygon_matrices(
+        tg, gag, far_field_ratio=4.0, far_field_mode=ff_order, want_double=False
+    )
+    c_only, b_none = ops.laplace_polygon_matrices(
+        tg, gag, far_field_ratio=4.0, far_field_mode=ff_order, want_single=False
+    )
+    assert c_none is None
+    assert b_none is None
+    assert _rel(b_only, ref_b) <= 1.0e-12
+    assert _rel(c_only, ref_c) <= 1.0e-12

@@ -167,6 +167,30 @@ void launch_laplace_polygon_single_matvec_cpu(
     double* out,
     int num_threads = 0);
 
+void launch_laplace_polygon_double_matvec_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    int num_threads = 0);
+
+void launch_laplace_polygon_pair_matvec_cpu(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    int num_threads = 0);
+
 template <typename OutReal>
 void launch_laplace_polygon_pair_system_cpu(
     tenuon::core::ConstVec3AoS<double> targets,
@@ -583,6 +607,30 @@ void launch_laplace_polygon_single_matvec_cuda(
     tenuon::core::ConstVec3AoS<double> targets,
     Polygon3DView<double> polys,
     const double* sigma,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    const tenuon::core::Stream& stream);
+
+void launch_laplace_polygon_double_matvec_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    const tenuon::core::Stream& stream);
+
+void launch_laplace_polygon_pair_matvec_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* double_density,
     tenuon::core::Index n_cols,
     PlaneLimit plane_limit,
     double far_field_ratio,

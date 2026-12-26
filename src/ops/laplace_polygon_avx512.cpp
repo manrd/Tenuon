@@ -666,6 +666,151 @@ void laplace_pair_system_avx512_impl(
 
 }  // namespace
 
+#if TENUON_HAVE_AVX512_DISPATCH
+template <typename OutReal, bool WANT_DOUBLE, bool WANT_SINGLE>
+void laplace_polygon_matrices_avx512_impl(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const std::vector<HotFarPoly>& hot,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double,
+    tenuon::core::MatrixView<OutReal> out_single,
+    int num_threads) {
+    (void)out_double;
+    (void)out_single;
+    const tenuon::core::Index nt = targets.size;
+    const tenuon::core::Index np = polys.size;
+    constexpr tenuon::core::Index kMaxTargetTile = 32;
+    constexpr tenuon::core::Index kSrcTile = 16;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(np);
+    const bool run_par = should_run_parallel(num_threads, total_pairs, 1024);
+    const tenuon::core::Index target_tile =
+        choose_simd_target_tile(nt, effective_tile_threads(num_threads), 3, 8, kMaxTargetTile);
+    const tenuon::core::Index n_tiles = (nt + target_tile - 1) / target_tile;
+    [[maybe_unused]] const bool row_major_d =
+        WANT_DOUBLE && (out_double.layout == tenuon::core::Layout::RowMajor);
+    [[maybe_unused]] const bool row_major_s =
+        WANT_SINGLE && (out_single.layout == tenuon::core::Layout::RowMajor);
+
+    auto run_tile = [&](tenuon::core::Index tile_idx) {
+        const tenuon::core::Index i_base = tile_idx * target_tile;
+        const tenuon::core::Index tile_len =
+            (i_base + target_tile <= nt) ? target_tile : (nt - i_base);
+        const tenuon::core::Index n_vec = tile_len / 8;
+
+        alignas(64) double tx[kMaxTargetTile], ty[kMaxTargetTile], tz[kMaxTargetTile];
+        for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+            const auto p = targets.load(i_base + k);
+            tx[k] = p.x;
+            ty[k] = p.y;
+            tz[k] = p.z;
+        }
+
+        [[maybe_unused]] alignas(64) OutReal d_buf[kMaxTargetTile][kSrcTile];
+        [[maybe_unused]] alignas(64) OutReal s_buf[kMaxTargetTile][kSrcTile];
+        [[maybe_unused]] alignas(64) double tmp_d[8];
+        [[maybe_unused]] alignas(64) double tmp_s[8];
+
+        for (tenuon::core::Index j0 = 0; j0 < np; j0 += kSrcTile) {
+            const tenuon::core::Index j_len = (j0 + kSrcTile <= np) ? kSrcTile : (np - j0);
+            for (tenuon::core::Index jl = 0; jl < j_len; ++jl) {
+                const tenuon::core::Index j = j0 + jl;
+                const Polygon3DElement<double>& poly = polys.elems[j];
+                const HotFarPoly& hp = hot[static_cast<std::size_t>(j)];
+
+                for (tenuon::core::Index v = 0; v < n_vec; ++v) {
+                    const tenuon::core::Index k = v * 8;
+                    __m512d pd = _mm512_setzero_pd();
+                    __m512d ps = _mm512_setzero_pd();
+                    avx512_eval_poly_8<WANT_DOUBLE, WANT_SINGLE>(
+                        tx + k, ty + k, tz + k, poly, hp,
+                        plane_limit, far_field_ratio, far_mode, pd, ps);
+                    if constexpr (WANT_DOUBLE) {
+                        _mm512_store_pd(tmp_d, pd);
+                        if (row_major_d) {
+                            for (int lane = 0; lane < 8; ++lane) {
+                                d_buf[k + lane][jl] = static_cast<OutReal>(tmp_d[lane]);
+                            }
+                        } else {
+                            for (int lane = 0; lane < 8; ++lane) {
+                                out_double.at(i_base + k + lane, j) = static_cast<OutReal>(tmp_d[lane]);
+                            }
+                        }
+                    }
+                    if constexpr (WANT_SINGLE) {
+                        _mm512_store_pd(tmp_s, ps);
+                        if (row_major_s) {
+                            for (int lane = 0; lane < 8; ++lane) {
+                                s_buf[k + lane][jl] = static_cast<OutReal>(tmp_s[lane]);
+                            }
+                        } else {
+                            for (int lane = 0; lane < 8; ++lane) {
+                                out_single.at(i_base + k + lane, j) = static_cast<OutReal>(tmp_s[lane]);
+                            }
+                        }
+                    }
+                }
+                for (tenuon::core::Index k = n_vec * 8; k < tile_len; ++k) {
+                    const tenuon::core::Vec3<double> xp{tx[k], ty[k], tz[k]};
+                    if constexpr (WANT_DOUBLE && WANT_SINGLE) {
+                        double phi_d = 0.0;
+                        double phi_s = 0.0;
+                        eval_laplace_polygon_potentials<double>(
+                            xp, poly, plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
+                        if (row_major_d) {
+                            d_buf[k][jl] = static_cast<OutReal>(phi_d);
+                        } else {
+                            out_double.at(i_base + k, j) = static_cast<OutReal>(phi_d);
+                        }
+                        if (row_major_s) {
+                            s_buf[k][jl] = static_cast<OutReal>(phi_s);
+                        } else {
+                            out_single.at(i_base + k, j) = static_cast<OutReal>(phi_s);
+                        }
+                    } else if constexpr (WANT_DOUBLE) {
+                        const double phi_d = eval_laplace_polygon_double_potential<double>(
+                            xp, poly, plane_limit, far_field_ratio, far_mode);
+                        if (row_major_d) {
+                            d_buf[k][jl] = static_cast<OutReal>(phi_d);
+                        } else {
+                            out_double.at(i_base + k, j) = static_cast<OutReal>(phi_d);
+                        }
+                    } else if constexpr (WANT_SINGLE) {
+                        const double phi_s = eval_laplace_polygon_single_potential<double>(
+                            xp, poly, plane_limit, far_field_ratio, far_mode);
+                        if (row_major_s) {
+                            s_buf[k][jl] = static_cast<OutReal>(phi_s);
+                        } else {
+                            out_single.at(i_base + k, j) = static_cast<OutReal>(phi_s);
+                        }
+                    }
+                }
+            }
+            const std::size_t bytes = static_cast<std::size_t>(j_len) * sizeof(OutReal);
+            if constexpr (WANT_DOUBLE) {
+                if (row_major_d) {
+                    for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                        std::memcpy(out_double.ptr + out_double.offset(i_base + k, j0), d_buf[k], bytes);
+                    }
+                }
+            }
+            if constexpr (WANT_SINGLE) {
+                if (row_major_s) {
+                    for (tenuon::core::Index k = 0; k < tile_len; ++k) {
+                        std::memcpy(out_single.ptr + out_single.offset(i_base + k, j0), s_buf[k], bytes);
+                    }
+                }
+            }
+        }
+    };
+
+    run_parallel_tiles(n_tiles, run_par, num_threads, run_tile, tenuon::core::CpuSchedule::Dynamic);
+}
+#endif
+
 template <typename OutReal>
 void laplace_polygon_matrices_cpu_avx512(
     tenuon::core::ConstVec3AoS<double> targets,
@@ -683,110 +828,26 @@ void laplace_polygon_matrices_cpu_avx512(
 #else
     validate_far_field_ratio(far_field_ratio);
     tenuon::core::validate_num_threads(num_threads);
-    const tenuon::core::Index nt = targets.size;
-    const tenuon::core::Index np = polys.size;
-    if (nt <= 0 || np <= 0) {
+    const bool want_double = (out_double.ptr != nullptr);
+    const bool want_single = (out_single.ptr != nullptr);
+    if (targets.size <= 0 || polys.size <= 0 || (!want_double && !want_single)) {
         return;
     }
 
     const auto hot = pack_hot_far_polys(polys, far_field_ratio);
-    constexpr tenuon::core::Index kMaxTargetTile = 32;
-    constexpr tenuon::core::Index kSrcTile = 16;
-    const std::int64_t total_pairs =
-        static_cast<std::int64_t>(nt) * static_cast<std::int64_t>(np);
-    const bool run_par = should_run_parallel(num_threads, total_pairs, 1024);
-    const tenuon::core::Index target_tile =
-        choose_simd_target_tile(nt, effective_tile_threads(num_threads), 3, 8, kMaxTargetTile);
-    const tenuon::core::Index n_tiles = (nt + target_tile - 1) / target_tile;
-    const bool row_major_d = (out_double.layout == tenuon::core::Layout::RowMajor);
-    const bool row_major_s = (out_single.layout == tenuon::core::Layout::RowMajor);
-
-    auto run_tile = [&](tenuon::core::Index tile_idx) {
-        const tenuon::core::Index i_base = tile_idx * target_tile;
-        const tenuon::core::Index tile_len =
-            (i_base + target_tile <= nt) ? target_tile : (nt - i_base);
-        const tenuon::core::Index n_vec = tile_len / 8;
-
-        alignas(64) double tx[kMaxTargetTile], ty[kMaxTargetTile], tz[kMaxTargetTile];
-        for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-            const auto p = targets.load(i_base + k);
-            tx[k] = p.x;
-            ty[k] = p.y;
-            tz[k] = p.z;
-        }
-
-        alignas(64) OutReal d_buf[kMaxTargetTile][kSrcTile];
-        alignas(64) OutReal s_buf[kMaxTargetTile][kSrcTile];
-        alignas(64) double tmp_d[8];
-        alignas(64) double tmp_s[8];
-
-        for (tenuon::core::Index j0 = 0; j0 < np; j0 += kSrcTile) {
-            const tenuon::core::Index j_len = (j0 + kSrcTile <= np) ? kSrcTile : (np - j0);
-            for (tenuon::core::Index jl = 0; jl < j_len; ++jl) {
-                const tenuon::core::Index j = j0 + jl;
-                const Polygon3DElement<double>& poly = polys.elems[j];
-                const HotFarPoly& hp = hot[static_cast<std::size_t>(j)];
-
-                for (tenuon::core::Index v = 0; v < n_vec; ++v) {
-                    const tenuon::core::Index k = v * 8;
-                    __m512d pd = _mm512_setzero_pd();
-                    __m512d ps = _mm512_setzero_pd();
-                    avx512_eval_poly_8<true, true>(
-                        tx + k, ty + k, tz + k, poly, hp,
-                        plane_limit, far_field_ratio, far_mode, pd, ps);
-                    _mm512_store_pd(tmp_d, pd);
-                    _mm512_store_pd(tmp_s, ps);
-                    if (row_major_d) {
-                        for (int lane = 0; lane < 8; ++lane) {
-                            d_buf[k + lane][jl] = static_cast<OutReal>(tmp_d[lane]);
-                        }
-                    } else {
-                        for (int lane = 0; lane < 8; ++lane) {
-                            out_double.at(i_base + k + lane, j) = static_cast<OutReal>(tmp_d[lane]);
-                        }
-                    }
-                    if (row_major_s) {
-                        for (int lane = 0; lane < 8; ++lane) {
-                            s_buf[k + lane][jl] = static_cast<OutReal>(tmp_s[lane]);
-                        }
-                    } else {
-                        for (int lane = 0; lane < 8; ++lane) {
-                            out_single.at(i_base + k + lane, j) = static_cast<OutReal>(tmp_s[lane]);
-                        }
-                    }
-                }
-                for (tenuon::core::Index k = n_vec * 8; k < tile_len; ++k) {
-                    double phi_d = 0.0;
-                    double phi_s = 0.0;
-                    eval_laplace_polygon_potentials<double>(
-                        {tx[k], ty[k], tz[k]}, poly, plane_limit, far_field_ratio, far_mode, phi_d, phi_s);
-                    if (row_major_d) {
-                        d_buf[k][jl] = static_cast<OutReal>(phi_d);
-                    } else {
-                        out_double.at(i_base + k, j) = static_cast<OutReal>(phi_d);
-                    }
-                    if (row_major_s) {
-                        s_buf[k][jl] = static_cast<OutReal>(phi_s);
-                    } else {
-                        out_single.at(i_base + k, j) = static_cast<OutReal>(phi_s);
-                    }
-                }
-            }
-            const std::size_t bytes = static_cast<std::size_t>(j_len) * sizeof(OutReal);
-            if (row_major_d) {
-                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-                    std::memcpy(out_double.ptr + out_double.offset(i_base + k, j0), d_buf[k], bytes);
-                }
-            }
-            if (row_major_s) {
-                for (tenuon::core::Index k = 0; k < tile_len; ++k) {
-                    std::memcpy(out_single.ptr + out_single.offset(i_base + k, j0), s_buf[k], bytes);
-                }
-            }
-        }
-    };
-
-    run_parallel_tiles(n_tiles, run_par, num_threads, run_tile, tenuon::core::CpuSchedule::Dynamic);
+    if (want_double && want_single) {
+        laplace_polygon_matrices_avx512_impl<OutReal, true, true>(
+            targets, polys, hot, plane_limit, far_field_ratio, far_mode,
+            out_double, out_single, num_threads);
+    } else if (want_double) {
+        laplace_polygon_matrices_avx512_impl<OutReal, true, false>(
+            targets, polys, hot, plane_limit, far_field_ratio, far_mode,
+            out_double, out_single, num_threads);
+    } else {
+        laplace_polygon_matrices_avx512_impl<OutReal, false, true>(
+            targets, polys, hot, plane_limit, far_field_ratio, far_mode,
+            out_double, out_single, num_threads);
+    }
 #endif
 }
 

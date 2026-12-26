@@ -34,6 +34,32 @@ void laplace_polygon_single_matvec_cpu_avx2(
     double* out,
     int num_threads = 0);
 
+/// AVX2+FMA3 far-field matrix-free double-layer product R = C @ double_density (shape N_t x K).
+void laplace_polygon_double_matvec_cpu_avx2(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    int num_threads = 0);
+
+/// AVX2+FMA3 far-field matrix-free paired double-layer product R = (C_a + s * C_b) @ double_density.
+void laplace_polygon_pair_matvec_cpu_avx2(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    int num_threads = 0);
+
 /// AVX2+FMA3 far-field fused paired double-layer matrix and single-layer RHS evaluation.
 template <typename OutReal>
 void laplace_polygon_pair_system_cpu_avx2(

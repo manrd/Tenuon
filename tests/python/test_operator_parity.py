@@ -599,7 +599,12 @@ sigma = rng.normal(size=(n_p, n_c))
 ga = ops.precompute_polygons_3d(panels_a)
 gb = ops.precompute_polygons_3d(panels_b)
 md, ms = ops.laplace_polygon_matrices(targets, ga, far_field_ratio=3.0)
+md_only, ms_none = ops.laplace_polygon_matrices(targets, ga, far_field_ratio=3.0, want_single=False)
+md_none, ms_only = ops.laplace_polygon_matrices(targets, ga, far_field_ratio=3.0, want_double=False)
+assert ms_none is None and md_none is None
 mv = ops.laplace_polygon_single_matvec(targets, ga, sigma, far_field_ratio=3.0)
+dmv = ops.laplace_polygon_double_matvec(targets, ga, sigma, far_field_ratio=3.0)
+pmv = ops.laplace_polygon_pair_matvec(targets, ga, gb, -1.0, sigma, far_field_ratio=3.0)
 pd, pr = ops.laplace_polygon_pair_system(targets, ga, gb, -1.0, sigma, far_field_ratio=3.0)
 dsets = ops.laplace_polygon_double_sets(targets, [ga, gb], weights=[1.0, -0.5], far_field_ratio=3.0)
 vs = ops.laplace_polygon_velocity_single(targets, ga, far_field_ratio=3.0)
@@ -682,7 +687,7 @@ vg_2d = ops.biot_savart_2d_proj_vjp(
 np.savez(
     sys.argv[1],
     avx2=np.array([int(tenuon.cpu_has_avx2())]),
-    md=md, ms=ms, mv=mv, pd=pd, pr=pr, dsets=dsets, vs=vs, vd=vd, mc=mc, ma=ma,
+    md=md, ms=ms, md_only=md_only, ms_only=ms_only, mv=mv, dmv=dmv, pmv=pmv, pd=pd, pr=pr, dsets=dsets, vs=vs, vd=vd, mc=mc, ma=ma,
     ev=ev, mat=mat, ten=ten, cl_ev=cl_ev, cl_mat=cl_mat, cl_ten=cl_ten,
     pd_ev=pd_ev, pd_ten=pd_ten, vf_m=vf_m, vf_e=vf_e,
     vg_pt=vg_plain[0], vg_pa=vg_plain[3], vg_pw=vg_plain[9],
@@ -706,7 +711,7 @@ np.savez(
             assert int(a["avx2"][0]) == 1
             assert int(s["avx2"][0]) == 0
             for key in (
-                "md", "ms", "mv", "pd", "pr", "dsets", "vs", "vd", "mc", "ma",
+                "md", "ms", "md_only", "ms_only", "mv", "dmv", "pmv", "pd", "pr", "dsets", "vs", "vd", "mc", "ma",
                 "ev", "mat", "ten", "cl_ev", "cl_mat", "cl_ten", "pd_ev", "pd_ten",
                 "vf_m", "vf_e", "vg_pt", "vg_pa", "vg_pw", "vg_ct", "vg_ca",
                 "vg_ck", "vg_cc", "vg_2t", "vg_2s", "vg_2w", "vg_2a",
@@ -893,3 +898,126 @@ def test_laplace_line_singularity_eval_parity_and_edges(dtype):
     assert zero_out.shape == (nt, 3)
     assert zero_out.dtype == dtype
     assert np.all(zero_out == 0)
+
+
+def test_laplace_polygon_double_and_pair_matvec_and_selective_matrices():
+    rng = np.random.default_rng(20261226)
+    corners_a = _build_unit_icosphere_triangles(subdivisions=1)
+    corners_b = corners_a.copy()
+    corners_b[:, :, 0] += 2.2
+    corners_b[:, :, 1] *= -1.0
+    n_p = corners_a.shape[0]
+    targets = np.vstack(
+        [
+            corners_a[:6].mean(axis=1),
+            np.array([[0.1, -0.2, 0.05], [2.2, 0.1, 0.0], [8.5, -6.2, 4.1]], dtype=np.float64),
+            rng.uniform(-4.0, 4.0, size=(24, 3)),
+        ]
+    )
+    mu_1 = rng.normal(size=(n_p,))
+    mu_3 = rng.normal(size=(n_p, 3))
+    mu_8 = rng.normal(size=(n_p, 8))
+    for arr in (corners_a, corners_b, targets, mu_1, mu_3, mu_8):
+        arr.setflags(write=False)
+
+    geom_a = ops.precompute_polygons_3d(corners_a)
+    geom_b = ops.precompute_polygons_3d(corners_b)
+
+    def _rel(got: np.ndarray, ref: np.ndarray) -> float:
+        return float(np.max(np.abs(got - ref)) / max(float(np.max(np.abs(ref))), 1.0))
+
+    assert "laplace_polygon_double_matvec" in ops.__all__
+    assert "laplace_polygon_pair_matvec" in ops.__all__
+
+    for ff_order in ("quadrupole", "monopole"):
+        c_a, b_a = ops.laplace_polygon_matrices(
+            targets, geom_a, far_field_ratio=3.0, far_field_mode=ff_order
+        )
+        c_b, _ = ops.laplace_polygon_matrices(
+            targets, geom_b, far_field_ratio=3.0, far_field_mode=ff_order
+        )
+
+        # Selective matrix outputs.
+        c_none, b_only = ops.laplace_polygon_matrices(
+            targets, geom_a, far_field_ratio=3.0, far_field_mode=ff_order, want_double=False
+        )
+        assert c_none is None
+        assert b_only is not None
+        assert np.allclose(b_only, b_a, rtol=1e-13, atol=1e-14)
+
+        c_only, b_none = ops.laplace_polygon_matrices(
+            targets, geom_a, far_field_ratio=3.0, far_field_mode=ff_order, want_single=False
+        )
+        assert b_none is None
+        assert c_only is not None
+        assert np.allclose(c_only, c_a, rtol=1e-13, atol=1e-14)
+
+        # Single-layer matvec sanity check plus double-layer matvec parity (1D, 3-col, 8-col).
+        for mu in (mu_1, mu_3, mu_8):
+            ref_d = c_a @ mu
+            got_d = ops.laplace_polygon_double_matvec(
+                targets, geom_a, mu, far_field_ratio=3.0, far_field_order=ff_order
+            )
+            assert got_d.shape == ref_d.shape
+            assert _rel(got_d, ref_d) <= 1.0e-12
+
+            for scale in (1.5, -0.75):
+                ref_p = (c_a + scale * c_b) @ mu
+                got_p = ops.laplace_polygon_pair_matvec(
+                    targets, geom_a, geom_b, scale, mu,
+                    far_field_ratio=3.0, far_field_order=ff_order,
+                )
+                assert got_p.shape == ref_p.shape
+                assert _rel(got_p, ref_p) <= 1.0e-12
+
+        # Preallocated output path and geom_b=None.
+        out_buf = np.empty((targets.shape[0], 3), dtype=np.float64)
+        ret = ops.laplace_polygon_double_matvec(
+            targets, geom_a, mu_3, far_field_ratio=3.0, far_field_order=ff_order, out=out_buf
+        )
+        assert ret is out_buf
+        assert _rel(out_buf, c_a @ mu_3) <= 1.0e-12
+
+        out_pair = np.empty((targets.shape[0],), dtype=np.float64)
+        ret_p = ops.laplace_polygon_pair_matvec(
+            targets, geom_a, None, -2.0, mu_1,
+            far_field_ratio=3.0, far_field_order=ff_order, out=out_pair,
+        )
+        assert ret_p is out_pair
+        assert _rel(out_pair, c_a @ mu_1) <= 1.0e-12
+
+    # Selective matrix validation errors.
+    with pytest.raises(ValueError, match="At least one"):
+        ops.laplace_polygon_matrices(targets, geom_a, want_double=False, want_single=False)
+    dummy = np.empty((targets.shape[0], n_p), dtype=np.float64)
+    with pytest.raises(ValueError, match="out_double"):
+        ops.laplace_polygon_matrices(targets, geom_a, want_double=False, out_double=dummy)
+    with pytest.raises(ValueError, match="out_single"):
+        ops.laplace_polygon_matrices(targets, geom_a, want_single=False, out_single=dummy)
+
+    # Col-major selective outputs match full call.
+    c_col, b_col = ops.laplace_polygon_matrices(targets, geom_a, layout="col_major")
+    _, b_col_only = ops.laplace_polygon_matrices(
+        targets, geom_a, layout="col_major", want_double=False
+    )
+    c_col_only, _ = ops.laplace_polygon_matrices(
+        targets, geom_a, layout="col_major", want_single=False
+    )
+    assert b_col_only.flags["F_CONTIGUOUS"]
+    assert c_col_only.flags["F_CONTIGUOUS"]
+    assert np.allclose(b_col_only, b_col, rtol=1e-13, atol=1e-14)
+    assert np.allclose(c_col_only, c_col, rtol=1e-13, atol=1e-14)
+
+    # Bitwise thread-count invariance with force_parallel(True).
+    with tenuon.force_parallel(True):
+        d1 = ops.laplace_polygon_double_matvec(targets, geom_a, mu_3, far_field_ratio=3.0, num_threads=1)
+        d4 = ops.laplace_polygon_double_matvec(targets, geom_a, mu_3, far_field_ratio=3.0, num_threads=4)
+        assert np.array_equal(d1, d4)
+
+        p1 = ops.laplace_polygon_pair_matvec(
+            targets, geom_a, geom_b, -0.75, mu_3, far_field_ratio=3.0, num_threads=1
+        )
+        p4 = ops.laplace_polygon_pair_matvec(
+            targets, geom_a, geom_b, -0.75, mu_3, far_field_ratio=3.0, num_threads=4
+        )
+        assert np.array_equal(p1, p4)

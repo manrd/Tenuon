@@ -56,6 +56,37 @@ void launch_laplace_polygon_single_matvec_cuda(
         targets, polys, sigma, n_cols, plane_limit, far_field_ratio, far_mode, out, stream);
 }
 
+void launch_laplace_polygon_double_matvec_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    const tenuon::core::Stream& stream) {
+    laplace_polygon_double_matvec_cuda(
+        targets, polys, double_density, n_cols, plane_limit, far_field_ratio, far_mode, out, stream);
+}
+
+void launch_laplace_polygon_pair_matvec_cuda(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys_a,
+    Polygon3DView<double> polys_b,
+    double pair_scale,
+    const double* double_density,
+    tenuon::core::Index n_cols,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    double* out,
+    const tenuon::core::Stream& stream) {
+    laplace_polygon_pair_matvec_cuda(
+        targets, polys_a, polys_b, pair_scale, double_density, n_cols,
+        plane_limit, far_field_ratio, far_mode, out, stream);
+}
+
 template <typename OutReal>
 void launch_laplace_polygon_pair_system_cuda(
     tenuon::core::ConstVec3AoS<double> targets,

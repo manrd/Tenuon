@@ -125,9 +125,11 @@ __all__ = [
     "laplace_2d_segment_velocity_linear",
     "laplace_line_singularity_eval",
     "laplace_line_singularity_eval_into",
+    "laplace_polygon_double_matvec",
     "laplace_polygon_double_sets",
     "laplace_polygon_eval",
     "laplace_polygon_matrices",
+    "laplace_polygon_pair_matvec",
     "laplace_polygon_pair_system",
     "laplace_polygon_single_matvec",
     "laplace_polygon_velocity_double",
@@ -1118,6 +1120,8 @@ def laplace_polygon_matrices(
     far_field_mode: str = "quadrupole",
     layout: str = "row_major",
     out_dtype=None,
+    want_double: bool = True,
+    want_single: bool = True,
     out_double=None,
     out_single=None,
     stream=None,
@@ -1151,9 +1155,14 @@ def laplace_polygon_matrices(
     out_dtype : str or dtype or None, optional
         Output matrix dtype (``"float64"`` or ``"float32"``) when allocating
         outputs. Defaults to ``"float64"``.
+    want_double : bool, default=True
+        When True, compute and return the double-layer matrix.
+    want_single : bool, default=True
+        When True, compute and return the single-layer matrix.
     out_double, out_single : array_like or None, optional
         Preallocated output matrices of shape ``(N_t, N_p)`` (float64 or
-        float32). When both are None, both matrices are allocated and returned.
+        float32). When both are None, the requested matrices are allocated and
+        returned.
     stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
         Explicit execution stream.
 
@@ -1162,13 +1171,21 @@ def laplace_polygon_matrices(
     tuple of (array_like or None, array_like or None)
         ``(out_double, out_single)``.
     """
+    if not want_double and not want_single:
+        raise ValueError("At least one of want_double or want_single must be True.")
+    if not want_double and out_double is not None:
+        raise ValueError("out_double cannot be provided when want_double is False.")
+    if not want_single and out_single is not None:
+        raise ValueError("out_single cannot be provided when want_single is False.")
     if out_double is None and out_single is None:
         if layout not in ("row_major", "col_major"):
             raise ValueError(f"Unknown layout {layout!r}; expected 'row_major' or 'col_major'.")
         order = "C" if layout == "row_major" else "F"
         shp = (int(targets.shape[0]), int(poly_geom.count))
-        out_double = _alloc_like(targets, shp, order=order, dtype=out_dtype)
-        out_single = _alloc_like(targets, shp, order=order, dtype=out_dtype)
+        if want_double:
+            out_double = _alloc_like(targets, shp, order=order, dtype=out_dtype)
+        if want_single:
+            out_single = _alloc_like(targets, shp, order=order, dtype=out_dtype)
 
     _tenuon.laplace_polygon_matrices_into(
         targets,
@@ -1307,6 +1324,148 @@ def laplace_polygon_single_matvec(
         plane_limit,
         float(far_field_ratio),
         far_field_mode,
+        out_2d,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    if out is not None:
+        return out
+    return out_2d.reshape((nt,)) if is_1d else out_2d
+
+
+def laplace_polygon_double_matvec(
+    targets,
+    poly_geom: Polygon3DGeom,
+    density,
+    *,
+    far_field_ratio: float = 5.0,
+    far_field_order: str = "quadrupole",
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Compute matrix-free double-layer product ``C @ density`` in float64.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target coordinates, shape ``(N_t, 3)``, float64.
+    poly_geom : Polygon3DGeom
+        Precomputed float64 polygon geometry.
+    density : array_like
+        Double-layer densities of shape ``(N_p,)`` or ``(N_p, K)``, float64.
+    far_field_ratio : float, default=5.0
+        Strictly positive far-field distance-to-diameter threshold.
+    far_field_order : str, default="quadrupole"
+        Multipole order: ``"quadrupole"`` or ``"monopole"``.
+    out : array_like or None, optional
+        Preallocated output of shape ``(N_t,)`` or ``(N_t, K)``, float64.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU worker thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Matrix-free double-layer product matching the column rank of *density*.
+    """
+    ndim = len(density.shape)
+    if ndim not in (1, 2):
+        raise ValueError(f"density must have shape (N_p,) or (N_p, K), got {density.shape}.")
+    is_1d = ndim == 1
+    mu_2d = density.reshape((-1, 1)) if is_1d else density
+    nt = int(targets.shape[0])
+    ncols = int(mu_2d.shape[1])
+    if out is None:
+        out_2d = _alloc_like(targets, (nt, ncols), dtype="float64")
+    else:
+        out_2d = out.reshape((nt, 1)) if is_1d else out
+
+    _tenuon.laplace_polygon_double_matvec_into(
+        targets,
+        poly_geom,
+        mu_2d,
+        "minus_normal",
+        float(far_field_ratio),
+        far_field_order,
+        out_2d,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    if out is not None:
+        return out
+    return out_2d.reshape((nt,)) if is_1d else out_2d
+
+
+def laplace_polygon_pair_matvec(
+    targets,
+    geom_a: Polygon3DGeom,
+    geom_b: Polygon3DGeom | None,
+    pair_scale: float,
+    double_density,
+    *,
+    far_field_ratio: float = 5.0,
+    far_field_order: str = "quadrupole",
+    out=None,
+    stream=None,
+    num_threads: int | None = None,
+):
+    """Compute matrix-free paired double-layer product ``(C_a + pair_scale * C_b) @ double_density``.
+
+    When *geom_b* is None, only polygon set A is evaluated.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target coordinates, shape ``(N_t, 3)``, float64.
+    geom_a : Polygon3DGeom
+        Primary precomputed float64 polygon geometry.
+    geom_b : Polygon3DGeom or None
+        Secondary precomputed float64 polygon geometry with matching count, or None.
+    pair_scale : float
+        Scalar multiplier applied to *geom_b* contributions.
+    double_density : array_like
+        Double-layer densities of shape ``(N_p,)`` or ``(N_p, K)``, float64.
+    far_field_ratio : float, default=5.0
+        Strictly positive far-field distance-to-diameter threshold.
+    far_field_order : str, default="quadrupole"
+        Multipole order: ``"quadrupole"`` or ``"monopole"``.
+    out : array_like or None, optional
+        Preallocated output of shape ``(N_t,)`` or ``(N_t, K)``, float64.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int or None, optional
+        Optional CPU worker thread count (0 or None uses the default pool).
+
+    Returns
+    -------
+    array_like
+        Matrix-free paired double-layer product matching the column rank of *double_density*.
+    """
+    ndim = len(double_density.shape)
+    if ndim not in (1, 2):
+        raise ValueError(
+            f"double_density must have shape (N_p,) or (N_p, K), got {double_density.shape}."
+        )
+    is_1d = ndim == 1
+    mu_2d = double_density.reshape((-1, 1)) if is_1d else double_density
+    nt = int(targets.shape[0])
+    ncols = int(mu_2d.shape[1])
+    if out is None:
+        out_2d = _alloc_like(targets, (nt, ncols), dtype="float64")
+    else:
+        out_2d = out.reshape((nt, 1)) if is_1d else out
+
+    _tenuon.laplace_polygon_pair_matvec_into(
+        targets,
+        geom_a,
+        geom_b,
+        float(pair_scale),
+        mu_2d,
+        "minus_normal",
+        float(far_field_ratio),
+        far_field_order,
         out_2d,
         _coerce_stream(stream),
         _coerce_num_threads(num_threads),
