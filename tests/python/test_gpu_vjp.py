@@ -1,9 +1,9 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """GPU parity of biot_savart_open_polyline_vjp against the CPU backend.
 
-The GPU kernel splits the sources into ranges that start at chain starts and reduces
-per-source contributions over 32 lanes. These tests use enough sources for several
-ranges and chain runs of different lengths, so range boundaries meet chains.
+The GPU kernels give one thread to one source and split the sources into blocks and
+waves (warps) of 32 lanes. These tests use enough sources for several blocks and chain
+runs of different lengths, so the boundaries of waves and blocks meet chains.
 """
 
 import numpy as np
@@ -70,22 +70,120 @@ def _call(x: dict):
         adj_matrix=x["adj_matrix"], use_cross_group=True, **kw)
 
 
-@pytest.mark.gpu
-@pytest.mark.parametrize("chained", [False, True])
-def test_gpu_vjp_matches_cpu_and_is_deterministic(chained):
+def _torch():
     if not ({"cuda", "rocm"} & set(tenuon.available_backends())):
         pytest.skip("No GPU backend (CUDA or ROCm) enabled in this build")
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("No PyTorch GPU device available")
-    d = _case(nt=173, ns=1531, chained=chained, seed=11 + int(chained))
-    ref = _call(d)
-    g = {k: torch.as_tensor(np.ascontiguousarray(v), device="cuda") for k, v in d.items()}
+    return torch
+
+
+def _check(d: dict, tol: float = 1e-12, dtype: str = "float64", cpu: dict | None = None) -> None:
+    """Compare two GPU calls with the CPU float64 result, relative to the largest value.
+
+    The dictionary ``cpu`` replaces inputs of the CPU call.
+    """
+    torch = _torch()
+    ref = _call(d | (cpu or {}))
+    g = {}
+    for k, v in d.items():
+        t = torch.as_tensor(np.ascontiguousarray(v), device="cuda")
+        g[k] = t if k in _INT_KEYS else t.to(getattr(torch, dtype))
     out1 = [t.cpu().numpy() for t in _call(g)]
     out2 = [t.cpu().numpy() for t in _call(g)]
     assert len(out1) == len(ref)
     for k, (r, a, b) in enumerate(zip(ref, out1, out2)):
         r = np.asarray(r, dtype=np.float64)
+        assert np.all(np.isfinite(r)) and np.all(np.isfinite(a)), f"output {k} is not finite"
         scale = max(float(np.max(np.abs(r))), 1e-300)
-        assert float(np.max(np.abs(a - r))) / scale <= 1e-12, f"output {k}"
+        assert float(np.max(np.abs(a - r))) / scale <= tol, f"output {k}"
         assert np.array_equal(a, b), f"output {k} is not deterministic"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("chained", [False, True])
+def test_gpu_vjp_matches_cpu_and_is_deterministic(chained):
+    _check(_case(nt=173, ns=1531, chained=chained, seed=11 + int(chained)))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("nt,ns", [(1, 1), (3, 33), (17, 129), (33, 160), (16, 257), (300, 40)])
+@pytest.mark.parametrize("chained", [False, True])
+def test_gpu_vjp_partly_filled_blocks(nt, ns, chained):
+    """Blocks and waves with no source or with few sources, and short target groups."""
+    _check(_case(nt=nt, ns=ns, chained=chained, seed=nt + ns))
+
+
+@pytest.mark.gpu
+def test_gpu_vjp_long_chains():
+    """Leg chains that cross waves of 32 lanes and blocks of 128 sources."""
+    d = _case(nt=40, ns=700, chained=True, seed=3)
+    d["chain_next"][:] = 1
+    d["chain_next"][[0, 95, 96, 420, 699]] = 0
+    _check(d, tol=2e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("chained", [False, True])
+def test_gpu_vjp_target_on_a_node(chained):
+    """Targets at the nodes of a path. The kernels switch to other forms for such legs."""
+    d = _case(nt=64, ns=300, chained=chained, seed=21)
+    names = ["seg_a", "seg_b", "end_a", "end_b"]
+    names += ["node_a", "node_b", "chain_end_a", "chain_end_b"] if chained else []
+    for i, name in enumerate(names):
+        for m, j in enumerate((5 + i, 40 + i, 130 + i, 299 - i)):
+            d["targets"][4 * i + m] = d[name][j]
+    _check(d)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("chained", [False, True])
+def test_gpu_vjp_legs_without_length(chained):
+    """A leg between coincident nodes has no velocity and no gradient.
+
+    The masks switch these legs off in the CPU call. The GPU call has no masks.
+    """
+    d = _case(nt=50, ns=270, chained=chained, seed=22)
+    masks = ["src_id", "edge_a", "edge_b"] + (["edge_ka", "edge_kb"] if chained else [])
+    for k in masks:
+        d[k][:] = 1
+    d["target_id"][:] = 0
+    d["target_edge"][:] = 0
+    cpu = {k: d[k].copy() for k in masks}
+
+    def join(first, name, other, mask):
+        d[name][first::7] = d[other][first::7]
+        cpu[mask][first::7] = 0
+
+    join(0, "seg_b", "seg_a", "src_id")
+    if chained:
+        d["node_flags"][:] = 1
+        join(1, "node_a", "seg_a", "edge_a")
+        join(2, "node_b", "seg_b", "edge_b")
+        join(3, "chain_end_a", "node_a", "edge_ka")
+        join(4, "chain_end_b", "node_b", "edge_kb")
+    else:
+        join(1, "end_a", "seg_a", "edge_a")
+        join(2, "end_b", "seg_b", "edge_b")
+    _check(d, cpu=cpu)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("chained", [False, True])
+@pytest.mark.parametrize("scale", [1.0, 2.0**-130, 2.0**110])
+def test_gpu_vjp_without_core_and_with_extreme_scales(chained, scale):
+    """No core radius, and lengths with squares outside the range of the compact forms."""
+    d = _case(nt=48, ns=200, chained=chained, seed=23)
+    for k in ("targets", "seg_a", "seg_b", "end_a", "end_b", "node_a", "node_b", "chain_end_a", "chain_end_b"):
+        if k in d:
+            d[k] = d[k] * scale
+    d["src_rc2"] = d["src_rc2"] * (0.0 if scale == 1.0 else scale * scale)
+    d["target_rc2"] = d["target_rc2"] * (0.0 if scale == 1.0 else scale * scale)
+    _check(d, tol=1e-11)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("chained", [False, True])
+def test_gpu_vjp_float32(chained):
+    _check(_case(nt=173, ns=1531, chained=chained, seed=31 + int(chained)), tol=1e-5, dtype="float32")

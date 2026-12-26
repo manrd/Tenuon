@@ -2314,6 +2314,11 @@ __global__ void biot_savart_2d_proj_vjp_reduce_kernel(
 }
 
 }  // namespace detail
+}  // namespace tenuon::ops
+
+#include "tenuon/ops/biot_savart_vjp_rocm.cuh"
+
+namespace tenuon::ops {
 
 template <typename Real>
 void biot_savart_open_polyline_masked_forward_cuda(
@@ -2367,9 +2372,23 @@ void biot_savart_open_polyline_vjp_cuda(
     auto tgt_part = arena.allocate<Real>(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(nt) * 7U, stream);
     auto src_part = arena.allocate<Real>(static_cast<std::size_t>(n_slices) * static_cast<std::size_t>(ns) * 29U, stream);
     const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(n_slices));
-    detail::vjp_tiled_kernel<Real, kBlock><<<grid, kBlock, 0, cs>>>(
-        detail::TiledVjpArgs<Real>{targets, sources, adj_matrix, n_cols, has_adj_matrix,
-                                   static_cast<tenuon::core::Index>(slice), tgt_part.data(), src_part.data()});
+    const detail::TiledVjpArgs<Real> args{targets, sources, adj_matrix, n_cols, has_adj_matrix,
+                                          static_cast<tenuon::core::Index>(slice), tgt_part.data(), src_part.data()};
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (tenuon::core::current_device_is_rdna()) {
+        using detail::PathKind;
+        if (sources.has_chain()) {
+            detail::vjp_compact_kernel<Real, PathKind::Chain><<<grid, kBlock, 0, cs>>>(args);
+        } else if (sources.has_nodes()) {
+            detail::vjp_compact_kernel<Real, PathKind::Nodes><<<grid, kBlock, 0, cs>>>(args);
+        } else {
+            detail::vjp_compact_kernel<Real, PathKind::Plain><<<grid, kBlock, 0, cs>>>(args);
+        }
+    } else
+#endif
+    {
+        detail::vjp_tiled_kernel<Real, kBlock><<<grid, kBlock, 0, cs>>>(args);
+    }
     TENUON_GPU_CHECK(cudaGetLastError());
     detail::vjp_target_finish_kernel<Real><<<static_cast<int>((nt + 127) / 128), 128, 0, cs>>>(
         nt, static_cast<tenuon::core::Index>(n_tiles), tgt_part.data(), out.g_targets, out.g_vec, out.g_target_rc2);
