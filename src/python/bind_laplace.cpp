@@ -105,7 +105,10 @@ struct PyDenseLU {
         const auto layout = require_2d_contiguous_layout(rhs, "rhs");
         const auto rows = tenuon::core::checked_index(rhs.shape(0), "rhs.rows");
         const auto cols = tenuon::core::checked_index(rhs.shape(1), "rhs.cols");
-        if (layout != tenuon::core::Layout::ColMajor && !(cols <= 1 && (rows <= 1 || rhs.stride(0) == 1))) {
+        // One contiguous column or one contiguous row is ColMajor and RowMajor at the same time.
+        const bool one_column = cols <= 1 && (rows <= 1 || rhs.stride(0) == 1);
+        const bool one_row = rows == 1 && (cols <= 1 || rhs.stride(1) == 1);
+        if (layout != tenuon::core::Layout::ColMajor && !one_column && !one_row) {
             throw nb::value_error("DenseLU.solve requires a ColMajor (F-contiguous) rhs matrix");
         }
         const auto eff_layout = tenuon::core::Layout::ColMajor;
@@ -289,6 +292,7 @@ void bind_laplace(nb::module_& m) {
              nb::arg("stream") = nullptr,
              nb::arg("check_singular") = true,
              nb::arg("sync_info") = true,
+             nb::keep_alive<1, 3>(),  // The buffers of the solver need their stream until the end.
              "Factorize a square ColMajor GPU matrix in place.\n\n"
              "Set ``check_singular=False`` to suppress exceptions on zero pivots and inspect\n"
              "``last_info`` / ``is_singular``. Set ``sync_info=False`` to skip host\n"
@@ -297,10 +301,12 @@ void bind_laplace(nb::module_& m) {
              nb::arg("rhs"),
              nb::arg("stream") = nullptr,
              nb::arg("trans") = false,
+             nb::keep_alive<1, 3>(),
              "Solve ``op(A) * X = B`` in place for a ColMajor GPU ``rhs`` array.\n\n"
              "Uses ``op(A) = A`` when ``trans=False`` and ``op(A) = A.T`` when ``trans=True``.")
         .def("sync_info", &PyDenseLU::sync_info,
              nb::arg("stream") = nullptr,
+             nb::keep_alive<1, 2>(),
              "Synchronize the factorization status code from device and return it.")
         .def_prop_ro("dtype", [](const PyDenseLU& d) { return d.dtype_name; })
         .def_prop_ro("size", [](const PyDenseLU& d) {
