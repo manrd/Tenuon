@@ -775,6 +775,30 @@ def test_biot_savart_batch_operators_cuda_parity(dtype, ray_per_source):
     assert _rel(got_2d, ref_2d) <= TOL[dtype]
 
 
+@pytest.mark.parametrize(
+    "n_s, n_cols", [(1, 1), (31, 1), (33, 2), (700, 5), (700, 1024), (2100, 1500), (900, 9001)]
+)
+@pytest.mark.parametrize("order", ["random", "sorted", "reversed"])
+def test_scatter_adds_the_sources_of_a_column_in_ascending_order(n_s, n_cols, order):
+    """The scattered matrix is, bit by bit, the ascending sum of the entries of each source."""
+    n_t = 7
+    c = _polyline_case(n_t, n_s, 3, 500 + n_s)
+    rng = np.random.default_rng(n_s + n_cols)
+    # Some indices are not valid. These sources have no column.
+    col = rng.integers(-1, n_cols + 1, size=n_s).astype(np.int32)
+    if order != "random":
+        col = np.sort(col)[:: 1 if order == "sorted" else -1].copy()
+    args = (_gpu(c["targets"]), _gpu(c["normals"]), _gpu(c["vertices"]))
+    kw = {"ray_dir": _gpu(c["ray_dir"]), "scale": _gpu(c["strength"]), "rc2": _gpu(c["rc2"])}
+    each = ops.biot_savart_open_polyline_matrix(*args, **kw).cpu().numpy()
+    got = ops.biot_savart_open_polyline_matrix(*args, col_index=_gpu(col), n_cols=n_cols, **kw)
+    ref = np.zeros((n_t, n_cols))
+    for j in range(n_s):
+        if 0 <= col[j] < n_cols:
+            ref[:, col[j]] += each[:, j]
+    assert np.array_equal(got.cpu().numpy(), ref)
+
+
 def test_mixed_f64_f32_and_closed_loop_normal_eval_and_tensor_scatter_cuda():
     n_t, n_s, n_cols = 41, 35, 11
     c = _polyline_case(n_t, n_s, 4, 404)

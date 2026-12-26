@@ -2485,6 +2485,55 @@ __global__ void open_polyline_column_count_kernel(
     }
 }
 
+#if TENUON_ROCM_DEVICE_COMPILATION
+/// Place the sources in the column lists in ascending source order, 32 sources at a time. Only
+/// the first 32 lanes of a block call this function. cursor[c] is the next free entry of the
+/// list of column c. One ballot for each bit of the column numbers gives the mask of the lanes
+/// with the same column. The lower lanes in this mask give the position after the cursor. The
+/// lanes of one wave use the same cache and their memory operations keep the program order. So
+/// the next group reads the new cursors without a fence.
+template <typename Real>
+__device__ TENUON_FORCEINLINE void place_sources_by_column(
+    const OpenPolylineView<Real>& sources,
+    tenuon::core::Index n_cols,
+    std::int32_t* cursor,
+    std::int32_t* col_src) {
+    using tenuon::core::Index;
+    const unsigned lane = static_cast<unsigned>(threadIdx.x) % 32U;
+    const std::uint32_t lower_lanes = (1U << lane) - 1U;
+    const std::uint32_t last_col = static_cast<std::uint32_t>(n_cols - 1);
+    const auto load = [&](Index j) {
+        const Index c = sources.load_col_index(j < sources.size ? j : 0);
+        return (j < sources.size && c >= 0 && c < n_cols) ? static_cast<std::int32_t>(c) : -1;
+    };
+    if (sources.size <= 0) {
+        return;
+    }
+    std::int32_t c = load(static_cast<Index>(lane));
+    for (Index base = 0; base < sources.size; base += 32) {
+        // The load of the next group overlaps with the work on this group.
+        const std::int32_t c_next = load(base + 32 + static_cast<Index>(lane));
+        const bool valid = c >= 0;
+        std::uint32_t peers = static_cast<std::uint32_t>(__ballot(valid));
+        #pragma unroll 1
+        for (int b = 0; b < 32 && (last_col >> b) != 0U; ++b) {
+            const bool bit = ((c >> b) & 1) != 0;
+            const std::uint32_t with_bit = static_cast<std::uint32_t>(__ballot(bit));
+            peers &= bit ? with_bit : ~with_bit;
+        }
+        if (valid) {
+            const std::uint32_t before = peers & lower_lanes;
+            const std::int32_t start = cursor[c];
+            col_src[start + __popc(before)] = static_cast<std::int32_t>(base) + static_cast<std::int32_t>(lane);
+            if (before == 0U) {
+                cursor[c] = start + __popc(peers);
+            }
+        }
+        c = c_next;
+    }
+}
+#endif
+
 /// Build the column-to-source lists (compressed sparse columns) in one block.
 /// First an exclusive scan of the counts gives the list offsets. Then one
 /// warp places the sources in ascending source order inside every list, so
@@ -2558,13 +2607,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE) open_polyline_column_lists_kernel(
         }
     }
 #else
-    if (t == 0) {
-        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
-            const tenuon::core::Index c = sources.load_col_index(j);
-            if (c >= 0 && c < n_cols) {
-                col_src[counts_then_cursor[c]++] = static_cast<std::int32_t>(j);
-            }
-        }
+    if (t < 32) {
+        place_sources_by_column(sources, n_cols, counts_then_cursor, col_src);
     }
 #endif
 }
@@ -2652,13 +2696,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE) open_polyline_column_lists_shared_
         }
     }
 #else
-    if (t == 0) {
-        for (tenuon::core::Index j = 0; j < sources.size; ++j) {
-            const tenuon::core::Index c = sources.load_col_index(j);
-            if (c >= 0 && c < n_cols) {
-                col_src[sh_cursor[c]++] = static_cast<std::int32_t>(j);
-            }
-        }
+    if (t < 32) {
+        place_sources_by_column(sources, n_cols, sh_cursor, col_src);
     }
 #endif
 }
