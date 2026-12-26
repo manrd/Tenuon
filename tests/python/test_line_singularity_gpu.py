@@ -29,7 +29,8 @@ def _case(n_t: int, n_s: int, dtype: str):
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-@pytest.mark.parametrize("n_t,n_s", [(1, 1), (300, 7), (300, 1000), (129, 129)])
+@pytest.mark.parametrize(
+    "n_t,n_s", [(1, 1), (5, 200), (300, 7), (300, 1000), (129, 129), (1900, 130), (3600, 40), (30001, 3)])
 def test_line_singularity_gpu_matches_direct_sum(dtype, n_t, n_s):
     """The GPU result matches an independent float64 sum of the documented formula."""
     torch = _torch_gpu()
@@ -56,3 +57,23 @@ def test_line_singularity_gpu_coincident_target_and_no_sources(dtype):
     assert np.all(np.isfinite(np.delete(out, 137, axis=0)))
     empty = [dev[0], dev[1][:0], dev[2][:0], dev[3][:0]]
     assert float(torch.max(torch.abs(ops.laplace_line_singularity_eval(*empty)))) == 0.0
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_line_singularity_gpu_extreme_distances(dtype):
+    """Very small and very large distances give the exact field of each source."""
+    torch = _torch_gpu()
+    small, large = {"float64": (1.0e-18, 1.0e17), "float32": (5.0e-13, 4.0e11)}[dtype]
+    direction = np.array([0.6, -0.48, 0.64])
+    targets = np.concatenate([np.outer(small * np.array([1.0, 3.0, 9.0]), direction),
+                              np.outer(large * np.array([1.0, 2.0, 5.0]), direction)]).astype(dtype)
+    source, mono = np.zeros((1, 3), dtype), np.array([0.75], dtype)
+    for dipole in (np.zeros((1, 3), dtype), small * np.array([[0.3, 0.2, -0.5]], dtype)):
+        got = ops.laplace_line_singularity_eval(
+            *(torch.as_tensor(a, device="cuda") for a in (targets, source, mono, dipole.astype(dtype))))
+        r, d = targets.astype(np.float64), dipole.astype(dtype).astype(np.float64)
+        dist = np.linalg.norm(r, axis=1, keepdims=True)
+        n = r / dist
+        ref = ((mono - 3.0 * (n @ d.T) / dist) * n / dist**2 + d / dist**3) / (4.0 * np.pi)
+        err = np.max(np.abs(got.cpu().numpy().astype(np.float64) - ref) / np.linalg.norm(ref, axis=1, keepdims=True))
+        assert err <= _TOL[dtype], f"relative error {err:.2e}"

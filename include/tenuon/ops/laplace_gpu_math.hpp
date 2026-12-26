@@ -149,7 +149,30 @@ namespace tenuon::ops::detail {
     return (s * r) * f64_of_bits(0x3FEFFFFF00000000ULL | sum);
 }
 
-/// ln(x) / 2 for 2^-1000 < x < 2^1000, with an absolute error below 2^-50.
+/// 3 / x and x^(-3/2) for 2^-100 < x < 2^100.
+///
+/// Let y be the float32 start value of 1 / sqrt(x) and p = y^2, which is exact. The residual
+/// e = 1 - x p is negative and above 2^-20, and m = 2 - x p = 1 + e has units of 2^-53. Then
+///   3 / x = p (3 + 3 e + 3 e^2)  and  x^(-3/2) = p y (1 + 3 e / 2 + 15 e^2 / 8)
+/// with errors below 2^-59. Integer instructions make both factors from the bits of m. The
+/// results have relative errors below 2.5 and 4 units of 2^-53.
+TENUON_HD TENUON_FORCEINLINE void inverse_powers_f64(double x, double& three_inv, double& inv32) noexcept {
+    const double y = f64_from_pos_f32(rsqrt_start_f32(f32_from_pos_f64(x)));
+    const double p = y * y;
+    const double m = ::fma(-x, p, 2.0);
+    const std::uint32_t a = 0U - static_cast<std::uint32_t>(bits_of_f64(m) >> 1);  // -e 2^52
+    const float af = static_cast<float>(a);
+    const float e2 = (af * 0x1p-52F) * af;  // e^2 2^52
+    // 3 |e| 2^52, and the second powers in units of 2^-51 and 2^-53. The constants round the
+    // results and remove the mean error of the shifts.
+    const std::uint64_t e3 = static_cast<std::uint64_t>(a) * 3U;
+    const std::uint32_t c1 = static_cast<std::uint32_t>(::fmaf(e2, 1.5F, 0.625F));
+    const std::uint32_t c2 = static_cast<std::uint32_t>(::fmaf(e2, 3.75F, 1.25F));
+    three_inv = p * f64_of_bits(0x4008000000000000ULL - ((e3 >> 1) - c1));
+    inv32 = (p * y) * f64_of_bits(0x3FF0000000000000ULL - (e3 - c2));
+}
+
+/// ln(x) / 2 for 2^-1000 < x < 2^1000, with an absolute error below 2^-49.
 ///
 /// With x = 2^k m and c just above 1 / (1 + j / 256) for the leading 8 bits j of the fraction,
 /// ln(x) = k ln 2 - ln c + ln(1 + r), where r = m c - 1 is between 0 and 2^-8. The series is

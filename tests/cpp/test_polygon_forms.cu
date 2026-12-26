@@ -1,6 +1,7 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 // Accuracy tests of the compact polygon forms of the ROCm backend (laplace_polygon_panel.hpp)
-// and of their float64 functions with float32 start values (laplace_gpu_math.hpp).
+// and of the float64 functions with float32 start values (laplace_gpu_math.hpp), which all
+// Laplace operators use.
 // Every check runs on the host. When a GPU is present, a kernel evaluates the same functions
 // and gets the same checks. The CUDA backend does not use these forms.
 #include <algorithm>
@@ -38,7 +39,8 @@ using V3 = tenuon::core::Vec3<double>;
 using tenuon::ops::FarFieldMode;
 using tenuon::ops::PlaneLimit;
 
-constexpr int kFunctions = 5;  // sqrt, 1 / sqrt, atanh(a / b), angle and 2 pi - angle of (b, a)
+// sqrt(a), 1 / sqrt(a), atanh(a / b), angle and 2 pi - angle of (b, a), b / a, ln(a) / 2, 3 / a and a^(-3/2)
+constexpr int kFunctions = 9;
 
 /// Value of a function for the arguments a and b, and its validity flag.
 TENUON_HD double function_value(int function, double a, double b, bool& ok) {
@@ -51,9 +53,20 @@ TENUON_HD double function_value(int function, double a, double b, bool& ok) {
             return td::rsqrt_seeded_f64(a);
         case 2:
             return td::atanh_ratio_f64(a, static_cast<float>(a), b, static_cast<float>(b), ok);
-        default:
+        case 3:
+        case 4:
             return td::angle_f64(a, b, function == 4);
+        case 5:
+            return td::scaled_reciprocal_f64(a, b);
+        case 6:
+            return td::half_log_f64(a);
+        default:
+            break;
     }
+    double three_inv = 0.0;
+    double inv32 = 0.0;
+    td::inverse_powers_f64(a, three_inv, inv32);
+    return function == 7 ? three_inv : inv32;
 }
 
 long double function_reference(int function, long double a, long double b) {
@@ -67,8 +80,16 @@ long double function_reference(int function, long double a, long double b) {
             return 0.5L * std::log1p(2.0L * a / (b - a));
         case 3:
             return std::atan2(a, b);
-        default:
+        case 4:
             return 2.0L * pi - std::atan2(a, b);
+        case 5:
+            return b / a;
+        case 6:
+            return 0.5L * std::log(a);
+        case 7:
+            return 3.0L / a;
+        default:
+            return 1.0L / (a * std::sqrt(a));
     }
 }
 
@@ -89,9 +110,11 @@ Arguments make_arguments() {
     };
     for (int i = 0; i < 20000; ++i) {
         const double wide = std::exp2(80.0 * (uni(rng) - 0.5));
-        for (int f = 0; f < 2; ++f) {
-            add(f, (i % 2) == 0 ? wide * wide : 1.0 + 3.0 * uni(rng), 0.0);
+        const double x0 = (i % 2) == 0 ? wide * wide : 1.0 + 3.0 * uni(rng);
+        for (const int f : {0, 1, 6, 7, 8}) {
+            add(f, x0, 0.0);
         }
+        add(5, x0, 2.0 * uni(rng) - 1.0);
         // Ratios near 0, near 1 and between.
         const double s = std::exp2(20.0 * (uni(rng) - 0.5));
         const double u = uni(rng);
@@ -119,10 +142,13 @@ double condition_number(double a, double b) {
 
 /// Check the errors in units in the last place of the result. For atanh(a / b) the unit
 /// contains the condition number: near a / b = 1 the rounding of an argument to float64
-/// changes the result by this number of units.
+/// changes the result by this number of units. The logarithm has an absolute error, so its
+/// unit is at least 2^-52. The limits allow one unit more for the reference when long double
+/// has the precision of float64.
 void check_functions(
     const Arguments& x, const std::vector<double>& got, const std::vector<int>& ok, const char* where) {
-    const double limit[kFunctions] = {2.0, 2.0, 3.0, 3.0, 2.0};
+    const double limit[kFunctions] = {2.0, 2.0, 3.0, 3.0, 2.0, 2.0, 8.0, 3.0, 4.0};
+    const double extra = std::numeric_limits<long double>::digits > 53 ? 0.0 : 1.0;
     double worst[kFunctions] = {};
     int valid[kFunctions] = {};
     int count[kFunctions] = {};
@@ -135,7 +161,7 @@ void check_functions(
         }
         ++valid[f];
         const long double ref = function_reference(f, x.a[i], x.b[i]);
-        const double size = std::fabs(static_cast<double>(ref));
+        const double size = std::max(std::fabs(static_cast<double>(ref)), f == 6 ? 1.0 : 0.0);
         const double ulp = std::nextafter(size, std::numeric_limits<double>::infinity()) - size;
         const double unit = std::max(ulp, 1.0e-36) * (f == 2 ? 1.0 + condition_number(x.a[i], x.b[i]) : 1.0);
         const double err = static_cast<double>(std::fabs(static_cast<long double>(got[i]) - ref));
@@ -144,7 +170,7 @@ void check_functions(
     std::cout << "  " << where << " functions, worst errors in units in the last place:";
     for (int f = 0; f < kFunctions; ++f) {
         std::cout << " " << worst[f];
-        TENUON_TEST_CHECK(worst[f] <= limit[f]);
+        TENUON_TEST_CHECK(worst[f] <= limit[f] + extra);
         TENUON_TEST_CHECK(valid[f] > (4 * count[f]) / 5);
     }
     std::cout << "\n";
