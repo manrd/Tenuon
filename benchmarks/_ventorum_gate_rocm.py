@@ -1315,10 +1315,10 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
     """
     count = {"tenuon_cpu": "all", "consumer": "all", **record.get("cpu_threads", {})}
     choice = "the value of `--consumer-threads`" if config.get("consumer_threads") else "its default"
-    idle, cores, wake = record.get("idle"), "", ""
+    idle, cores, late = record.get("idle"), "", ""
     if idle:
         cores = f" In this run an idle process with a device context used {idle['cores']:.1f} CPU cores."
-        wake = (f" In this run a small kernel call needed {idle['busy_ms']:.2f} ms directly after other calls and"
+        late = (f" In this run a small kernel call needed {idle['busy_ms']:.2f} ms directly after other calls and"
                 f" {idle['pause_ms']:.2f} ms after a pause of {IDLE_S * 1e3:.0f} ms.")
     load, state = record.get("load", []), ""
     known = [x for x in load if x < math.inf]
@@ -1341,7 +1341,7 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
         " of the arrays and the allocation of the output. The inputs are on the device.",
         f"The steady time is the median of {config['rounds']} rounds after {config['warmup']} warm-up rounds. The"
         " rounds alternate the competitors and change their order.",
-        "The GPU saves power when it has no work, and the next kernel then starts late." + wake + " So each timed"
+        "The GPU saves power when it has no work, and the next kernel then starts late." + late + " So each timed"
         " steady call of every competitor directly follows untimed calls of the same competitor:"
         f" {RAMP_CALLS[0]} to {RAMP_CALLS[1]} calls, until {RAMP_S * 1e3:.0f} ms pass. A competitor makes one untimed"
         f" call if a call needs more than {RAMP_S * 1e3:.0f} ms, and none if it needs more than {LONG_S * 1e3:.0f} ms.",
