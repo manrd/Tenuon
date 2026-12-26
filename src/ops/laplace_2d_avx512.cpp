@@ -124,7 +124,7 @@ inline __m512d avx512_abs_pd(__m512d x) noexcept {
 
 inline __m512d avx512_clean_eta_pd(__m512d eta, __m512d len, __m512d tol) noexcept {
     const __mmask8 mask =
-        _mm512_cmp_pd_mask(avx512_abs_pd(eta), _mm512_mul_pd(tol, len), _CMP_LT_OQ);
+        _mm512_cmp_pd_mask(avx512_abs_pd(eta), _mm512_mul_pd(tol, len), _CMP_LE_OQ);
     return _mm512_maskz_mov_pd(static_cast<__mmask8>(~mask), eta);
 }
 
@@ -526,18 +526,20 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
     double mirror_y_sign,
     double* out_1,
     double* out_2,
-    int num_threads) {
+    int num_threads,
+    double clean_eta_tol) {
     if (n_t == 0 || n_s == 0) {
         return;
     }
     if (n_s < 8) {
         laplace_2d_segment_velocity_linear_cpu_avx2(
-            targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+            targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads, clean_eta_tol);
         return;
     }
     const Segment2DSoA& s = precompute_segments_2d_vel_soa(seg_start, seg_end, n_s);
     const bool has_mirror = (mirror_y_sign != 0.0);
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
+    const __m512d tol = _mm512_set1_pd(clean_eta_tol);
     const __m512d zero = _mm512_setzero_pd();
     const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
 
@@ -564,7 +566,8 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
                 const __m512d rx = _mm512_sub_pd(px, sx);
                 const __m512d ry = _mm512_sub_pd(py, sy);
                 const __m512d xi = _mm512_fmadd_pd(rx, tx, _mm512_mul_pd(ry, ty));
-                const __m512d eta = _mm512_fnmadd_pd(rx, ty, _mm512_mul_pd(ry, tx));
+                const __m512d eta = avx512_clean_eta_pd(
+                    _mm512_fnmadd_pd(rx, ty, _mm512_mul_pd(ry, tx)), len, tol);
                 __m512d g1x, g1y, g2x, g2y;
                 avx512_eval_vel_linear_global(xi, eta, len, inv_len, tx, ty, g1x, g1y, g2x, g2y);
                 if (has_mirror) {
@@ -588,7 +591,7 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
                 const Segment2DGeom<double> g{
                     s.sx[j], s.sy[j], s.len[j], s.inv_len[j], s.tx[j], s.ty[j], 0.0};
                 eval_vel_linear_pair(
-                    px_s, py_s, g, mirror_y_sign, g1x_row[j], g1y_row[j], g2x_row[j], g2y_row[j]);
+                    px_s, py_s, g, mirror_y_sign, g1x_row[j], g1y_row[j], g2x_row[j], g2y_row[j], clean_eta_tol);
             }
         },
         tenuon::core::CpuSchedule::Static);
@@ -730,7 +733,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx512(
                 const __m512d eta = _mm512_fnmadd_pd(rx, ty, _mm512_mul_pd(ry, tx));
                 if (has_lin) {
                     __m512d g1x, g1y, g2x, g2y;
-                    avx512_eval_vel_linear_global(xi, eta, len, inv_len, tx, ty, g1x, g1y, g2x, g2y);
+                    avx512_eval_vel_linear_global(
+                        xi, avx512_clean_eta_pd(eta, len, tol), len, inv_len, tx, ty, g1x, g1y, g2x, g2y);
                     if (has_mlin) {
                         const __m512d ry_m = _mm512_add_pd(py, sy);
                         const __m512d xi_m = _mm512_fnmadd_pd(ry_m, ty, _mm512_mul_pd(rx, tx));
@@ -778,7 +782,7 @@ void laplace_2d_segment_velocity_eval_cpu_avx512(
                     double g1y = 0.0;
                     double g2x = 0.0;
                     double g2y = 0.0;
-                    eval_vel_linear_pair(px_s, py_s, g, mirror_y_linear_sign, g1x, g1y, g2x, g2y);
+                    eval_vel_linear_pair(px_s, py_s, g, mirror_y_linear_sign, g1x, g1y, g2x, g2y, clean_eta_tol);
                     ux += strength_1[j] * g1x + strength_2[j] * g2x;
                     uy += strength_1[j] * g1y + strength_2[j] * g2y;
                 }
@@ -841,9 +845,10 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
     double mirror_y_sign,
     double* out_1,
     double* out_2,
-    int num_threads) {
+    int num_threads,
+    double clean_eta_tol) {
     laplace_2d_segment_velocity_linear_cpu_avx2(
-        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads, clean_eta_tol);
 }
 
 void laplace_2d_segment_velocity_const_cpu_avx512(

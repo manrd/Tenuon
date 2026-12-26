@@ -33,7 +33,9 @@ def _dlpack_fast_call(fn):
         torch = sys.modules.get("torch")
         if torch is None:
             return fn(*args, **kwargs)
-        tensor_type = torch.Tensor
+        tensor_type = getattr(torch, "Tensor", None)
+        if tensor_type is None:
+            return fn(*args, **kwargs)
         device = -1
         for value in args:
             if type(value) is tensor_type and value.is_cuda:
@@ -46,7 +48,11 @@ def _dlpack_fast_call(fn):
                     break
         if device < 0 or not _torch_on_default_stream(torch, device):
             return fn(*args, **kwargs)
-        to_capsule = torch.utils.dlpack.to_dlpack
+        torch_utils = getattr(torch, "utils", None)
+        dlpack_mod = getattr(torch_utils, "dlpack", None) if torch_utils is not None else None
+        to_capsule = getattr(dlpack_mod, "to_dlpack", None) if dlpack_mod is not None else None
+        if to_capsule is None:
+            return fn(*args, **kwargs)
         args = tuple(
             to_capsule(v) if (type(v) is tensor_type and v.is_cuda and not v.requires_grad) else v
             for v in args
@@ -2463,6 +2469,7 @@ def laplace_2d_segment_velocity_linear(
     seg_end,
     *,
     mirror_y_sign: float = 0.0,
+    clean_eta_tol: float = 1.0e-12,
     out_1=None,
     out_2=None,
     stream=None,
@@ -2478,6 +2485,8 @@ def laplace_2d_segment_velocity_linear(
         Segment start and end coordinates, shape ``(N_s, 2)``.
     mirror_y_sign : float, default=0.0
         Multiplier for the reflected image segment across ``y = 0`` (0 disables).
+    clean_eta_tol : float, default=1e-12
+        Relative normal-distance tolerance below which ``eta`` snaps to ``+0``.
     out_1, out_2 : array_like or None, optional
         Optional preallocated output arrays of shape ``(N_t, 2, N_s)``.
     stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
@@ -2503,6 +2512,7 @@ def laplace_2d_segment_velocity_linear(
         o2,
         _coerce_stream(stream),
         _coerce_num_threads(num_threads),
+        float(clean_eta_tol),
     )
     return o1, o2
 

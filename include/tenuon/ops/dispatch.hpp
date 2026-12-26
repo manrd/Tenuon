@@ -334,7 +334,8 @@ void launch_laplace_2d_segment_velocity_linear_cpu(
     Real mirror_y_sign,
     Real* out_1,
     Real* out_2,
-    int num_threads = 0);
+    int num_threads = 0,
+    Real clean_eta_tol = Real(1.0e-12));
 
 template <typename Real>
 void launch_laplace_2d_segment_velocity_const_cpu(
@@ -756,7 +757,8 @@ void launch_laplace_2d_segment_velocity_linear_cuda(
     Real mirror_y_sign,
     Real* out_1,
     Real* out_2,
-    const tenuon::core::Stream& stream);
+    const tenuon::core::Stream& stream,
+    Real clean_eta_tol = Real(1.0e-12));
 
 template <typename Real>
 void launch_laplace_2d_segment_velocity_const_cuda(

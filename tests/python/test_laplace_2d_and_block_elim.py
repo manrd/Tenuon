@@ -299,3 +299,91 @@ np.savez(
                     assert np.array_equal(avx_arr, data[key])
                 else:
                     assert np.allclose(avx_arr, data[key], rtol=1e-12, atol=1e-12), f"mismatch in {key}"
+
+
+def test_laplace_2d_velocity_linear_clean_eta_tol():
+    etas = np.array([5.0e-18, 0.0, -0.0, -5.0e-18, -1.0e-14], dtype=np.float64)
+    targets = np.column_stack([np.full(etas.shape, 0.5, dtype=np.float64), etas])
+
+    # Exercise both n_s=1 (scalar tail) and n_s=8 (AVX2 and AVX-512 SIMD lanes).
+    seg_cases = []
+    seg_cases.append((
+        np.array([[0.0, 0.0]], dtype=np.float64),
+        np.array([[1.0, 0.0]], dtype=np.float64),
+    ))
+    start8 = np.zeros((8, 2), dtype=np.float64)
+    end8 = np.zeros((8, 2), dtype=np.float64)
+    end8[:, 0] = 1.0
+    start8[1:, 1] = np.linspace(1.0, 4.0, 7)
+    end8[1:, 1] = start8[1:, 1]
+    seg_cases.append((start8, end8))
+
+    for seg_start, seg_end in seg_cases:
+        g1, g2 = ops.laplace_2d_segment_velocity_linear(targets, seg_start, seg_end)
+        np.testing.assert_allclose(g1[:, 0, 0], 0.25, rtol=0.0, atol=1.0e-14)
+        np.testing.assert_allclose(g2[:, 0, 0], 0.25, rtol=0.0, atol=1.0e-14)
+        assert np.all(g1[:, 0, 0] == g1[1, 0, 0])
+        assert np.all(g2[:, 0, 0] == g2[1, 0, 0])
+
+        # Disabling snapping keeps the negative side of the branch cut at -1e-14.
+        g1_raw, g2_raw = ops.laplace_2d_segment_velocity_linear(
+            targets, seg_start, seg_end, clean_eta_tol=0.0
+        )
+        np.testing.assert_allclose(g1_raw[4, 0, 0], -0.25, rtol=0.0, atol=1.0e-14)
+        np.testing.assert_allclose(g2_raw[4, 0, 0], -0.25, rtol=0.0, atol=1.0e-14)
+        # Signed zero still snaps to +0.0 because abs(-0.0) <= 0.0.
+        np.testing.assert_allclose(g1_raw[2, 0, 0], 0.25, rtol=0.0, atol=1.0e-14)
+        np.testing.assert_allclose(g2_raw[2, 0, 0], 0.25, rtol=0.0, atol=1.0e-14)
+
+    # Verify scalar fallback agrees when AVX2 is disabled.
+    import tempfile
+
+    scalar_script = r"""
+import sys
+import numpy as np
+from tenuon import _tenuon, ops
+
+assert not _tenuon.cpu_has_avx2()
+etas = np.array([5.0e-18, 0.0, -0.0, -5.0e-18, -1.0e-14], dtype=np.float64)
+targets = np.column_stack([np.full(etas.shape, 0.5, dtype=np.float64), etas])
+start8 = np.zeros((8, 2), dtype=np.float64)
+end8 = np.zeros((8, 2), dtype=np.float64)
+end8[:, 0] = 1.0
+start8[1:, 1] = np.linspace(1.0, 4.0, 7)
+end8[1:, 1] = start8[1:, 1]
+g1, g2 = ops.laplace_2d_segment_velocity_linear(targets, start8, end8)
+g1_raw, g2_raw = ops.laplace_2d_segment_velocity_linear(targets, start8, end8, clean_eta_tol=0.0)
+np.savez(sys.argv[1], g1=g1[:, 0, 0], g2=g2[:, 0, 0], g1_raw=g1_raw[:, 0, 0], g2_raw=g2_raw[:, 0, 0])
+"""
+    with tempfile.TemporaryDirectory() as td:
+        out_path = os.path.join(td, "scalar_eta.npz")
+        env = dict(os.environ)
+        env["TENUON_DISABLE_AVX2"] = "1"
+        subprocess.run([sys.executable, "-c", scalar_script, out_path], check=True, env=env)
+        with np.load(out_path) as data:
+            np.testing.assert_allclose(data["g1"], 0.25, rtol=0.0, atol=1.0e-14)
+            np.testing.assert_allclose(data["g2"], 0.25, rtol=0.0, atol=1.0e-14)
+            assert np.all(data["g1"] == data["g1"][1])
+            assert np.all(data["g2"] == data["g2"][1])
+            np.testing.assert_allclose(data["g1_raw"][4], -0.25, rtol=0.0, atol=1.0e-14)
+            np.testing.assert_allclose(data["g2_raw"][4], -0.25, rtol=0.0, atol=1.0e-14)
+
+    # Check CUDA parity when compiled and a CUDA device is available.
+    if "cuda" in tenuon.available_backends():
+        torch = pytest.importorskip("torch")
+        if torch.cuda.is_available():
+            t_gpu = torch.from_numpy(targets).cuda()
+            s_gpu = torch.from_numpy(seg_cases[0][0]).cuda()
+            e_gpu = torch.from_numpy(seg_cases[0][1]).cuda()
+            g1_cu, g2_cu = ops.laplace_2d_segment_velocity_linear(t_gpu, s_gpu, e_gpu)
+            g1_cu_np = g1_cu.cpu().numpy()[:, 0, 0]
+            g2_cu_np = g2_cu.cpu().numpy()[:, 0, 0]
+            np.testing.assert_allclose(g1_cu_np, 0.25, rtol=0.0, atol=1.0e-14)
+            np.testing.assert_allclose(g2_cu_np, 0.25, rtol=0.0, atol=1.0e-14)
+            assert np.all(g1_cu_np == g1_cu_np[1])
+            assert np.all(g2_cu_np == g2_cu_np[1])
+            g1_cu_raw, g2_cu_raw = ops.laplace_2d_segment_velocity_linear(
+                t_gpu, s_gpu, e_gpu, clean_eta_tol=0.0
+            )
+            np.testing.assert_allclose(g1_cu_raw.cpu().numpy()[4, 0, 0], -0.25, rtol=0.0, atol=1.0e-14)
+            np.testing.assert_allclose(g2_cu_raw.cpu().numpy()[4, 0, 0], -0.25, rtol=0.0, atol=1.0e-14)

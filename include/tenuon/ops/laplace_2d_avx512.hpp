@@ -43,7 +43,8 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
     double mirror_y_sign,
     double* out_1,
     double* out_2,
-    int num_threads);
+    int num_threads,
+    double clean_eta_tol = 1.0e-12);
 
 void laplace_2d_segment_velocity_const_cpu_avx512(
     const double* targets,

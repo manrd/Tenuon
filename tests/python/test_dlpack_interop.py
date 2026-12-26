@@ -1,4 +1,7 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
+import sys
+import types
+
 import numpy as np
 import pytest
 
@@ -74,6 +77,16 @@ def test_non_contiguous_array_rejected():
     buf = tenuon.DeviceBuffer((5, 3), dtype="float64", backend="cpu")
     with pytest.raises(ValueError, match="C-contiguous"):
         buf.copy_from(sliced)
+
+
+def test_partial_torch_module_does_not_break_cpu_op(monkeypatch):
+    # Simulate concurrent import where sys.modules["torch"] exists without Tensor yet.
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+    x = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    y = np.array([0.5, -1.0, 2.0, -0.5], dtype=np.float64)
+    expected = 2.0 * x - y
+    tenuon.ops.axpby(2.0, x, -1.0, y)
+    np.testing.assert_allclose(y, expected, rtol=1e-15, atol=1e-15)
 
 
 @pytest.mark.cuda

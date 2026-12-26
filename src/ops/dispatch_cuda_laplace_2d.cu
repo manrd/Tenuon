@@ -49,9 +49,10 @@ void launch_laplace_2d_segment_velocity_linear_cuda(
     Real mirror_y_sign,
     Real* out_1,
     Real* out_2,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    Real clean_eta_tol) {
     laplace_2d_segment_velocity_linear_cuda<Real>(
-        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, stream);
+        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, stream, clean_eta_tol);
 }
 
 template <typename Real>
@@ -105,10 +106,10 @@ template void launch_laplace_2d_segment_stream_const_cuda<double>(
 
 template void launch_laplace_2d_segment_velocity_linear_cuda<float>(
     const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,
-    float, float*, float*, const tenuon::core::Stream&);
+    float, float*, float*, const tenuon::core::Stream&, float);
 template void launch_laplace_2d_segment_velocity_linear_cuda<double>(
     const double*, tenuon::core::Index, const double*, const double*, tenuon::core::Index,
-    double, double*, double*, const tenuon::core::Stream&);
+    double, double*, double*, const tenuon::core::Stream&, double);
 
 template void launch_laplace_2d_segment_velocity_const_cuda<float>(
     const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,

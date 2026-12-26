@@ -118,7 +118,7 @@ TENUON_HD TENUON_FORCEINLINE Segment2DGeom<Real> make_segment_2d_geom(
 
 template <typename Real>
 TENUON_HD TENUON_FORCEINLINE Real clean_eta_2d(Real eta, Real len, Real clean_eta_tol) noexcept {
-    if (std::abs(eta) < clean_eta_tol * len) {
+    if (std::abs(eta) <= clean_eta_tol * len) {
         return Real(0);
     }
     return eta;
@@ -405,11 +405,12 @@ TENUON_HD TENUON_FORCEINLINE void eval_vel_linear_pair(
     Real& g1x,
     Real& g1y,
     Real& g2x,
-    Real& g2y) noexcept {
+    Real& g2y,
+    Real clean_eta_tol = Real(1.0e-12)) noexcept {
     const Real rx = px - seg.sx;
     const Real ry = py - seg.sy;
     const Real xi = rx * seg.tx + ry * seg.ty;
-    const Real eta = -rx * seg.ty + ry * seg.tx;
+    const Real eta = clean_eta_2d(-rx * seg.ty + ry * seg.tx, seg.length, clean_eta_tol);
     eval_vel_linear_global(xi, eta, seg.length, seg.inv_length, seg.tx, seg.ty, g1x, g1y, g2x, g2y);
     if (mirror_y_sign != Real(0)) {
         const Real ry_m = py + seg.sy;
@@ -548,7 +549,8 @@ inline void laplace_2d_segment_velocity_linear_cpu(
     Real mirror_y_sign,
     Real* out_1,
     Real* out_2,
-    int num_threads = 0) {
+    int num_threads = 0,
+    Real clean_eta_tol = Real(1.0e-12)) {
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -567,7 +569,7 @@ inline void laplace_2d_segment_velocity_linear_cpu(
             for (tenuon::core::Index j = 0; j < n_s; ++j) {
                 detail::eval_vel_linear_pair(
                     px, py, geoms[static_cast<std::size_t>(j)], mirror_y_sign,
-                    g1x_row[j], g1y_row[j], g2x_row[j], g2y_row[j]);
+                    g1x_row[j], g1y_row[j], g2x_row[j], g2y_row[j], clean_eta_tol);
             }
         },
         tenuon::core::CpuSchedule::Static);
@@ -650,7 +652,7 @@ inline void laplace_2d_segment_velocity_eval_cpu(
                     Real g2y = Real(0);
                     detail::eval_vel_linear_pair(
                         px, py, geoms[static_cast<std::size_t>(j)], mirror_y_linear_sign,
-                        g1x, g1y, g2x, g2y);
+                        g1x, g1y, g2x, g2y, clean_eta_tol);
                     const Real s1 = strength_1[j];
                     const Real s2 = strength_2[j];
                     ux += s1 * g1x + s2 * g2x;
@@ -743,6 +745,7 @@ __global__ void laplace_2d_vel_linear_kernel(
     const Real* __restrict__ seg_end,
     tenuon::core::Index n_s,
     Real mirror_y_sign,
+    Real clean_eta_tol,
     Real* __restrict__ out_1,
     Real* __restrict__ out_2) {
     const auto j = static_cast<tenuon::core::Index>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -757,7 +760,7 @@ __global__ void laplace_2d_vel_linear_kernel(
     Real g2x = Real(0);
     Real g2y = Real(0);
     eval_vel_linear_pair(
-        targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, g1x, g1y, g2x, g2y);
+        targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, g1x, g1y, g2x, g2y, clean_eta_tol);
     const auto row_x = (2 * i) * n_s + j;
     const auto row_y = (2 * i + 1) * n_s + j;
     out_1[row_x] = g1x;
@@ -823,7 +826,7 @@ __global__ void laplace_2d_vel_eval_kernel(
             Real g1y = Real(0);
             Real g2x = Real(0);
             Real g2y = Real(0);
-            eval_vel_linear_pair(px, py, seg, mirror_y_linear_sign, g1x, g1y, g2x, g2y);
+            eval_vel_linear_pair(px, py, seg, mirror_y_linear_sign, g1x, g1y, g2x, g2y, clean_eta_tol);
             const Real s1 = strength_1[j];
             const Real s2 = strength_2[j];
             ux += s1 * g1x + s2 * g2x;
@@ -908,7 +911,8 @@ inline void laplace_2d_segment_velocity_linear_cuda(
     Real mirror_y_sign,
     Real* out_1,
     Real* out_2,
-    const tenuon::core::Stream& stream) {
+    const tenuon::core::Stream& stream,
+    Real clean_eta_tol = Real(1.0e-12)) {
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -918,7 +922,7 @@ inline void laplace_2d_segment_velocity_linear_cuda(
         static_cast<unsigned int>((n_t + block.y - 1) / block.y));
     detail::laplace_2d_vel_linear_kernel<Real>
         <<<grid, block, 0, stream.native_handle()>>>(
-            targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2);
+            targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 

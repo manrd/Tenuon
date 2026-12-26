@@ -122,7 +122,7 @@ inline __m256d avx2_abs_pd(__m256d x) noexcept {
 }
 
 inline __m256d avx2_clean_eta_pd(__m256d eta, __m256d len, __m256d tol) noexcept {
-    const __m256d mask = _mm256_cmp_pd(avx2_abs_pd(eta), _mm256_mul_pd(tol, len), _CMP_LT_OQ);
+    const __m256d mask = _mm256_cmp_pd(avx2_abs_pd(eta), _mm256_mul_pd(tol, len), _CMP_LE_OQ);
     return _mm256_andnot_pd(mask, eta);
 }
 
@@ -508,13 +508,15 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
     double mirror_y_sign,
     double* out_1,
     double* out_2,
-    int num_threads) {
+    int num_threads,
+    double clean_eta_tol) {
     if (n_t == 0 || n_s == 0) {
         return;
     }
     const Segment2DSoA& s = precompute_segments_2d_vel_soa(seg_start, seg_end, n_s);
     const bool has_mirror = (mirror_y_sign != 0.0);
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
+    const __m256d tol = _mm256_set1_pd(clean_eta_tol);
     const __m256d zero = _mm256_setzero_pd();
     const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
 
@@ -541,7 +543,8 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
                 const __m256d rx = _mm256_sub_pd(px, sx);
                 const __m256d ry = _mm256_sub_pd(py, sy);
                 const __m256d xi = _mm256_fmadd_pd(rx, tx, _mm256_mul_pd(ry, ty));
-                const __m256d eta = _mm256_fnmadd_pd(rx, ty, _mm256_mul_pd(ry, tx));
+                const __m256d eta = avx2_clean_eta_pd(
+                    _mm256_fnmadd_pd(rx, ty, _mm256_mul_pd(ry, tx)), len, tol);
                 __m256d g1x, g1y, g2x, g2y;
                 avx2_eval_vel_linear_global(xi, eta, len, inv_len, tx, ty, g1x, g1y, g2x, g2y);
                 if (has_mirror) {
@@ -565,7 +568,7 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
                 const Segment2DGeom<double> g{
                     s.sx[j], s.sy[j], s.len[j], s.inv_len[j], s.tx[j], s.ty[j], s.theta[j]};
                 eval_vel_linear_pair(
-                    px_s, py_s, g, mirror_y_sign, g1x_row[j], g1y_row[j], g2x_row[j], g2y_row[j]);
+                    px_s, py_s, g, mirror_y_sign, g1x_row[j], g1y_row[j], g2x_row[j], g2y_row[j], clean_eta_tol);
             }
         },
         tenuon::core::CpuSchedule::Static);
@@ -695,7 +698,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                 const __m256d eta = _mm256_fnmadd_pd(rx, ty, _mm256_mul_pd(ry, tx));
                 if (has_lin) {
                     __m256d g1x, g1y, g2x, g2y;
-                    avx2_eval_vel_linear_global(xi, eta, len, inv_len, tx, ty, g1x, g1y, g2x, g2y);
+                    avx2_eval_vel_linear_global(
+                        xi, avx2_clean_eta_pd(eta, len, tol), len, inv_len, tx, ty, g1x, g1y, g2x, g2y);
                     if (has_mlin) {
                         const __m256d ry_m = _mm256_add_pd(py, sy);
                         const __m256d xi_m = _mm256_fnmadd_pd(ry_m, ty, _mm256_mul_pd(rx, tx));
@@ -743,7 +747,7 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                     double g1y = 0.0;
                     double g2x = 0.0;
                     double g2y = 0.0;
-                    eval_vel_linear_pair(px_s, py_s, g, mirror_y_linear_sign, g1x, g1y, g2x, g2y);
+                    eval_vel_linear_pair(px_s, py_s, g, mirror_y_linear_sign, g1x, g1y, g2x, g2y, clean_eta_tol);
                     ux += strength_1[j] * g1x + strength_2[j] * g2x;
                     uy += strength_1[j] * g1y + strength_2[j] * g2y;
                 }
@@ -791,7 +795,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                 const __m256d eta = _mm256_fnmadd_pd(rx, ty, _mm256_mul_pd(ry, tx));
                 if (has_lin) {
                     __m256d g1x, g1y, g2x, g2y;
-                    avx2_eval_vel_linear_global(xi, eta, len, inv_len, tx, ty, g1x, g1y, g2x, g2y);
+                    avx2_eval_vel_linear_global(
+                        xi, avx2_clean_eta_pd(eta, len, tol), len, inv_len, tx, ty, g1x, g1y, g2x, g2y);
                     if (has_mlin) {
                         const __m256d ry_m = _mm256_add_pd(py, sy);
                         const __m256d xi_m = _mm256_fnmadd_pd(ry_m, ty, _mm256_mul_pd(rx, tx));
@@ -839,7 +844,7 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                     double g1y = 0.0;
                     double g2x = 0.0;
                     double g2y = 0.0;
-                    eval_vel_linear_pair(px_s, py_s, g, mirror_y_linear_sign, g1x, g1y, g2x, g2y);
+                    eval_vel_linear_pair(px_s, py_s, g, mirror_y_linear_sign, g1x, g1y, g2x, g2y, clean_eta_tol);
                     ux += strength_1[j] * g1x + strength_2[j] * g2x;
                     uy += strength_1[j] * g1y + strength_2[j] * g2y;
                 }
@@ -902,9 +907,10 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
     double mirror_y_sign,
     double* out_1,
     double* out_2,
-    int num_threads) {
+    int num_threads,
+    double clean_eta_tol) {
     laplace_2d_segment_velocity_linear_cpu<double>(
-        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads, clean_eta_tol);
 }
 
 void laplace_2d_segment_velocity_const_cpu_avx2(

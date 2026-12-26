@@ -914,21 +914,22 @@ void launch_laplace_2d_segment_velocity_linear_cpu(
     Real mirror_y_sign,
     Real* out_1,
     Real* out_2,
-    int num_threads) {
+    int num_threads,
+    Real clean_eta_tol) {
     if constexpr (std::is_same_v<Real, double>) {
         if (TENUON_HAVE_AVX512_DISPATCH && cpu_avx512_enabled()) {
             detail::laplace_2d_segment_velocity_linear_cpu_avx512(
-                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads, clean_eta_tol);
             return;
         }
         if (TENUON_HAVE_AVX2_DISPATCH && cpu_avx2_enabled()) {
             detail::laplace_2d_segment_velocity_linear_cpu_avx2(
-                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+                targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads, clean_eta_tol);
             return;
         }
     }
     laplace_2d_segment_velocity_linear_cpu<Real>(
-        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads);
+        targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, out_1, out_2, num_threads, clean_eta_tol);
 }
 
 template <typename Real>
@@ -1115,10 +1116,10 @@ template void launch_laplace_2d_segment_stream_const_cpu<double>(
 
 template void launch_laplace_2d_segment_velocity_linear_cpu<float>(
     const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,
-    float, float*, float*, int);
+    float, float*, float*, int, float);
 template void launch_laplace_2d_segment_velocity_linear_cpu<double>(
     const double*, tenuon::core::Index, const double*, const double*, tenuon::core::Index,
-    double, double*, double*, int);
+    double, double*, double*, int, double);
 
 template void launch_laplace_2d_segment_velocity_const_cpu<float>(
     const float*, tenuon::core::Index, const float*, const float*, tenuon::core::Index,

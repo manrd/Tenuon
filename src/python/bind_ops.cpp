@@ -3115,7 +3115,8 @@ void bind_ops(nb::module_& m) {
             const nb::ndarray<>& out_1,
             const nb::ndarray<>& out_2,
             const tenuon::core::Stream* stream,
-            int num_threads) {
+            int num_threads,
+            double clean_eta_tol) {
             require_2d_points(targets, "targets");
             require_2d_points(seg_start, "seg_start");
             require_2d_points(seg_end, "seg_end");
@@ -3155,7 +3156,8 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real>(mirror_y_sign),
                         static_cast<Real*>(out_1.data()),
                         static_cast<Real*>(out_2.data()),
-                        num_threads);
+                        num_threads,
+                        static_cast<Real>(clean_eta_tol));
                 } else {
 #if TENUON_GPU_ENABLED
                     tenuon::ops::launch_laplace_2d_segment_velocity_linear_cuda<Real>(
@@ -3165,7 +3167,8 @@ void bind_ops(nb::module_& m) {
                         static_cast<Real>(mirror_y_sign),
                         static_cast<Real*>(out_1.data()),
                         static_cast<Real*>(out_2.data()),
-                        resolve_gpu_stream_for_py(stream, backend, "laplace_2d_segment_velocity_linear"));
+                        resolve_gpu_stream_for_py(stream, backend, "laplace_2d_segment_velocity_linear"),
+                        static_cast<Real>(clean_eta_tol));
 #else
                     (void)stream;
                     throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
@@ -3183,7 +3186,8 @@ void bind_ops(nb::module_& m) {
         nb::arg("out_1"),
         nb::arg("out_2"),
         nb::arg("stream") = nullptr,
-        nb::arg("num_threads") = 0);
+        nb::arg("num_threads") = 0,
+        nb::arg("clean_eta_tol") = 1.0e-12);
 
     m.def(
         "laplace_2d_segment_velocity_const_into",
