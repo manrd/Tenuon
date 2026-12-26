@@ -360,7 +360,7 @@ def test_dense_lu_non_throwing_and_async_info():
     rng = np.random.default_rng(23)
     a_ok = rng.standard_normal((n, n)) + 5.0 * np.eye(n)
     a_bad = a_ok.copy()
-    a_bad[:, 7] = a_bad[:, 2]
+    a_bad[:, 7] = 0.0  # Exact zero column guarantees a zero pivot in getrf.
 
     # Non-throwing check on singular matrix.
     ag_bad = torch.from_numpy(np.asfortranarray(a_bad)).cuda().t().contiguous().t()
@@ -398,7 +398,7 @@ def test_dense_lu_batch_solve(trans):
     for k in range(batch):
         a = rng.standard_normal((n, n)) + 5.0 * np.eye(n)
         if k == bad_idx:
-            a[:, 10] = a[:, 3]
+            a[:, 10] = 0.0  # Exact zero column guarantees a zero pivot in getrf.
         mats[k] = a
         rhs[k] = rng.standard_normal((n, nrhs))
 
