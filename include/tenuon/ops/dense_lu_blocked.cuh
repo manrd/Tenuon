@@ -61,6 +61,9 @@ inline constexpr int kLuTileRows = std::is_same_v<Real, double> ? 4 : 8;
 template <typename Real>
 inline constexpr int kLuTileBatch = std::is_same_v<Real, double> ? 4 : 8;
 
+/// Largest system that one block of threads factors completely, see lu_small_kernel.
+inline constexpr int kLuSmallRows = 64;
+
 /// Largest system without outer blocks: one block of kLuThreads threads keeps each panel.
 template <typename Real>
 inline constexpr int kLuInnerRows = kLuMaxSlots<Real> * kLuThreads;
@@ -737,6 +740,144 @@ __device__ TENUON_FORCEINLINE void lu_factor_panel(
     }
 }
 
+/// Shared memory for one column of a small system: the pivot candidate of each group.
+template <typename Real>
+struct LuSmallRows {
+    static constexpr int kGroups = kLuSmallRows / kLuGroup;
+    Real values[kGroups][kLuSmallRows];
+    Real inverse[kGroups];           // reciprocal of the first value of the candidate
+    LuMagnitude magnitude[kGroups];  // of the first value of the candidate
+    int position[kGroups];           // row of the candidate after the earlier interchanges
+};
+
+/// Factor a system with up to kLuSmallRows rows. Thread t keeps row t of the matrix in
+/// registers, and block s works on system s. The rows do not move: each thread knows the
+/// position of its row after the interchanges. As in lu_factor_panel, the update moves the
+/// values by one column to the left, so all columns run the same code. The kernel writes the
+/// same results as the steps for larger systems and lu_finish_kernel together.
+template <typename Real>
+__global__ void __launch_bounds__(kLuSmallRows) lu_small_kernel(
+    Real* TENUON_RESTRICT matrices, long long ld, int n, int* TENUON_RESTRICT all_ipiv,
+    int* TENUON_RESTRICT all_perm, int* TENUON_RESTRICT info_out, LuBatch batch) {
+    using M = tenuon::core::Math<Real>;
+    static_assert(LuSmallRows<Real>::kGroups == 2);
+    constexpr int kSkip = 8;  // columns of one branch in the update
+    __shared__ LuSmallRows<Real> exchange[2];
+    const long long system = blockIdx.x;
+    Real* const a = matrices + system * batch.matrix;
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t % kLuGroup;
+    const int group = t / kLuGroup;
+    const unsigned int step = lu_column_bytes<Real>(ld);
+
+    // Rows and columns that do not exist have copies of the last ones. No result uses them.
+    Real r[kLuSmallRows];
+    const unsigned int row = lu_row_bytes<Real>(min(t, n - 1));
+    TENUON_UNROLL
+    for (int c = 0; c < kLuSmallRows; ++c) {
+        r[c] = *lu_at(a, row + static_cast<unsigned int>(min(c, n - 1)) * step);
+    }
+    int position = t;
+    int own_pivot = 0;  // pivot row of column t
+    int zero = 0;       // one-based index of the first column with a zero pivot
+
+    TENUON_NO_UNROLL
+    for (int j = 0; j < n; ++j) {
+        LuSmallRows<Real>& shared = exchange[j % 2];
+        const bool active = (t < n) & (position >= j);
+        const Real reciprocal = lu_reciprocal(r[0]);
+        LuMagnitude magnitude = lu_magnitude(r[0]);
+        magnitude.upper = active ? magnitude.upper : 0U;
+        if (lane == lu_best_lane<Real, kLuGroup>(magnitude)) {
+            TENUON_UNROLL
+            for (int c = 0; c < kLuSmallRows; ++c) {
+                shared.values[group][c] = r[c];
+            }
+            shared.magnitude[group] = magnitude;
+            shared.inverse[group] = reciprocal;
+            shared.position[group] = position;
+        }
+        lu_shared_barrier();
+
+        // Thread c of a group reads the values c and c + kLuGroup of both candidates. The empty
+        // statement keeps the reads together, see lu_factor_panel.
+        const Real low[2] = {shared.values[0][lane], shared.values[1][lane]};
+        const Real high[2] = {shared.values[0][lane + kLuGroup], shared.values[1][lane + kLuGroup]};
+        const Real inverse[2] = {shared.inverse[0], shared.inverse[1]};
+        const LuMagnitude best[2] = {shared.magnitude[0], shared.magnitude[1]};
+        const int candidate[2] = {shared.position[0], shared.position[1]};
+#if defined(__HIP_DEVICE_COMPILE__)
+        __asm__ volatile("" : : "v"(low[0]), "v"(low[1]), "v"(high[0]), "v"(high[1]), "v"(inverse[0]),
+                         "v"(inverse[1]), "v"(best[0].upper), "v"(best[0].lower), "v"(best[1].upper),
+                         "v"(best[1].lower), "v"(candidate[0]), "v"(candidate[1]));
+#endif
+        const bool same = best[0].upper == best[1].upper;
+        const bool larger = (best[1].upper > best[0].upper) | (same & (best[1].lower > best[0].lower));
+        const bool first = same & (best[1].lower == best[0].lower) & (candidate[1] < candidate[0]);
+        const bool second = larger | first;
+        const int pivot = second ? candidate[1] : candidate[0];
+        const Real inv = second ? inverse[1] : inverse[0];
+
+        // The last j values of the pivot row belong to complete columns. The update does not
+        // change these columns.
+        const Real u_low = (lane < kLuSmallRows - j) ? (second ? low[1] : low[0]) : Real(0);
+        const Real u_high = (lane + kLuGroup < kLuSmallRows - j) ? (second ? high[1] : high[0]) : Real(0);
+
+        // Interchange of row j and the pivot row.
+        const bool below = active & (position != pivot);
+        position = (active & (position == pivot)) ? j : ((position == j) ? pivot : position);
+        own_pivot = (t == j) ? pivot : own_pivot;
+
+        // Multiplier. A row that is complete, or that does not exist, has the multiplier zero in
+        // the update.
+        const Real d = lu_from_lane(u_low, 0);
+        Real l = r[0] * inv;
+        if (!lu_regular(d)) {
+            lu_keep_branch();
+            zero = ((d == Real(0)) & (zero == 0)) ? (j + 1) : zero;
+            l = (d != Real(0)) ? (r[0] / d) : Real(0);
+        }
+        const Real last = below ? l : r[0];
+        l = below ? l : Real(0);
+
+        // Update the row and move it by one column. Groups of complete columns only move.
+        TENUON_UNROLL
+        for (int q = 0; q < kLuSmallRows; q += kSkip) {
+            if (q == 0 || q < kLuSmallRows - j) {
+                TENUON_UNROLL
+                for (int c = q; c < q + kSkip; ++c) {
+                    const Real u = lu_from_lane((c < kLuGroup) ? u_low : u_high, c % kLuGroup);
+                    if (c > 0) {
+                        r[c - 1] = M::fma(-l, u, r[c]);
+                    }
+                }
+            } else {
+                TENUON_UNROLL
+                for (int c = q; c < q + kSkip; ++c) {
+                    r[c - 1] = r[c];
+                }
+            }
+        }
+        r[kLuSmallRows - 1] = last;
+    }
+
+    // After n columns, value c of a row belongs to column (c + n) % kLuSmallRows.
+    if (t < n) {
+        TENUON_UNROLL
+        for (int c = 0; c < kLuSmallRows; ++c) {
+            const int column = (c + n) % kLuSmallRows;
+            if (column < n) {
+                *lu_at(a, lu_row_bytes<Real>(position) + static_cast<unsigned int>(column) * step) = r[c];
+            }
+        }
+        all_perm[system * batch.work + position] = t;
+        all_ipiv[system * n + t] = own_pivot + 1;
+    }
+    if (t == 0) {
+        info_out[system] = zero;
+    }
+}
+
 /// One step of the factorization, see the top of this file. k is the first column of the
 /// factored panel. A launch without moves_in only factors the next panel, and the first step
 /// (k = -kLuPanel) is such a launch. A launch with SLOTS = 0 only updates. The next panel has
@@ -1246,6 +1387,12 @@ void lu_factorize_blocked(
     Real* a, long long ld, int n, int* ipiv, int* work, int* info_out, const Multiply& multiply,
     const tenuon::core::Stream& stream, const LuBatch& batch = {}) {
     const auto systems = static_cast<unsigned int>(batch.count);
+    if (n <= kLuSmallRows) {
+        lu_small_kernel<Real><<<systems, kLuSmallRows, 0, stream.native_handle()>>>(
+            a, ld, n, ipiv, work, info_out, batch);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        return;
+    }
     const int panels = (n + kLuPanel - 1) / kLuPanel;
     int* const perm = work;
     int* const info = work + n;

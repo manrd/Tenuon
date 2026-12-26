@@ -1604,7 +1604,25 @@ void dense_lu_batch_solve(
 
 #endif
 
+#if TENUON_ROCM_ENABLED && defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
+namespace {
+__global__ void dense_lu_preload_kernel() {}
+}  // namespace
+
+/// Load the code object of this file, see gpu_preload.hpp. The first device allocation and the
+/// first allocation of pinned host memory in a process need about 0.5 ms each, and later small
+/// allocations need a few microseconds. Make the first allocations here, and keep the memory in
+/// the pool and in the list of status words.
+void gpu_preload_dense_lu(const tenuon::core::Stream& stream) {
+    dense_lu_preload_kernel<<<1, 1, 0, stream.native_handle()>>>();
+    TENUON_GPU_CHECK(cudaGetLastError());
+    DeviceBuffer<std::uint8_t> block(1U, stream, Backend::Rocm);
+    block.clear_and_free(stream);
+    release_host_info(acquire_host_info(), /*gpu_is_done=*/true);
+}
+#else
 TENUON_DEFINE_GPU_PRELOAD(dense_lu)
+#endif
 
 template class DenseLU<float>;
 template class DenseLU<double>;
