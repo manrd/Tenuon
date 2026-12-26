@@ -53,10 +53,10 @@ def _dlpack_fast_call(fn):
         to_capsule = getattr(dlpack_mod, "to_dlpack", None) if dlpack_mod is not None else None
         if to_capsule is None:
             return fn(*args, **kwargs)
-        args = tuple(
+        args = [
             to_capsule(v) if (type(v) is tensor_type and v.is_cuda and not v.requires_grad) else v
             for v in args
-        )
+        ]
         if kwargs:
             kwargs = {
                 k: (to_capsule(v) if (type(v) is tensor_type and v.is_cuda and not v.requires_grad) else v)
@@ -193,6 +193,8 @@ def _alloc_like(ref, shape: tuple[int, ...], *, order: str = "C", dtype=None):
         if dtype is None:
             return np.empty(shape, dtype=ref.dtype, order=order)
         return np.empty(shape, dtype=np.dtype(_resolve_dtype_name(dtype)), order=order)
+    if dtype is None and order == "C" and hasattr(ref, "new_empty"):
+        return ref.new_empty(shape)
     if isinstance(ref, np.ndarray):
         np_dt = ref.dtype if dtype is None else np.dtype(_resolve_dtype_name(dtype))
         return np.empty(shape, dtype=np_dt, order=order)
