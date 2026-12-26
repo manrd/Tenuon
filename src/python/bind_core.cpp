@@ -193,9 +193,9 @@ struct PyDeviceBuffer {
             }, *storage);
         } else {
             std::visit([&](auto& buf) {
-                using T = typename std::decay_t<decltype(buf)>::value_type;
                 buf.resize(numel, st);
 #if TENUON_GPU_ENABLED
+                using T = typename std::decay_t<decltype(buf)>::value_type;
                 const cudaMemcpyKind kind = dst_gpu
                     ? cudaMemcpyDeviceToDevice
                     : cudaMemcpyDeviceToHost;

@@ -9,8 +9,9 @@
 #     fused operations use Math<Real>::fma on both backends.
 #   - Cross-backend numerical parity is verified to < 1e-12 relative L2 in FP64
 #     and < 1e-5 in FP32.
+#   - HIP uses -ffp-contract=off, the same policy as nvcc and the CPU SIMD sources.
 #   - Opt-in fast math (TENUON_INTERACT_FAST_MATH=ON) is scoped strictly to CUDA
-#     interact/ops targets.
+#     and HIP interact/ops targets.
 
 include(CheckCXXCompilerFlag)
 
@@ -117,17 +118,71 @@ function(tenuon_apply_hip_flags target_name allow_fast_math)
     target_compile_options(${target_name} PRIVATE
         $<$<COMPILE_LANGUAGE:HIP>:-Wall>
         $<$<COMPILE_LANGUAGE:HIP>:-Wextra>
+        $<$<COMPILE_LANGUAGE:HIP>:-Wpedantic>
     )
-
-    if(TENUON_PTXAS_VERBOSE OR TENUON_HIP_SPILL_VERBOSE)
+    if(TENUON_WARNINGS_AS_ERRORS)
         target_compile_options(${target_name} PRIVATE
-            $<$<COMPILE_LANGUAGE:HIP>:-Rpass-analysis=amdgpu-resource-usage>
+            $<$<COMPILE_LANGUAGE:HIP>:-Werror>
         )
     endif()
 
-    if(OpenMP_CXX_FOUND)
+    # Clang for HIP defaults to -ffp-contract=fast-honor-pragmas, which fuses multiply
+    # and add across statements. Near-cancelling cross products (target almost on the
+    # line of a segment) then round differently from the CPU reference, and FP64 parity
+    # misses 1e-12. Use -ffp-contract=off, the same policy as the CPU SIMD sources.
+    # Kernels can still call fma() explicitly where an accuracy argument exists.
+    target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off>
+    )
+
+    # Without a launch bound, HIP assumes blocks of up to 1024 threads and limits the
+    # vector registers of a thread so that such a block fits on a compute unit. On
+    # RDNA 2 this makes large kernels spill vector registers. The kernels use blocks of
+    # at most 256 threads. Kernels with larger blocks need __launch_bounds__.
+    target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:HIP>:--gpu-max-threads-per-block=256>
+    )
+
+    # The machine-level loop-invariant code motion of the AMDGPU back end hoists 64-bit
+    # constants (for example polynomial coefficients) out of the kernel loops. Each one
+    # then holds two SGPRs for the whole loop, and many float64 kernels spill SGPRs. The
+    # pass has no measurable effect on the run time of the kernels, so it is off for
+    # device code. The loop optimizations of the LLVM IR stay on.
+    include(CheckCompilerFlag)
+    # Do not link in this check. On Windows, the HIP link step prints a warning about an
+    # unused argument, and CMake then reports that the compiler does not accept the flag.
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_compiler_flag(HIP "-mllvm=-disable-machine-licm" TENUON_HIP_HAS_DISABLE_MACHINE_LICM)
+    unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+    if(TENUON_HIP_HAS_DISABLE_MACHINE_LICM)
+        target_compile_options(${target_name} PRIVATE
+            "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_device -mllvm=-disable-machine-licm>"
+        )
+    else()
+        message(STATUS "The HIP compiler does not accept -mllvm=-disable-machine-licm. "
+            "Some float64 kernels can spill SGPRs.")
+    endif()
+
+    # ROCm 7 Clang prints per-kernel resource usage with the kernel-resource-usage
+    # remark. The older amdgpu-resource-usage name prints nothing.
+    if(TENUON_PTXAS_VERBOSE OR TENUON_HIP_SPILL_VERBOSE)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:HIP>:-Rpass-analysis=kernel-resource-usage>
+        )
+    endif()
+
+    if(OpenMP_CXX_FOUND AND TENUON_HIP_OPENMP_LIBRARY)
         target_compile_options(${target_name} PRIVATE
             $<$<COMPILE_LANGUAGE:HIP>:-fopenmp>
+        )
+        # Clang emits libomp calls for HIP objects. Link libomp publicly so that
+        # consumers of a static HIP library (tests, the Python module) resolve them.
+        target_link_libraries(${target_name} PUBLIC "${TENUON_HIP_OPENMP_LIBRARY}")
+    elseif(OpenMP_CXX_FOUND)
+        # No LLVM OpenMP runtime next to the HIP compiler (possible on Windows): the
+        # HIP units compile without OpenMP, and their OpenMP pragmas are ignored.
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:HIP>:-Wno-source-uses-openmp>
         )
     endif()
 

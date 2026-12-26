@@ -1,6 +1,28 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 cmake_minimum_required(VERSION 3.22)
 
+# A ROCm build must compile host C++ with the same Clang as the HIP code. Clang assumes
+# that callers extend 8-bit and 16-bit integer arguments to 32 bits. GCC does not do
+# this, and the x86-64 System V ABI does not require it. A GCC-compiled caller (for
+# example the Python module) then passes Backend::Rocm with garbage in the upper bits
+# to a Clang-compiled callee. On Windows, CMake does not mix the GNU-like Clang of the
+# ROCm SDK (HIP) with MSVC (C++) in one project. When the user gives no C++ compiler,
+# select the HIP compiler or the ROCm Clang before project() selects a default.
+if(TENUON_ENABLE_ROCM AND NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
+    if(CMAKE_HIP_COMPILER)
+        set(CMAKE_CXX_COMPILER "${CMAKE_HIP_COMPILER}")
+    elseif(NOT WIN32)
+        if(DEFINED ENV{ROCM_PATH})
+            set(_tenuon_rocm_root "$ENV{ROCM_PATH}")
+        else()
+            set(_tenuon_rocm_root "/opt/rocm")
+        endif()
+        if(EXISTS "${_tenuon_rocm_root}/llvm/bin/clang++")
+            set(CMAKE_CXX_COMPILER "${_tenuon_rocm_root}/llvm/bin/clang++")
+        endif()
+    endif()
+endif()
+
 project(tenuon VERSION 0.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -17,7 +39,7 @@ option(TENUON_ENABLE_ROCM "Enable AMD ROCm/HIP backend" OFF)
 option(TENUON_ENABLE_ROCSOLVER "Enable optional rocSOLVER dense LU wrapper" OFF)
 option(TENUON_INTERACT_FAST_MATH "Enable --use_fast_math strictly on interact/ops CUDA targets" OFF)
 option(TENUON_PTXAS_VERBOSE "Pass --ptxas-options=-v to nvcc for register/spill auditing" OFF)
-option(TENUON_HIP_SPILL_VERBOSE "Pass -Rpass-analysis=amdgpu-resource-usage to hipcc for spill auditing" OFF)
+option(TENUON_HIP_SPILL_VERBOSE "Pass -Rpass-analysis=kernel-resource-usage to the HIP compiler for spill auditing" OFF)
 option(TENUON_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Tenuon targets" OFF)
 option(TENUON_MSVC_OPENMP_LLVM "Use MSVC /openmp:llvm runtime (libomp140) instead of legacy vcomp140" OFF)
 option(TENUON_BUILD_PYTHON "Build nanobind Python extension (_tenuon)" ON)
@@ -62,6 +84,13 @@ if(TENUON_ENABLE_ROCM)
             find_package(rocsolver REQUIRED)
         endif()
         set(TENUON_ROCM_ACTIVE ON)
+        if(NOT MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            message(FATAL_ERROR
+                "TENUON_ENABLE_ROCM=ON needs a Clang C++ compiler (for example "
+                "-DCMAKE_CXX_COMPILER=${CMAKE_HIP_COMPILER}), not ${CMAKE_CXX_COMPILER_ID}. "
+                "Clang and GCC disagree on the extension of 8-bit and 16-bit arguments, so "
+                "GCC-compiled host code cannot call the Clang-compiled HIP code safely.")
+        endif()
     else()
         message(FATAL_ERROR "TENUON_ENABLE_ROCM=ON was requested, but no HIP compiler (hipcc) was found.")
     endif()
@@ -69,6 +98,34 @@ endif()
 
 find_package(OpenMP)
 find_package(Threads REQUIRED)
+
+# HIP translation units are compiled by the ROCm Clang with -fopenmp. Clang emits calls
+# to the LLVM OpenMP runtime (libomp, __kmpc_* entry points). When the host C++ compiler
+# is GCC, OpenMP::OpenMP_CXX links libgomp only, so the HIP objects do not link.
+# Find the libomp that belongs to the HIP compiler and link it to every target that
+# compiles HIP code with OpenMP.
+if(TENUON_ROCM_ACTIVE AND OpenMP_CXX_FOUND)
+    get_filename_component(_tenuon_hip_bin_dir "${CMAKE_HIP_COMPILER}" DIRECTORY)
+    find_library(TENUON_HIP_OPENMP_LIBRARY
+        NAMES omp libomp
+        HINTS "${_tenuon_hip_bin_dir}/../lib" "${_tenuon_hip_bin_dir}/../lib/llvm/lib"
+              "${_tenuon_hip_bin_dir}/../llvm/lib"
+        NO_DEFAULT_PATH
+    )
+    if(TENUON_HIP_OPENMP_LIBRARY)
+        message(STATUS "Tenuon HIP OpenMP runtime: ${TENUON_HIP_OPENMP_LIBRARY}")
+    elseif(WIN32)
+        # The ROCm Windows distribution can come without the LLVM OpenMP runtime. The
+        # HIP translation units then compile without OpenMP: the OpenMP pragmas sit in
+        # the CPU fallback loops of shared templates, which run serially in these units.
+        # The C++ translation units keep the OpenMP runtime of the host compiler.
+        message(STATUS "Tenuon HIP OpenMP runtime: not found; HIP units compile without OpenMP")
+    else()
+        message(FATAL_ERROR
+            "TENUON_ENABLE_ROCM=ON with OpenMP needs the LLVM OpenMP runtime (libomp) of the "
+            "HIP compiler, but it was not found next to ${CMAKE_HIP_COMPILER}.")
+    endif()
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerFlags)
@@ -358,6 +415,12 @@ if(TENUON_BUILD_PYTHON)
     target_include_directories(_tenuon PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(_tenuon PRIVATE tenuon_ops)
     tenuon_apply_cxx_flags(_tenuon)
+    if(TENUON_HIP_OPENMP_LIBRARY)
+        # The HIP OpenMP runtime lives in the ROCm LLVM tree, which is not on the
+        # default loader path. Keep its directory in the installed module RPATH.
+        get_filename_component(_tenuon_hip_omp_dir "${TENUON_HIP_OPENMP_LIBRARY}" DIRECTORY)
+        set_property(TARGET _tenuon APPEND PROPERTY INSTALL_RPATH "${_tenuon_hip_omp_dir}")
+    endif()
 
     install(TARGETS _tenuon LIBRARY DESTINATION tenuon)
 endif()
@@ -384,6 +447,18 @@ if(TENUON_BUILD_TESTS)
     tenuon_add_cpp_test(test_vec_ops tests/cpp/test_vec_ops.cu)
     tenuon_add_cpp_test(test_laplace_polygon tests/cpp/test_laplace_polygon.cu)
     tenuon_add_cpp_test(test_panel2d_and_block_elim tests/cpp/test_panel2d_and_block_elim.cu)
+
+    # The host-only object links first on purpose (ODR regression for dispatch templates).
+    tenuon_configure_cu_source("${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/test_dispatch_odr.cu")
+    add_executable(test_dispatch_odr
+        tests/cpp/test_dispatch_odr_host.cpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/test_dispatch_odr.cu"
+    )
+    target_link_libraries(test_dispatch_odr PRIVATE tenuon_ops)
+    tenuon_apply_cxx_flags(test_dispatch_odr)
+    tenuon_apply_cuda_flags(test_dispatch_odr OFF)
+    tenuon_apply_hip_flags(test_dispatch_odr OFF)
+    add_test(NAME test_dispatch_odr COMMAND test_dispatch_odr)
 
     add_executable(test_simd_math
         tests/cpp/test_simd_math.cpp

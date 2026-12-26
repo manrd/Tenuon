@@ -786,7 +786,7 @@ __global__ void block3_schur_rhs_reduce_kernel(
     tenuon::core::Index batch,
     tenuon::core::Index n,
     Real* __restrict__ b) {
-    const auto k = static_cast<tenuon::core::Index>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto k = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
     if (k >= batch) {
         return;
     }
@@ -870,7 +870,7 @@ __global__ void block3_schur_recover_kernel(
     tenuon::core::Index batch,
     tenuon::core::Index n,
     Real* __restrict__ out) {
-    const auto bg = static_cast<tenuon::core::Index>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto bg = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
     const tenuon::core::Index total = batch * n;
     if (bg >= total) {
         return;

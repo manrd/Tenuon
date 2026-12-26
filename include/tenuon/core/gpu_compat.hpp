@@ -53,6 +53,7 @@ using cudaMemcpyKind = hipMemcpyKind;
 
 // Runtime constants and enumerators.
 inline constexpr hipError_t cudaSuccess = hipSuccess;
+inline constexpr hipError_t cudaErrorNotReady = hipErrorNotReady;
 inline constexpr unsigned int cudaStreamDefault = hipStreamDefault;
 inline constexpr unsigned int cudaStreamNonBlocking = hipStreamNonBlocking;
 inline constexpr unsigned int cudaEventDisableTiming = hipEventDisableTiming;
@@ -160,12 +161,43 @@ inline hipError_t cudaEventDestroy(hipEvent_t event) noexcept {
     return hipEventDestroy(event);
 }
 
+inline constexpr hipDeviceAttribute_t cudaDevAttrMultiProcessorCount =
+    hipDeviceAttributeMultiprocessorCount;
+
+inline hipError_t cudaDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int device) noexcept {
+    return hipDeviceGetAttribute(value, attr, device);
+}
+
+using cudaDeviceProp = hipDeviceProp_t;
+
+inline hipError_t cudaGetDeviceProperties(hipDeviceProp_t* prop, int device) noexcept {
+    return hipGetDeviceProperties(prop, device);
+}
+
+inline hipError_t cudaEventQuery(hipEvent_t event) noexcept {
+    return hipEventQuery(event);
+}
+
+inline hipError_t cudaEventCreate(hipEvent_t* event) noexcept {
+    return hipEventCreate(event);
+}
+
+inline hipError_t cudaEventSynchronize(hipEvent_t event) noexcept {
+    return hipEventSynchronize(event);
+}
+
+inline hipError_t cudaEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop) noexcept {
+    return hipEventElapsedTime(ms, start, stop);
+}
+
 #endif  // TENUON_ROCM_ENABLED && !TENUON_CUDA_ENABLED
 
 // Portable warp shuffle and sync helpers for CUDA and AMD ROCm/HIP kernels.
 // On AMD HIP, wave32 and wave64 lanes run in lockstep so TENUON_SYNCWARP() is a no-op.
 // Passing width=32 keeps 32-lane logical warp shuffles safe on both wave32 and wave64.
-#if defined(__HIP_DEVICE_COMPILE__)
+// The host pass of the HIP compiler also instantiates kernel templates, so the HIP
+// helpers exist in both passes of a device translation unit.
+#if TENUON_ROCM_DEVICE_COMPILATION
 template <typename T>
 __device__ __forceinline__ T tenuon_shfl_down(T val, int delta) noexcept {
     return __shfl_down(val, delta, 32);

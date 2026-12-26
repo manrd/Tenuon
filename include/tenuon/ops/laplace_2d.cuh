@@ -698,8 +698,8 @@ __global__ void laplace_2d_stream_linear_kernel(
     Real clean_eta_tol,
     Real* __restrict__ out_1,
     Real* __restrict__ out_2) {
-    const auto j = static_cast<tenuon::core::Index>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const auto j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    const auto i = static_cast<tenuon::core::Index>(blockIdx.y * blockDim.y + threadIdx.y);
     if (i >= n_t || j >= n_s) {
         return;
     }
@@ -709,7 +709,7 @@ __global__ void laplace_2d_stream_linear_kernel(
     Real psi2 = Real(0);
     eval_stream_linear_pair(
         targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, clean_eta_tol, psi1, psi2);
-    const auto idx = i * n_s + j;
+    const std::int64_t idx = static_cast<std::int64_t>(i) * n_s + j;
     out_1[idx] = psi1;
     out_2[idx] = psi2;
 }
@@ -726,14 +726,14 @@ __global__ void laplace_2d_stream_const_kernel(
     Real mirror_y_sign,
     Real clean_eta_tol,
     Real* __restrict__ out) {
-    const auto j = static_cast<tenuon::core::Index>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const auto j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    const auto i = static_cast<tenuon::core::Index>(blockIdx.y * blockDim.y + threadIdx.y);
     if (i >= n_t || j >= n_s) {
         return;
     }
     const Segment2DGeom<Real> seg = make_segment_2d_geom<Real>(
         seg_start[2 * j], seg_start[2 * j + 1], seg_end[2 * j], seg_end[2 * j + 1]);
-    out[i * n_s + j] = eval_stream_const_pair(
+    out[static_cast<std::int64_t>(i) * n_s + j] = eval_stream_const_pair(
         targets[2 * i], targets[2 * i + 1], seg, branch, include_theta, mirror_y_sign, clean_eta_tol);
 }
 
@@ -748,8 +748,8 @@ __global__ void laplace_2d_vel_linear_kernel(
     Real clean_eta_tol,
     Real* __restrict__ out_1,
     Real* __restrict__ out_2) {
-    const auto j = static_cast<tenuon::core::Index>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const auto j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    const auto i = static_cast<tenuon::core::Index>(blockIdx.y * blockDim.y + threadIdx.y);
     if (i >= n_t || j >= n_s) {
         return;
     }
@@ -761,8 +761,8 @@ __global__ void laplace_2d_vel_linear_kernel(
     Real g2y = Real(0);
     eval_vel_linear_pair(
         targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, g1x, g1y, g2x, g2y, clean_eta_tol);
-    const auto row_x = (2 * i) * n_s + j;
-    const auto row_y = (2 * i + 1) * n_s + j;
+    const std::int64_t row_x = 2 * static_cast<std::int64_t>(i) * n_s + j;
+    const std::int64_t row_y = row_x + n_s;
     out_1[row_x] = g1x;
     out_1[row_y] = g1y;
     out_2[row_x] = g2x;
@@ -779,8 +779,8 @@ __global__ void laplace_2d_vel_const_kernel(
     Real mirror_y_sign,
     Real clean_eta_tol,
     Real* __restrict__ out) {
-    const auto j = static_cast<tenuon::core::Index>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const auto j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    const auto i = static_cast<tenuon::core::Index>(blockIdx.y * blockDim.y + threadIdx.y);
     if (i >= n_t || j >= n_s) {
         return;
     }
@@ -790,8 +790,9 @@ __global__ void laplace_2d_vel_const_kernel(
     Real gy = Real(0);
     eval_vel_const_pair(
         targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, clean_eta_tol, gx, gy);
-    out[(2 * i) * n_s + j] = gx;
-    out[(2 * i + 1) * n_s + j] = gy;
+    const std::int64_t row_x = 2 * static_cast<std::int64_t>(i) * n_s + j;
+    out[row_x] = gx;
+    out[row_x + n_s] = gy;
 }
 
 template <typename Real>
@@ -808,7 +809,7 @@ __global__ void laplace_2d_vel_eval_kernel(
     Real mirror_y_const_sign,
     Real clean_eta_tol,
     Real* __restrict__ out) {
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto i = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n_t) {
         return;
     }

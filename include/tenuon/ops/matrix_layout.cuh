@@ -227,7 +227,7 @@ __global__ void matrix_add_same_layout_kernel(
 }
 
 template <typename Real, int TILE = 32>
-__global__ void matrix_copy_tiled_transpose_kernel(
+__global__ void __launch_bounds__(TILE * TILE) matrix_copy_tiled_transpose_kernel(
     tenuon::core::MatrixView<const Real> src,
     tenuon::core::MatrixView<Real> dst) {
     __shared__ Real tile[TILE][TILE + 1];
@@ -249,7 +249,7 @@ __global__ void matrix_copy_tiled_transpose_kernel(
 }
 
 template <typename Real, int TILE = 32>
-__global__ void matrix_add_tiled_kernel(
+__global__ void __launch_bounds__(TILE * TILE) matrix_add_tiled_kernel(
     tenuon::core::MatrixView<const Real> a,
     tenuon::core::MatrixView<const Real> b,
     tenuon::core::MatrixView<Real> dst) {
