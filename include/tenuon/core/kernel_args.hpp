@@ -46,4 +46,15 @@ template <typename T>
 #endif
 }
 
+/// reload_kernel_argument for the AMD devices with 64 threads in each wave. Each mask needs two
+/// scalar registers there, so fewer registers remain for the arguments. The other devices return arg.
+template <typename T>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE const T& reload_on_wide_waves(const T& arg) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    return reload_kernel_argument(arg);
+#else
+    return arg;
+#endif
+}
+
 }  // namespace tenuon::core

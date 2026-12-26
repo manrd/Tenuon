@@ -1778,14 +1778,12 @@ struct TiledVjpArgs {
 template <typename Real, int BLOCK>
 __global__ void __launch_bounds__(BLOCK, 1) vjp_tiled_kernel(TiledVjpArgs<Real> by_value) {
     const TiledVjpArgs<Real>& args = tenuon::core::kernel_argument_block(by_value);
-    const MaskedTargetView<Real>& targets = args.targets;
-    const MaskedPolylineView<Real>& sources = args.sources;
     const tenuon::core::Index slice = args.slice;
     constexpr int kSlots = 29;
     __shared__ Real sh_acc[BLOCK][kSlots];
     __shared__ Real sh_red[BLOCK / 32][7];
-    const tenuon::core::Index nt = targets.size;
-    const tenuon::core::Index ns = sources.size;
+    const tenuon::core::Index nt = args.targets.size;
+    const tenuon::core::Index ns = args.sources.size;
     const tenuon::core::Index sx = blockIdx.x;
     const tenuon::core::Index ty = blockIdx.y;
     const tenuon::core::Index j = sx * BLOCK + static_cast<tenuon::core::Index>(threadIdx.x);
@@ -1798,6 +1796,8 @@ __global__ void __launch_bounds__(BLOCK, 1) vjp_tiled_kernel(TiledVjpArgs<Real> 
     const tenuon::core::Index i1 = (i0 + slice < nt) ? (i0 + slice) : nt;
     const Real floor = vjp_floor<Real>();
     for (tenuon::core::Index i = i0; i < i1; ++i) {
+        const MaskedTargetView<Real>& targets = tenuon::core::reload_on_wide_waves(args.targets);
+        const MaskedPolylineView<Real>& sources = tenuon::core::reload_on_wide_waves(args.sources);
         const auto t = make_vjp_target_ctx(
             i, targets, sources, args.adj_matrix, args.n_cols, args.has_adj_matrix);
         auto gP = tenuon::core::Vec3<Real>::zero();

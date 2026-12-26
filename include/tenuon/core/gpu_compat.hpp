@@ -224,3 +224,24 @@ __device__ __forceinline__ T tenuon_shfl(T val, int src_lane) noexcept {
 #else
 #define TENUON_SYNCWARP() ((void)0)
 #endif
+
+#if TENUON_GPU_DEVICE_COMPILATION
+namespace tenuon::core {
+
+/// Move a value that all threads share to a vector register. This has an effect only on the AMD
+/// devices with 64 threads in each wave. There each mask needs two scalar registers, and the
+/// scalar registers are not sufficient for all shared values.
+template <typename T>
+__device__ __forceinline__ void use_vector_register([[maybe_unused]] T& x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    asm("" : "+v"(x));
+#endif
+}
+
+template <typename... T>
+__device__ __forceinline__ void use_vector_registers(T&... x) noexcept {
+    (use_vector_register(x), ...);
+}
+
+}  // namespace tenuon::core
+#endif

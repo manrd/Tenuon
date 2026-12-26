@@ -2715,9 +2715,11 @@ __global__ void biot_savart_open_polyline_matrix_scatter_kernel(
     const std::int32_t* TENUON_RESTRICT col_src,
     bool include_segments,
     bool include_rays) {
-    const std::int64_t nt = targets.size;
-    const std::int64_t nc = out.cols;
-    const std::int64_t total = nt * nc;
+    std::int64_t nt = targets.size;
+    std::int64_t nc = out.cols;
+    std::int64_t total = nt * nc;
+    // The loop over the sources does not use these values.
+    tenuon::core::use_vector_registers(nt, nc, total, col_ptr, col_src, out.ptr, out.ld);
     const bool col_major = (out.layout == tenuon::core::Layout::ColMajor);
     for (std::int64_t idx =
              static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
@@ -2992,9 +2994,11 @@ __global__ void biot_savart_open_polyline_matrix_mixed_f64_f32_scatter_kernel(
     const std::int32_t* TENUON_RESTRICT col_src,
     bool include_segments,
     bool include_rays) {
-    const std::int64_t nt = targets.size;
-    const std::int64_t nc = out.cols;
-    const std::int64_t total = nt * nc;
+    std::int64_t nt = targets.size;
+    std::int64_t nc = out.cols;
+    std::int64_t total = nt * nc;
+    // The loop over the sources does not use these values.
+    tenuon::core::use_vector_registers(nt, nc, total, col_ptr, col_src, out.ptr, out.ld);
     const bool col_major = (out.layout == tenuon::core::Layout::ColMajor);
     for (std::int64_t idx =
              static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
