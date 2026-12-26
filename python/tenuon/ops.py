@@ -8,7 +8,8 @@ import sys
 import numpy as np
 
 from tenuon import _tenuon as _tenuon_ext
-from tenuon._tenuon import DenseLU, Polygon3DGeom
+from tenuon._tenuon import DenseLU as _ExtensionDenseLU
+from tenuon._tenuon import Polygon3DGeom
 
 
 def _torch_on_default_stream(torch, device_index: int) -> bool:
@@ -67,6 +68,15 @@ def _dlpack_fast_call(fn):
     call.__name__ = getattr(fn, "__name__", "call")
     call.__doc__ = getattr(fn, "__doc__", None)
     return call
+
+
+class DenseLU(_ExtensionDenseLU):
+    """GPU-resident dense LU factorization and solve with the DLPack fast path."""
+
+    __doc__ = _ExtensionDenseLU.__doc__
+
+    factorize = _dlpack_fast_call(_ExtensionDenseLU.factorize)
+    solve = _dlpack_fast_call(_ExtensionDenseLU.solve)
 
 
 class _ExtensionProxy:
