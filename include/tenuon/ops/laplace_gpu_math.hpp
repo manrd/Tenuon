@@ -1,0 +1,204 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
+#pragma once
+
+// Float64 functions with float32 start values for the Laplace kernels on GPUs.
+//
+// Many GPUs execute one float64 instruction in the time of 16 to 32 float32 or integer
+// instructions. The functions here find the table index, the start value of a reciprocal
+// and the small terms of a series in float32. They use float64 instructions only for the
+// terms that need float64 precision. Integer instructions convert between the formats.
+// The results have an error of a few units in the last place of float64.
+//   - P. T. P. Tang, "Table-lookup algorithms for elementary functions and their error
+//     analysis", Proc. 10th IEEE Symposium on Computer Arithmetic, 1991, pp. 232-236.
+//   - J.-M. Muller, "Elementary Functions: Algorithms and Implementation", 3rd ed.,
+//     Birkhauser, 2016 (Newton iterations with a residual, range reduction).
+
+#include <cmath>
+#include <cstdint>
+
+#include "tenuon/core/config.hpp"
+#include "tenuon/ops/laplace_gpu_tables.hpp"
+
+namespace tenuon::ops::detail {
+
+/// Bit pattern of a double.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::uint64_t bits_of_f64(double x) noexcept {
+    return __builtin_bit_cast(std::uint64_t, x);
+}
+
+/// Double with the given bit pattern.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double f64_of_bits(std::uint64_t b) noexcept {
+    return __builtin_bit_cast(double, b);
+}
+
+/// High word of a double.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::uint32_t high_bits_f64(double x) noexcept {
+    return static_cast<std::uint32_t>(bits_of_f64(x) >> 32);
+}
+
+/// Float32 value of a positive double between 2^-126 and 2^128, rounded towards zero.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float f32_from_pos_f64(double x) noexcept {
+    const std::uint32_t t = static_cast<std::uint32_t>(bits_of_f64(x) >> 29) - 0xC0000000U;
+    return __builtin_bit_cast(float, t);
+}
+
+/// Float32 value of a double with a magnitude between 2^-126 and 2^128, rounded towards
+/// zero. Smaller magnitudes (also zero) give a value of the order of 2^-126.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float f32_from_f64(double x) noexcept {
+    const std::uint64_t b = bits_of_f64(x);
+    const std::uint32_t h = static_cast<std::uint32_t>(b >> 32);
+    const std::uint32_t a = h & 0x7FFFFFFFU;
+    const std::uint32_t c = (a > 0x38100000U) ? a : 0x38100000U;
+    const std::uint32_t t =
+        static_cast<std::uint32_t>(((static_cast<std::uint64_t>(c) << 32) | (b & 0xFFFFFFFFU)) >> 29) -
+        0xC0000000U;
+    return __builtin_bit_cast(float, (t & 0x7FFFFFFFU) | (h & 0x80000000U));
+}
+
+/// Double value of a positive normal float.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double f64_from_pos_f32(float x) noexcept {
+    const std::uint32_t b = __builtin_bit_cast(std::uint32_t, x);
+    return f64_of_bits((static_cast<std::uint64_t>((b >> 3) + 0x38000000U) << 32) |
+                       static_cast<std::uint64_t>(b << 29));
+}
+
+/// x 2^n for a normal result, with `shift` = n 2^20. Zero, infinity and NaN do not change.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double shift_exponent_f64(double x, std::uint32_t shift) noexcept {
+    const std::uint64_t b = bits_of_f64(x);
+    const std::uint32_t h = static_cast<std::uint32_t>(b >> 32);
+    const std::uint32_t add = (((h + 0x00100000U) & 0x7FE00000U) != 0U) ? shift : 0U;
+    return f64_of_bits((static_cast<std::uint64_t>(h + add) << 32) | static_cast<std::uint32_t>(b));
+}
+
+/// Float32 estimate of 1 / x with an error of about one unit in the last place.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float reciprocal_seed_f32(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_rcpf(x);
+#else
+    return 1.0F / x;
+#endif
+}
+
+/// Float32 estimate of 1 / sqrt(x) with an error of about one unit in the last place.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float rsqrt_seed_f32(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_rsqf(x);
+#else
+    return 1.0F / ::sqrtf(x);
+#endif
+}
+
+/// Float32 logarithm to the base 2 of a normal positive number, for table indices.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float log2_seed_f32(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_logf(x);
+#else
+    return ::log2f(x);
+#endif
+}
+
+/// Correction of a float32 root: (1 - e)^(-1/2) for m = 1 + e with -2^-20 < e < 0.
+///
+/// The series 1 + e / 2 + 3 e^2 / 8 has an error below 2^-61. Its value is in the binade of
+/// 1/2 like m, so the bits come from m: a shift gives e / 2, and an integer addition to the
+/// low word adds the second power in units of 2^-53. The high word is always the same,
+/// because |e| 2^52 is between 2^28 and 2^32.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double root_factor_f64(double m) noexcept {
+    const std::uint32_t half = static_cast<std::uint32_t>(bits_of_f64(m) >> 1);
+    const float a = static_cast<float>(0U - half);  // -e 2^52
+    const float w = ::fmaf(a * (0.375F * 0x1p-51F), a, 0.75F);
+    return f64_of_bits(0x3FEFFFFF00000000ULL | (half + static_cast<std::uint32_t>(w)));
+}
+
+/// Start value of 1 / sqrt(x) in float32, slightly above the exact value.
+///
+/// The hardware estimate has an error of one unit in the last place, and the conversion of x
+/// to float32 increases it by less than half a unit. With two units more, the residual
+/// e = 1 - x y^2 is always negative and above -2^-20.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float rsqrt_start_f32(float x) noexcept {
+    return __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, rsqrt_seed_f32(x)) + 2U);
+}
+
+/// Square root of x, 2^-100 < x < 2^100, and its float32 value.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double sqrt_seeded_f64(double x, float& r32) noexcept {
+    const float x32 = f32_from_pos_f64(x);
+    const float y32 = rsqrt_start_f32(x32);
+    const double y = f64_from_pos_f32(y32);
+    const double g = x * y;
+    r32 = x32 * y32;
+    return g * root_factor_f64(::fma(-g, y, 2.0));
+}
+
+/// Reciprocal square root of x, 2^-100 < x < 2^100.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double rsqrt_seeded_f64(double x) noexcept {
+    const double y = f64_from_pos_f32(rsqrt_start_f32(f32_from_pos_f64(x)));
+    return y * root_factor_f64(::fma(-(x * y), y, 2.0));
+}
+
+/// base + atanh(n / d) (kSign = 1) or base + atan(n / d) (kSign = -1) for |n / d| < 1/127 and
+/// 2^-100 < d < 2^100.
+///
+/// The start value r of the reciprocal is two units above the hardware estimate, so
+/// m = 2 - d r = 1 + e has a residual e between -2^-21 and -2^-24. With q = n r and z = q^2
+/// the series of the exact quotient q / (1 - e) is
+///   q [1 + e + kSign z / 3 + w],  w = e^2 + kSign z e + z^2 (1/5 + e) + kSign z^3 / 7.
+/// The sum w is below 2^-30 and needs 24 bits only. Float32 instructions give it in units of
+/// 2^-53, and an integer addition to the low word of m adds it. The high word of m is always
+/// the same, because |e| 2^53 is between 2^29 and 2^32.
+template <int kSign>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double odd_series_f64(double n, double d, double base) noexcept {
+    constexpr float kS = static_cast<float>(kSign);
+    const float r32 = reciprocal_seed_f32(f32_from_pos_f64(d));
+    const double r = f64_from_pos_f32(__builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, r32) + 2U));
+    const std::uint32_t low = static_cast<std::uint32_t>(bits_of_f64(::fma(-d, r, 2.0)));
+    const double q = n * r;
+    const double z = q * q;
+    const float a = static_cast<float>(0U - low);  // -e 2^53
+    const float z32 = f32_from_f64(z);
+    const float p = ::fmaf(z32, kS / 7.0F, ::fmaf(a, -0x1p-53F, 0.2F));
+    const float w = ::fmaf(a, ::fmaf(a, 0x1p-53F, -kS * z32), (z32 * 0x1p53F) * (z32 * p));
+    const std::uint32_t sum = low + static_cast<std::uint32_t>(static_cast<std::int32_t>(w));
+    return ::fma(q, ::fma(z, kSign / 3.0, f64_of_bits(0x3FEFFFFF00000000ULL | sum)), base);
+}
+
+/// atanh(d / s) for 0 <= d < s. d32 and s32 are the float32 values of d and s.
+///
+/// With c = tanh(j / 64) the addition theorem gives
+/// atanh(d / s) = j / 64 + atanh((d - c s) / (s - c d)). The float32 logarithm selects j,
+/// so the argument of the series is at most 1/127. `ok` becomes false when d / s is above
+/// tanh(4) = 0.9993 (or not a number).
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double atanh_ratio_f64(
+    double d, float d32, double s, float s32, bool& ok) noexcept {
+    const float h = log2_seed_f32(s32 + d32) - log2_seed_f32(s32 - d32);
+    const float jf = ::rintf(h * 22.18070977791825F);  // 32 ln 2
+    ok = ok & (jf < 255.5F);
+    const double c = kTanhTable[static_cast<int>(jf) & 255];
+    // The conversion of j = 0 gives 2^-127, which does not change a result.
+    return odd_series_f64<1>(::fma(-c, s, d), ::fma(-c, d, s), f64_from_pos_f32(jf * 0.015625F));
+}
+
+/// Angle of the vector (x, y) with y >= 0 (also the sign bit), in [0, pi]. The larger magnitude
+/// must be between 2^-60 and 2^60, the smaller one can be zero. With `reflex` the result is
+/// 2 pi minus the angle.
+///
+/// With a <= b the ordered magnitudes and c = j / 64 the nearest table node of a / b,
+/// atan(a / b) = atan(c) + atan((a - c b) / (b + c a)). The argument of the series is at
+/// most 1/127. The table contains the angle of the node in each octant. The sign of the
+/// series changes with every one of the three reflections.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE double angle_f64(double y, double x, bool reflex) noexcept {
+    const double ax = ::fabs(x);
+    const std::uint32_t swap = (y > ax) ? 1U : 0U;
+    const std::uint32_t neg = high_bits_f64(x) >> 31;
+    const std::uint32_t turn = reflex ? 1U : 0U;
+    const double a = (swap != 0U) ? ax : y;
+    const double b = (swap != 0U) ? y : ax;
+    const float jf = ::rintf(f32_from_f64(a) * reciprocal_seed_f32(f32_from_pos_f64(b)) * 64.0F);
+    const std::uint32_t j = static_cast<std::uint32_t>(static_cast<std::int32_t>(jf)) & 127U;
+    const double c = f64_from_pos_f32(jf * 0.015625F);
+    const double num = ::fma(-c, b, a);
+    const std::uint64_t flip = static_cast<std::uint64_t>((swap ^ neg ^ turn) << 31) << 32;
+    const double base = kAngleTable[(swap + 2U * neg + 4U * turn) * 65U + (j < 64U ? j : 64U)];
+    return odd_series_f64<-1>(f64_of_bits(bits_of_f64(num) ^ flip), ::fma(c, a, b), base);
+}
+
+}  // namespace tenuon::ops::detail
