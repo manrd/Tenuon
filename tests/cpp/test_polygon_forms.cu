@@ -1,7 +1,7 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
-// Accuracy tests of the compact polygon forms of the ROCm backend (laplace_polygon_panel.hpp)
-// and of the float64 functions with float32 start values (laplace_gpu_math.hpp), which all
-// Laplace operators use.
+// Accuracy tests of the compact polygon forms of the ROCm backend (laplace_polygon_panel.hpp),
+// of the float64 functions with float32 start values (laplace_gpu_math.hpp), which all Laplace
+// operators use, and of the near field in fixed-point arithmetic (laplace_polygon_fixed.hpp).
 // Every check runs on the host. When a GPU is present, a kernel evaluates the same functions
 // and gets the same checks. The CUDA backend does not use these forms.
 #include <algorithm>
@@ -19,7 +19,9 @@
 
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/stream.hpp"
+#include "tenuon/ops/laplace_fixed_math.hpp"
 #include "tenuon/ops/laplace_polygon.cuh"
+#include "tenuon/ops/laplace_polygon_fixed.hpp"
 #include "tenuon/ops/laplace_polygon_panel.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
@@ -204,6 +206,163 @@ void check_sweep(double root, double quotient, const char* where) {
     TENUON_TEST_CHECK(quotient <= 4.0);
 }
 
+// Fixed-point functions: sqrt(a), atanh(b / a), angle of (b, a 2^-fine), a b 2^-64 without and with
+// signs, conversion from float64 and conversion to float64.
+constexpr int kFixedFunctions = 7;
+
+struct FixedCase {
+    int function;
+    std::uint32_t fine;
+    std::uint64_t a, b;
+};
+
+struct FixedValue {
+    std::uint64_t value;
+    std::uint32_t extra;
+    int ok;
+};
+
+TENUON_HD FixedValue fixed_value(const FixedCase& c) {
+    FixedValue v{0U, 0U, 1};
+    bool ok = true;
+    td::FixedSum sum;
+    switch (c.function) {
+        case 0:
+            v.value = td::sqrt_fixed(c.a);
+            break;
+        case 1:
+            v.value = static_cast<std::uint64_t>(td::half_log_ratio_fixed(c.a, c.b, ok));
+            break;
+        case 2:
+            v.value = td::angle_fixed(c.a, c.fine, static_cast<std::int64_t>(c.b), v.extra);
+            break;
+        case 3:
+            v.value = td::mul_high_fixed(c.a, c.b);
+            break;
+        case 4:
+            sum.add(td::split_fixed(static_cast<std::int64_t>(c.a)), td::split_fixed(static_cast<std::int64_t>(c.b)));
+            v.value = static_cast<std::uint64_t>(sum.value());
+            break;
+        case 5:
+            v.value = static_cast<std::uint64_t>(td::fixed_from_f64(td::f64_of_bits(c.a), 1024U));
+            break;
+        default:
+            v.value = td::bits_of_f64(td::f64_from_signed_fixed(static_cast<std::int64_t>(c.a), -61));
+            break;
+    }
+    v.ok = ok ? 1 : 0;
+    return v;
+}
+
+std::vector<FixedCase> make_fixed_cases() {
+    std::mt19937_64 rng(55U);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::vector<FixedCase> cases;
+    const auto fixed = [](double x) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(x)); };
+    for (int i = 0; i < 20000; ++i) {
+        // Numbers of all sizes, and numbers next to a power of two.
+        const double e = 32.0 + 28.0 * uni(rng);
+        const std::uint64_t power = 1ULL << static_cast<int>(e);
+        cases.push_back({0, 0U, (i % 5) == 0 ? power + (rng() & 3U) : fixed(std::exp2(e)) ^ (rng() & 0xFFFFU), 0U});
+        // Ratios from 1 to 1024 and above.
+        const double s = 0x1p61 * (0.05 + 1.9 * uni(rng));
+        const double q = (i % 3) == 0 ? uni(rng) : ((i % 3) == 1 ? std::exp2(-40.0 * uni(rng)) : 1.0 - 0.06 * uni(rng));
+        cases.push_back({1, 0U, fixed(s), fixed(s * q)});
+        // Angles in all quadrants with y >= 0, small angles and angles near pi / 2.
+        const double r = std::exp2(57.0 + 3.5 * uni(rng));
+        const double angle = (i % 4) == 0   ? std::exp2(-20.0 * uni(rng))
+                             : (i % 4) == 1 ? 1.5707963267948966 + (uni(rng) - 0.5) * std::exp2(-10.0 * uni(rng))
+                                            : 3.1415926 * uni(rng);
+        const double y = r * std::sin(angle);
+        const int fine = static_cast<int>(std::min(30.0 * uni(rng), 60.5 - std::log2(y)));
+        cases.push_back({2, static_cast<std::uint32_t>(std::max(fine, 0)),
+                         fixed(y * std::exp2(std::max(fine, 0))), fixed(r * std::cos(angle))});
+        const std::uint64_t a = rng();
+        const std::uint64_t b = rng();
+        cases.push_back({3, 0U, a >> 1, b >> 1});
+        cases.push_back({4, 0U, fixed(std::ldexp(static_cast<double>(static_cast<std::int64_t>(a)), -2)) | (a & 0xFFU),
+                         fixed(std::ldexp(static_cast<double>(static_cast<std::int64_t>(b)), -2)) | (b & 0xFFU)});
+        const double x = (uni(rng) - 0.5) * std::exp2(-30.0 * uni(rng));
+        cases.push_back({5, 0U, td::bits_of_f64(x), 0U});
+        cases.push_back({6, 0U, a >> (1U + (b & 60U)), 0U});
+        cases.push_back({6, 0U, ~(a >> (1U + (b & 60U))), 0U});
+    }
+    cases.push_back({5, 0U, 0U, 0U});
+    return cases;
+}
+
+/// Check the absolute errors in units of the last bit, which is 2^-61 for the root, the logarithm
+/// and the angle. For the last two functions, the unit contains the error of the last bit of the
+/// arguments, and the limit is 4.4e-17. The conversion to float64 is checked in units of 2^-53 of
+/// the value.
+void check_fixed_functions(
+    const std::vector<FixedCase>& cases, const std::vector<FixedValue>& got, const char* where) {
+    const double limit[kFixedFunctions] = {2.0, 100.0, 100.0, 3.0, 4.0, 1.0, 1.01};
+    // A reference in float64 has 53 significant bits.
+    const long double precision = std::ldexp(1.0L, 1 - std::numeric_limits<long double>::digits);
+    double worst[kFixedFunctions] = {};
+    int valid[kFixedFunctions] = {};
+    int count[kFixedFunctions] = {};
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const FixedCase& c = cases[i];
+        const int f = c.function;
+        ++count[f];
+        const long double a = static_cast<long double>(c.a);
+        const long double b = static_cast<long double>(c.b);
+        const long double sb = static_cast<long double>(static_cast<std::int64_t>(c.b));
+        if (got[i].ok == 0) {
+            TENUON_TEST_CHECK(f == 1 && a + b > 1000.0L * (a - b));
+            continue;
+        }
+        ++valid[f];
+        long double value = static_cast<long double>(got[i].value);
+        long double ref = 0.0L;
+        long double unit = 1.0L;
+        switch (f) {
+            case 0:
+                ref = std::sqrt(a) * 0x1p32L;
+                break;
+            case 1:
+                ref = 0.5L * std::log1p(2.0L * b / (a - b)) * 0x1p61L;
+                unit = 1.0L + 0x1p61L / (a - b);
+                break;
+            case 2: {
+                const long double y = std::ldexp(a, -static_cast<int>(c.fine));
+                const long double scale = std::ldexp(1.0L, static_cast<int>(got[i].extra));
+                TENUON_TEST_CHECK(got[i].extra <= c.fine);
+                ref = std::atan2(y, sb) * 0x1p61L * scale;
+                unit = 1.0L + 0x1p61L / std::sqrt(y * y + sb * sb);
+                break;
+            }
+            case 3:
+                ref = a * b * 0x1p-64L;
+                break;
+            case 4:
+                value = static_cast<long double>(static_cast<std::int64_t>(got[i].value));
+                ref = static_cast<long double>(static_cast<std::int64_t>(c.a)) * sb * 0x1p-64L;
+                break;
+            case 5:
+                value = static_cast<long double>(static_cast<std::int64_t>(got[i].value));
+                ref = static_cast<long double>(td::f64_of_bits(c.a)) * 0x1p61L;
+                break;
+            default:
+                value = static_cast<long double>(td::f64_of_bits(got[i].value));
+                ref = static_cast<long double>(static_cast<std::int64_t>(c.a)) * 0x1p-61L;
+                unit = std::fabs(ref) * 0x1p-53L + 0x1p-61L * (c.a == 0U || c.a == ~0ULL ? 1.0L : 0.0L);
+                break;
+        }
+        unit += 2.0L * precision * std::fabs(ref) * (precision > 0x1p-60L ? 1.0L : 0.0L);
+        worst[f] = std::max(worst[f], static_cast<double>(std::fabs(value - ref) / unit));
+    }
+    std::cout << "  " << where << " fixed-point functions, worst errors in units of the last bit:";
+    for (int f = 0; f < kFixedFunctions; ++f) {
+        std::cout << " " << worst[f];
+        TENUON_TEST_CHECK(worst[f] <= limit[f]);
+        TENUON_TEST_CHECK(valid[f] > (4 * count[f]) / 5);
+    }
+    std::cout << "\n";
+}
+
 /// Planar polygons: convex, non-convex, a triangle, thin, tilted, small and large ones, and
 /// a quadrilateral with a very short edge.
 std::vector<Element> make_elements() {
@@ -288,6 +447,21 @@ TENUON_HD FormResult evaluate_forms(const Element& e, const V3& xp) {
     return r;
 }
 
+/// Potentials of the near field in fixed-point arithmetic. Field 2 means that the caller has to
+/// use the float64 functions.
+TENUON_HD FormResult evaluate_fixed(const Element& e, const V3& xp, double ratio, int spread) {
+    FormResult r{};
+    r.field = 1;
+    if (!td::is_far_panel(e, xp, ratio)) {
+        td::FixedPanel p{};
+        r.field = (td::make_fixed_panel(e, spread, p) &&
+                   td::eval_fixed_panel<td::kPanelDouble | td::kPanelSingle>(p, xp, r.value))
+                      ? 0
+                      : 2;
+    }
+    return r;
+}
+
 double max_abs(const V3& v) {
     return std::max({std::fabs(v.x), std::fabs(v.y), std::fabs(v.z)});
 }
@@ -324,7 +498,59 @@ void check_forms(const Pairs& p, const std::vector<FormResult>& got, const char*
     }
 }
 
+void check_fixed_forms(const Pairs& p, const std::vector<FormResult>& got, double ratio, const char* where) {
+    double worst[2] = {};
+    int fields[3] = {};
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const Element& e = p.elems[static_cast<std::size_t>(p.elem[i])];
+        ++fields[got[i].field];
+        if (got[i].field != 0) {
+            continue;
+        }
+        double phi_d = 0.0;
+        double phi_s = 0.0;
+        tenuon::ops::eval_laplace_polygon_potentials<double>(
+            p.target[i], e, PlaneLimit::MinusNormal, ratio, FarFieldMode::Quadrupole, phi_d, phi_s);
+        worst[0] = std::max(worst[0], std::fabs(got[i].value.phi_d - phi_d));
+        worst[1] = std::max(worst[1], std::fabs(got[i].value.phi_s - phi_s) / e.diameter);
+    }
+    std::cout << "  " << where << " fixed-point near field, ratio " << ratio << ": near " << fields[0] << ", far "
+              << fields[1] << ", float64 " << fields[2] << ", worst differences " << worst[0] << " " << worst[1]
+              << "\n";
+    TENUON_TEST_CHECK(fields[0] > 3 * fields[2]);
+    TENUON_TEST_CHECK(worst[0] <= 5.0e-14);
+    TENUON_TEST_CHECK(worst[1] <= 1.0e-14);
+}
+
+/// Far-field ratios with the scale margins 0, 0, 2 and 4, and one ratio without fixed-point numbers.
+constexpr double kFixedRatios[4] = {1.5, kRatio, 20.0, 96.0};
+
+void check_spread() {
+    const int expected[4] = {0, 0, 2, 4};
+    for (int k = 0; k < 4; ++k) {
+        TENUON_TEST_CHECK(td::fixed_panel_spread(kFixedRatios[k]) == expected[k]);
+    }
+    TENUON_TEST_CHECK(td::fixed_panel_spread(100.0) == -1);
+    TENUON_TEST_CHECK(td::fixed_panel_spread(std::numeric_limits<double>::infinity()) == -1);
+    TENUON_TEST_CHECK(td::fixed_panel_spread(std::numeric_limits<double>::quiet_NaN()) == -1);
+}
+
 #if TENUON_GPU_DEVICE_COMPILATION
+
+__global__ void fixed_function_kernel(int n, const FixedCase* cases, FixedValue* out) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        out[i] = fixed_value(cases[i]);
+    }
+}
+
+__global__ void fixed_form_kernel(
+    int n, const Element* elems, const int* elem, const V3* target, double ratio, int spread, FormResult* out) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        out[i] = evaluate_fixed(elems[elem[i]], target[i], ratio, spread);
+    }
+}
 
 __global__ void function_kernel(int n, const int* function, const double* a, const double* b, double* out, int* ok) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -409,6 +635,26 @@ void test_on_gpu(const Arguments& x, const Pairs& p) {
     result.copy_to_host(host_result.data(), m, stream);
     stream.synchronize();
     check_forms(p, host_result, tenuon::test::gpu_label());
+
+    const std::vector<FixedCase> cases = make_fixed_cases();
+    const auto fixed_cases = upload(cases, stream);
+    tenuon::core::DeviceBuffer<FixedValue> fixed(cases.size(), stream, stream.backend());
+    fixed_function_kernel<<<block_count(cases.size(), 128), 128, 0, stream.native_handle()>>>(
+        static_cast<int>(cases.size()), fixed_cases.data(), fixed.data());
+    TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+    std::vector<FixedValue> host_fixed(cases.size());
+    fixed.copy_to_host(host_fixed.data(), cases.size(), stream);
+    stream.synchronize();
+    check_fixed_functions(cases, host_fixed, tenuon::test::gpu_label());
+    for (const double ratio : kFixedRatios) {
+        fixed_form_kernel<<<block_count(m, 64), 64, 0, stream.native_handle()>>>(
+            static_cast<int>(m), elems.data(), elem.data(), target.data(), ratio, td::fixed_panel_spread(ratio),
+            result.data());
+        TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+        result.copy_to_host(host_result.data(), m, stream);
+        stream.synchronize();
+        check_fixed_forms(p, host_result, ratio, tenuon::test::gpu_label());
+    }
 }
 
 #endif
@@ -440,6 +686,21 @@ int main() {
         result[i] = evaluate_forms(p.elems[static_cast<std::size_t>(p.elem[i])], p.target[i]);
     }
     check_forms(p, result, "host");
+
+    const std::vector<FixedCase> cases = make_fixed_cases();
+    std::vector<FixedValue> fixed(cases.size());
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        fixed[i] = fixed_value(cases[i]);
+    }
+    check_fixed_functions(cases, fixed, "host");
+    check_spread();
+    for (const double ratio : kFixedRatios) {
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            result[i] = evaluate_fixed(p.elems[static_cast<std::size_t>(p.elem[i])], p.target[i], ratio,
+                                       td::fixed_panel_spread(ratio));
+        }
+        check_fixed_forms(p, result, ratio, "host");
+    }
 #if TENUON_GPU_DEVICE_COMPILATION
     if (tenuon::test::has_gpu()) {
         test_on_gpu(x, p);

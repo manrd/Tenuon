@@ -7,14 +7,24 @@
 // kernel first selects the field of every pair of the group in float32 and stores the
 // result in bit masks. Then each thread evaluates its near pairs, its far pairs and the few
 // pairs for the reference functions in separate loops. So the threads of a wave execute the
-// same field most of the time, and all of them do useful work.
+// same field most of the time, and all of them do useful work. On GPUs with slow float64
+// units, a loop in fixed-point arithmetic evaluates the potentials of most near pairs.
 //
 // laplace_polygon.cuh includes this file after the reference functions.
 
 #include "tenuon/ops/laplace_gpu_launch.hpp"
+#include "tenuon/ops/laplace_polygon_fixed.hpp"
 #include "tenuon/ops/laplace_polygon_panel.hpp"
 
 namespace tenuon::ops::detail {
+
+/// True for the devices that use the near field in fixed-point arithmetic. The data-center
+/// GPUs have fast float64 units, so they use the float64 functions.
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+inline constexpr bool kFixedPanels = false;
+#else
+inline constexpr bool kFixedPanels = true;
+#endif
 
 /// Options of the polygon evaluation.
 struct PanelOptions {
@@ -22,7 +32,14 @@ struct PanelOptions {
     double reg_radius;
     PlaneLimit plane_limit;
     FarFieldMode far_mode;
+    int spread = -1;  // Scale margin of the fixed-point near field. The launch functions set it.
 };
+
+/// Options with the scale margin for their far-field ratio.
+[[nodiscard]] inline PanelOptions with_panel_spread(PanelOptions opt) noexcept {
+    opt.spread = fixed_panel_spread(opt.far_field_ratio);
+    return opt;
+}
 
 /// Target in shared memory: float64 coordinates and their float32 values.
 struct PanelTarget {
@@ -80,13 +97,33 @@ __device__ __forceinline__ void sweep_panel(
             bool is_near = field == 0;
             bool is_far = field == 1;
             if ((field == 2) | (wide & is_far)) {
+                // A target with an infinite or undefined coordinate gets the reference function.
                 const bool f = is_far_panel(elem, V3{p.x, p.y, p.z}, opt.far_field_ratio);
-                is_near = !f & (field == 2);
-                rest |= (!f & (field == 1)) ? bit : 0U;
-                is_far = f;
+                const bool number = ::fabsf(p.xf + p.yf + p.zf) <= 0x1.fffffep127F;
+                is_near = !f & (field == 2) & number;
+                is_far = f & number;
+                rest |= (is_near | is_far) ? 0U : bit;
             }
             near |= is_near ? bit : 0U;
             far |= is_far ? bit : 0U;
+        }
+    }
+    if constexpr (kFixedPanels && (kWhat & (kPanelSingleGrad | kPanelDoubleGrad)) == 0) {
+        // The pairs that need the float64 functions stay in `near`.
+        if ((near != 0U) & (opt.spread >= 0)) {
+            FixedPanel panel;
+            std::uint64_t todo = make_fixed_panel(elem, opt.spread, panel) ? near : 0U;
+            while (todo != 0U) {
+                const int t = __ffsll(static_cast<long long>(todo)) - 1;
+                const std::uint64_t bit = todo & (~todo + 1U);
+                todo ^= bit;
+                const PanelTarget& p = targets[t];
+                PanelValues val;
+                if (eval_fixed_panel<kWhat>(panel, V3{p.x, p.y, p.z}, val)) {
+                    store(t, val);
+                    near ^= bit;
+                }
+            }
         }
     }
     if (near != 0U) {
@@ -390,7 +427,8 @@ void launch_panel_matrix(
     const dim3 grid(static_cast<unsigned int>((polys.size + kBlock - 1) / kBlock),
                     static_cast<unsigned int>((targets.size + group - 1) / group));
     laplace_polygon_panel_matrix_kernel<kWhat, OutReal, kBlock, kMaxGroup>
-        <<<grid, kBlock, 0, stream.native_handle()>>>(targets, polys.elems, polys.size, group, opt, out);
+        <<<grid, kBlock, 0, stream.native_handle()>>>(
+            targets, polys.elems, polys.size, group, with_panel_spread(opt), out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
@@ -443,8 +481,8 @@ void launch_panel_sum(
     const int grid = static_cast<int>((targets.size + group - 1) / group);
     laplace_polygon_panel_sum_kernel<kSum, kMatrix, OutReal, kBlock, kMaxGroup>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
-            targets, sets, n_polys, group, opt, density, n_cols, panel_matrix_out(matrix),
-            accumulate, out_sum);
+            targets, sets, n_polys, group, with_panel_spread(opt), density, n_cols,
+            panel_matrix_out(matrix), accumulate, out_sum);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
@@ -461,13 +499,13 @@ inline void launch_panel_eval(
         const int group = panel_block_targets(targets.size, kMaxGroup);
         laplace_polygon_panel_eval_kernel<true, kBlock, kMaxGroup>
             <<<static_cast<int>((targets.size + group - 1) / group), kBlock, 0, stream.native_handle()>>>(
-                targets, polys, group, opt, out);
+                targets, polys, group, with_panel_spread(opt), out);
     } else {
         constexpr int kMaxGroup = 16;
         const int group = panel_block_targets(targets.size, kMaxGroup);
         laplace_polygon_panel_eval_kernel<false, kBlock, kMaxGroup>
             <<<static_cast<int>((targets.size + group - 1) / group), kBlock, 0, stream.native_handle()>>>(
-                targets, polys, group, opt, out);
+                targets, polys, group, with_panel_spread(opt), out);
     }
     TENUON_GPU_CHECK(cudaGetLastError());
 }

@@ -124,6 +124,7 @@ _OPTIONS = [
     {"far_field_ratio": 1.5, "plane_limit": "plus_normal"},
     {"far_field_ratio": float("inf"), "plane_limit": "principal_value"},
     {"far_field_mode": "monopole"},
+    {"far_field_ratio": 20.0},
 ]
 
 
@@ -147,6 +148,26 @@ def test_matrices_match_cpu(dtype, n_t, n_s):
                 assert (g is None) == (r is None)
                 if r is not None:
                     _assert_same(g, r, dtype, f"{want} {options}")
+
+
+def test_undefined_targets_match_cpu():
+    """Targets with an infinite or undefined coordinate give the results of the CPU backend."""
+    torch = _torch_gpu()
+    targets, host, _, dev = _geometry(torch, 72, 65)
+    for k, value in enumerate((np.nan, np.inf, -np.inf)):
+        for axis in range(3):
+            targets[5 * k + axis, axis] = value
+    dev_targets = _device(torch, targets)[0]
+    density = np.random.default_rng(4).normal(size=65)
+    dev_density = _device(torch, density)[0]
+    for options in _OPTIONS:
+        ref = ops.laplace_polygon_matrices(targets, host, **options)
+        got = ops.laplace_polygon_matrices(dev_targets, dev, **options)
+        for name, g, r in zip(("double", "single"), got, ref):
+            _assert_same(g, r, "float64", f"{name} {options}")
+        ref = ops.laplace_polygon_single_matvec(targets, host, density, **options)
+        got = ops.laplace_polygon_single_matvec(dev_targets, dev, dev_density, **options)
+        _assert_same(got, ref, "float64", f"product {options}")
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
