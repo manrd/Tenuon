@@ -20,6 +20,7 @@
 
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/cpu_pool.hpp"
+#include "tenuon/core/kernel_args.hpp"
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/scratch_arena.hpp"
 #include "tenuon/core/stream.hpp"
@@ -588,7 +589,7 @@ template <typename Real>
 TENUON_HD void eval_masked_forward_row(
     tenuon::core::Index i,
     const MaskedTargetView<Real>& targets,
-    const MaskedPolylineView<Real>& sources,
+    const MaskedPolylineView<Real>& source_args,
     bool matrix_mode,
     tenuon::core::Index n_cols,
     Real* TENUON_RESTRICT out_row) noexcept {
@@ -599,13 +600,13 @@ TENUON_HD void eval_masked_forward_row(
     const auto p = targets.load_pos(i);
     const auto x_vec = targets.load_vec(i);
     const bool use_cross = targets.use_cross_group && targets.has_group() &&
-                           sources.has_group() && targets.target_rc2 != nullptr;
+                           source_args.has_group() && targets.target_rc2 != nullptr;
     const std::int64_t tg = use_cross ? targets.load_group(i) : 0;
     const Real tg_rc2 = use_cross ? targets.target_rc2[i] : Real(0);
     const std::int64_t own = targets.load_id(i);
     const std::int64_t edge = targets.load_edge(i);
-    const bool has_nodes = sources.has_nodes();
-    const bool has_chain = sources.has_chain();
+    const bool has_nodes = source_args.has_nodes();
+    const bool has_chain = source_args.has_chain();
 
     if (matrix_mode) {
         for (tenuon::core::Index c = 0; c < n_cols; ++c) {
@@ -615,8 +616,10 @@ TENUON_HD void eval_masked_forward_row(
     auto v_acc = Vec3<Real>::zero();
     auto next_side = Vec3<Real>::zero();
 
-    const tenuon::core::Index ns = sources.size;
+    const tenuon::core::Index ns = source_args.size;
     for (tenuon::core::Index step = 0; step < ns; ++step) {
+        // The view holds more pointers than the scalar registers of a HIP kernel can keep.
+        const MaskedPolylineView<Real>& sources = tenuon::core::reload_kernel_argument(source_args);
         const tenuon::core::Index j = has_chain ? (ns - 1 - step) : step;
         const Real rc2 = sources.src_rc2[j] +
                          ((use_cross && tg != sources.load_group(j)) ? tg_rc2 : Real(0));
@@ -1408,7 +1411,7 @@ template <typename Real>
 template <typename Real>
 TENUON_HD TENUON_FORCEINLINE void vjp_pair(
     const VjpTargetCtx<Real>& t,
-    const MaskedPolylineView<Real>& s,
+    const MaskedPolylineView<Real>& source_args,
     tenuon::core::Index j,
     Real floor,
     tenuon::core::Vec3<Real>& gP,
@@ -1417,6 +1420,8 @@ TENUON_HD TENUON_FORCEINLINE void vjp_pair(
     VjpSrcGradRef<Real> g) noexcept {
     using tenuon::core::dot;
     using V3 = tenuon::core::Vec3<Real>;
+    // The view holds more pointers than the scalar registers of a HIP kernel can keep.
+    const MaskedPolylineView<Real>& s = tenuon::core::reload_kernel_argument(source_args);
     const bool has_chain = s.has_chain();
     const bool other = t.use_cross && (t.tg != s.load_group(j));
     const Real rc2 = s.src_rc2[j] + (other ? t.tg_rc2 : Real(0));
@@ -1527,22 +1532,28 @@ TENUON_HD TENUON_FORCEINLINE void vjp_pair(
 
 namespace detail {
 
+/// Arguments of the masked forward kernel (see kernel_args.hpp).
 template <typename Real>
-__global__ void biot_savart_masked_forward_kernel(
-    MaskedTargetView<Real> targets,
-    MaskedPolylineView<Real> sources,
-    tenuon::core::Index n_cols,
-    bool matrix_mode,
-    Real* TENUON_RESTRICT out_row_base) {
+struct MaskedForwardArgs {
+    MaskedTargetView<Real> targets;
+    MaskedPolylineView<Real> sources;
+    tenuon::core::Index n_cols;
+    bool matrix_mode;
+    Real* out_row_base;
+};
+
+template <typename Real>
+__global__ void biot_savart_masked_forward_kernel(MaskedForwardArgs<Real> by_value) {
+    const MaskedForwardArgs<Real>& args = tenuon::core::kernel_argument_block(by_value);
     const tenuon::core::Index i =
         static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= targets.size) {
+    if (i >= args.targets.size) {
         return;
     }
-    const std::size_t row_stride = matrix_mode ? static_cast<std::size_t>(n_cols) : 3U;
+    const std::size_t row_stride = args.matrix_mode ? static_cast<std::size_t>(args.n_cols) : 3U;
     eval_masked_forward_row<Real>(
-        i, targets, sources, matrix_mode, n_cols,
-        out_row_base + static_cast<std::size_t>(i) * row_stride);
+        i, args.targets, args.sources, args.matrix_mode, args.n_cols,
+        args.out_row_base + static_cast<std::size_t>(i) * row_stride);
 }
 
 template <typename Real>
@@ -1745,21 +1756,30 @@ __device__ __forceinline__ void vjp_block_sum(Real (&v)[NV], Real (*sh)[NV]) {
     __syncthreads();
 }
 
+/// Arguments of the tiled VJP kernel (see kernel_args.hpp).
+template <typename Real>
+struct TiledVjpArgs {
+    MaskedTargetView<Real> targets;
+    MaskedPolylineView<Real> sources;
+    const Real* adj_matrix;
+    tenuon::core::Index n_cols;
+    bool has_adj_matrix;
+    tenuon::core::Index slice;
+    Real* tgt_part;
+    Real* src_part;
+};
+
 /// Single-pass tiled VJP: block (sx, ty) evaluates every pair of source tile sx
 /// (one source per thread) and target slice ty (targets in ascending order).
 /// Source gradients accumulate per thread in shared memory and go to
 /// src_part[ty][j]; target gradients are block-summed per target and go to
 /// tgt_part[sx][i]. Each partial slot is written by exactly one block.
 template <typename Real, int BLOCK>
-__global__ void __launch_bounds__(BLOCK, 1) vjp_tiled_kernel(
-    MaskedTargetView<Real> targets,
-    MaskedPolylineView<Real> sources,
-    const Real* TENUON_RESTRICT adj_matrix,
-    tenuon::core::Index n_cols,
-    bool has_adj_matrix,
-    tenuon::core::Index slice,
-    Real* TENUON_RESTRICT tgt_part,
-    Real* TENUON_RESTRICT src_part) {
+__global__ void __launch_bounds__(BLOCK, 1) vjp_tiled_kernel(TiledVjpArgs<Real> by_value) {
+    const TiledVjpArgs<Real>& args = tenuon::core::kernel_argument_block(by_value);
+    const MaskedTargetView<Real>& targets = args.targets;
+    const MaskedPolylineView<Real>& sources = args.sources;
+    const tenuon::core::Index slice = args.slice;
     constexpr int kSlots = 29;
     __shared__ Real sh_acc[BLOCK][kSlots];
     __shared__ Real sh_red[BLOCK / 32][7];
@@ -1777,7 +1797,8 @@ __global__ void __launch_bounds__(BLOCK, 1) vjp_tiled_kernel(
     const tenuon::core::Index i1 = (i0 + slice < nt) ? (i0 + slice) : nt;
     const Real floor = vjp_floor<Real>();
     for (tenuon::core::Index i = i0; i < i1; ++i) {
-        const auto t = make_vjp_target_ctx(i, targets, sources, adj_matrix, n_cols, has_adj_matrix);
+        const auto t = make_vjp_target_ctx(
+            i, targets, sources, args.adj_matrix, args.n_cols, args.has_adj_matrix);
         auto gP = tenuon::core::Vec3<Real>::zero();
         auto gX = tenuon::core::Vec3<Real>::zero();
         Real gtg = Real(0);
@@ -1787,7 +1808,7 @@ __global__ void __launch_bounds__(BLOCK, 1) vjp_tiled_kernel(
         Real v[7] = {gP.x, gP.y, gP.z, gX.x, gX.y, gX.z, gtg};
         vjp_block_sum<Real, BLOCK, 7>(v, sh_red);
         if (threadIdx.x == 0) {
-            Real* dst = tgt_part + (static_cast<std::size_t>(sx) * static_cast<std::size_t>(nt) +
+            Real* dst = args.tgt_part + (static_cast<std::size_t>(sx) * static_cast<std::size_t>(nt) +
                                     static_cast<std::size_t>(i)) * 7U;
             TENUON_UNROLL
             for (int q = 0; q < 7; ++q) {
@@ -1796,7 +1817,7 @@ __global__ void __launch_bounds__(BLOCK, 1) vjp_tiled_kernel(
         }
     }
     if (valid_j) {
-        Real* dst = src_part + (static_cast<std::size_t>(ty) * static_cast<std::size_t>(ns) +
+        Real* dst = args.src_part + (static_cast<std::size_t>(ty) * static_cast<std::size_t>(ns) +
                                 static_cast<std::size_t>(j)) * kSlots;
         for (int q = 0; q < kSlots; ++q) {
             dst[q] = acc[q];
@@ -2311,7 +2332,7 @@ void biot_savart_open_polyline_masked_forward_cuda(
     constexpr int kBlock = 128;
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     detail::biot_savart_masked_forward_kernel<Real><<<grid, kBlock, 0, cs>>>(
-        targets, sources, n_cols, matrix_mode, matrix_mode ? out_matrix : out_eval);
+        detail::MaskedForwardArgs<Real>{targets, sources, n_cols, matrix_mode, matrix_mode ? out_matrix : out_eval});
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
@@ -2347,8 +2368,8 @@ void biot_savart_open_polyline_vjp_cuda(
     auto src_part = arena.allocate<Real>(static_cast<std::size_t>(n_slices) * static_cast<std::size_t>(ns) * 29U, stream);
     const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(n_slices));
     detail::vjp_tiled_kernel<Real, kBlock><<<grid, kBlock, 0, cs>>>(
-        targets, sources, adj_matrix, n_cols, has_adj_matrix, static_cast<tenuon::core::Index>(slice),
-        tgt_part.data(), src_part.data());
+        detail::TiledVjpArgs<Real>{targets, sources, adj_matrix, n_cols, has_adj_matrix,
+                                   static_cast<tenuon::core::Index>(slice), tgt_part.data(), src_part.data()});
     TENUON_GPU_CHECK(cudaGetLastError());
     detail::vjp_target_finish_kernel<Real><<<static_cast<int>((nt + 127) / 128), 128, 0, cs>>>(
         nt, static_cast<tenuon::core::Index>(n_tiles), tgt_part.data(), out.g_targets, out.g_vec, out.g_target_rc2);
