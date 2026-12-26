@@ -1,7 +1,7 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 cmake_minimum_required(VERSION 3.22)
 
-project(tenuon VERSION 0.7.0 LANGUAGES CXX)
+project(tenuon VERSION 0.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -322,6 +322,40 @@ if(TENUON_BUILD_PYTHON)
         src/python/bind_ops.cpp
         src/python/bind_laplace.cpp
     )
+    find_program(TENUON_GIT_EXECUTABLE git)
+    set(TENUON_GIT_COMMIT_STR "unknown")
+    if(TENUON_GIT_EXECUTABLE)
+        execute_process(
+            COMMAND "${TENUON_GIT_EXECUTABLE}" rev-parse --short HEAD
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RESULT_VARIABLE TENUON_GIT_RESULT
+            OUTPUT_VARIABLE TENUON_GIT_OUTPUT
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(TENUON_GIT_RESULT EQUAL 0 AND NOT TENUON_GIT_OUTPUT STREQUAL "")
+            set(TENUON_GIT_COMMIT_STR "${TENUON_GIT_OUTPUT}")
+        endif()
+    endif()
+    set(TENUON_CUDA_ARCH_STR "")
+    if(TENUON_CUDA_ACTIVE AND DEFINED CMAKE_CUDA_ARCHITECTURES)
+        string(JOIN ";" TENUON_CUDA_ARCH_STR ${CMAKE_CUDA_ARCHITECTURES})
+    endif()
+    set(TENUON_ROCM_ARCH_STR "")
+    if(TENUON_ROCM_ACTIVE AND DEFINED CMAKE_HIP_ARCHITECTURES)
+        string(JOIN ";" TENUON_ROCM_ARCH_STR ${CMAKE_HIP_ARCHITECTURES})
+    endif()
+    if(TENUON_INTERACT_FAST_MATH)
+        set(TENUON_FAST_MATH_INT 1)
+    else()
+        set(TENUON_FAST_MATH_INT 0)
+    endif()
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tenuon_build_info.hpp.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/tenuon_build_info.hpp"
+        @ONLY
+    )
+    target_include_directories(_tenuon PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(_tenuon PRIVATE tenuon_ops)
     tenuon_apply_cxx_flags(_tenuon)
 

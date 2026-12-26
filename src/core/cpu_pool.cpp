@@ -90,6 +90,30 @@ int compute_default_threads() noexcept {
     return std::max(1, static_cast<int>(hw > 0U ? hw : 1U));
 }
 
+bool parse_force_parallel_env() noexcept {
+    bool enabled = false;
+#ifdef _MSC_VER
+    char* buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, "TENUON_FORCE_PARALLEL") == 0 && buf != nullptr) {
+        enabled = (buf[0] == '1' && buf[1] == '\0');
+        std::free(buf);
+    }
+#else
+    if (const char* env = std::getenv("TENUON_FORCE_PARALLEL")) {
+        enabled = (env[0] == '1' && env[1] == '\0');
+    }
+#endif
+    return enabled;
+}
+
+std::atomic<int> g_default_threads_override{0};
+
+std::atomic<bool>& force_parallel_flag() noexcept {
+    static std::atomic<bool> flag{parse_force_parallel_env()};
+    return flag;
+}
+
 thread_local bool g_in_worker = false;
 
 constexpr int kCallerSpinIters = 64;
@@ -304,8 +328,33 @@ CpuPool& get_pool() noexcept {
 }  // namespace
 
 int default_cpu_threads() noexcept {
+    const int override_val = g_default_threads_override.load(std::memory_order_relaxed);
+    if (override_val > 0) {
+        return override_val;
+    }
     static const int kDefault = compute_default_threads();
     return kDefault;
+}
+
+int get_default_cpu_threads() noexcept {
+    return default_cpu_threads();
+}
+
+void set_default_cpu_threads(int n) noexcept {
+    const int clamped = (n > 0) ? std::min(n, 1024) : 0;
+    g_default_threads_override.store(clamped, std::memory_order_relaxed);
+}
+
+int get_default_cpu_threads_override() noexcept {
+    return g_default_threads_override.load(std::memory_order_relaxed);
+}
+
+void set_force_parallel(bool enable) noexcept {
+    force_parallel_flag().store(enable, std::memory_order_relaxed);
+}
+
+bool get_force_parallel() noexcept {
+    return force_parallel_flag().load(std::memory_order_relaxed);
 }
 
 void parallel_for_chunks(

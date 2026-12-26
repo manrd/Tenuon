@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
+import hashlib
 import importlib.util
 import os
 import re
@@ -83,29 +85,137 @@ except ImportError as exc:
 from tenuon._tenuon import (  # noqa: E402
     DeviceBuffer,
     Stream,
+    _build_metadata,
+    _get_num_threads_override,
     available_backends,
     cpu_has_avx2,
     cpu_has_avx512,
     cuda_compiled,
     cusolver_compiled,
+    get_force_parallel,
+    get_num_threads,
     rocm_compiled,
     rocsolver_compiled,
+    set_force_parallel,
+    set_num_threads,
 )
 
 atexit.register(_tenuon._shutdown_cpu_pool)
 
-__version__ = "0.7.0"
+__version__ = "0.8.0.dev0"
+
+
+def build_info() -> dict[str, object]:
+    """Return compiled build metadata and a deterministic build identifier."""
+    meta = _build_metadata()
+    backends = sorted(available_backends())
+    git_commit = str(meta["git_commit"])
+    cuda_arches = str(meta["cuda_architectures"])
+    rocm_arches = str(meta["rocm_architectures"])
+    build_type = str(meta["build_type"])
+    fast_math = bool(meta["fast_math"])
+    payload = "|".join(
+        [
+            __version__,
+            git_commit,
+            ",".join(backends),
+            cuda_arches,
+            rocm_arches,
+            "fast" if fast_math else "strict",
+        ]
+    )
+    build_id = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return {
+        "version": __version__,
+        "build_id": build_id,
+        "git_commit": git_commit,
+        "backends": backends,
+        "cuda_architectures": cuda_arches,
+        "rocm_architectures": rocm_arches,
+        "build_type": build_type,
+        "fast_math": fast_math,
+    }
+
+
+def capabilities() -> dict[str, object]:
+    """Return runtime capabilities, compiled features, and public operators."""
+    info = build_info()
+    public_ops = sorted(
+        name
+        for name in ops.__all__
+        if not name.startswith("_") and callable(getattr(ops, name, None))
+    )
+    into_ops = sorted(
+        name
+        for name in ops.__all__
+        if not name.startswith("_") and name.endswith("_into")
+    )
+    return {
+        "version": info["version"],
+        "build_id": info["build_id"],
+        "git_commit": info["git_commit"],
+        "backends": info["backends"],
+        "cuda_compiled": bool(cuda_compiled()),
+        "cusolver_compiled": bool(cusolver_compiled()),
+        "rocm_compiled": bool(rocm_compiled()),
+        "rocsolver_compiled": bool(rocsolver_compiled()),
+        "cuda_architectures": info["cuda_architectures"],
+        "rocm_architectures": info["rocm_architectures"],
+        "fast_math": info["fast_math"],
+        "build_type": info["build_type"],
+        "cpu_isa": {
+            "avx2": bool(cpu_has_avx2()),
+            "avx512": bool(cpu_has_avx512()),
+        },
+        "operators": public_ops,
+        "into_operators": into_ops,
+    }
+
+
+@contextlib.contextmanager
+def num_threads(n: int):
+    """Temporarily override the default CPU worker thread count.
+
+    Passing ``n <= 0`` selects automatic detection inside the context block.
+    The previous override setting is restored on exit.
+    """
+    prev = _get_num_threads_override()
+    set_num_threads(int(n))
+    try:
+        yield
+    finally:
+        set_num_threads(prev)
+
+
+@contextlib.contextmanager
+def force_parallel(enable: bool = True):
+    """Temporarily enable or disable forced parallel CPU execution."""
+    prev = get_force_parallel()
+    set_force_parallel(bool(enable))
+    try:
+        yield
+    finally:
+        set_force_parallel(prev)
+
 
 __all__ = [
     "__version__",
     "DeviceBuffer",
     "Stream",
     "available_backends",
+    "build_info",
+    "capabilities",
     "cpu_has_avx2",
     "cpu_has_avx512",
     "cuda_compiled",
     "cusolver_compiled",
+    "force_parallel",
+    "get_force_parallel",
+    "get_num_threads",
+    "num_threads",
     "rocm_compiled",
     "rocsolver_compiled",
+    "set_force_parallel",
+    "set_num_threads",
     "ops",
 ]

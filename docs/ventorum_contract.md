@@ -120,6 +120,25 @@ All signs in the consumer match the following exact conventions:
 - **Planar 3D Laplace precision:** Tenuon enforces FP64 geometry and near-field assembly arithmetic. Matrix assembly accepts `out_dtype="float32"` to cast the assembled FP64 values directly to FP32 output arrays without extra copies.
 - **IEEE-754 arithmetic and FMA contraction:** Strict IEEE-754 arithmetic is the default (`TENUON_INTERACT_FAST_MATH=OFF`). CUDA compilation retains NVCC default IEEE-754 fused multiply-add contraction (`--fmad=true`, which is IEEE-754 compliant single-rounding FMA). Documented CPU-to-CUDA cross-backend parity tolerances are `< 1e-12` relative (`< 1e-13` absolute) in FP64 and `< 1e-5` relative in FP32.
 
+### Forward-Operator CPU Thread-Count Determinism
+- Forward CPU operators parallelize over independent target chunks (or rows) and accumulate each target's source reduction in fixed source index order.
+- Outputs are bitwise invariant across CPU thread counts (for example `num_threads=1` versus `num_threads=4`, and with `tenuon.force_parallel(True)` on small inputs).
+- Changing thread counts must not alter rounding order for a fixed compiled ISA path.
+- Runtime thread-count overrides (`tenuon.set_num_threads(n)` and `with tenuon.num_threads(n):`) adjust the default worker team size when callers pass `num_threads=0` or `num_threads=None`. Passing `n <= 0` restores automatic detection.
+- `tenuon.set_force_parallel(enable)` and `with tenuon.force_parallel(enable):` override small-input serial thresholds in `should_run_parallel` and 2D segment CPU dispatch so tests can exercise parallel paths on small inputs.
+
+### Contiguous Layouts and Dtype Contracts
+- Native kernels reject non-contiguous arrays rather than silently allocating hidden copies.
+- Callers must supply C-contiguous inputs and outputs for 1D arrays, `(N, 3)` vector arrays, `(N, 2)` 2D point arrays, `(M, 4, 3)` corner arrays, and row-major matrices.
+- Dense 2D matrix outputs default to C-contiguous (`RowMajor`). Column-major (`ColMajor`, F-contiguous) matrices are accepted where documented (such as `layout="col_major"` and `DenseLU`, which requires F-contiguous `ColMajor` matrices and RHS buffers on GPU).
+- Planar 3D Laplace geometry and assembly require `float64` corners (`(M, 4, 3)`). Assembly functions accept `out_dtype="float32"` to cast assembled `float64` values directly into `float32` output buffers without intermediate copies.
+- Public `*_into` functions (`biot_savart_2d_proj_into`, `laplace_2d_segment_velocity_eval_into`, `block3_schur_rhs_reduce_into`, `laplace_line_singularity_eval_into`) perform zero extra array allocations. For `block3_schur_rhs_reduce_into`, `order`, `parents`, and `pivots` must be contiguous `int64` arrays and `bad` must be a contiguous `bool` array.
+
+### `Polygon3DGeom` Immutability Contract
+- `precompute_polygons_3d` returns an immutable `Polygon3DGeom` snapshot stored in its own `DeviceBuffer` on the target backend.
+- The handle retains no pointer or view into the caller's corner array.
+- Modifying the source corner array in place after calling `precompute_polygons_3d` does not change an existing `Polygon3DGeom` handle. Callers must call `precompute_polygons_3d` again to reflect updated vertex coordinates.
+
 ---
 
 ## 4. Dense Linear Solve Requirements

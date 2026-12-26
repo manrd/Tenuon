@@ -96,6 +96,7 @@ __all__ = [
     "axpby",
     "axpbypcz",
     "biot_savart_2d_proj",
+    "biot_savart_2d_proj_into",
     "biot_savart_2d_proj_vjp",
     "biot_savart_closed_loop_eval",
     "biot_savart_closed_loop_matrix",
@@ -114,13 +115,16 @@ __all__ = [
     "block3_schur_recover",
     "block3_schur_reduce",
     "block3_schur_rhs_reduce",
+    "block3_schur_rhs_reduce_into",
     "fused_update_vec3",
     "laplace_2d_segment_stream_const",
     "laplace_2d_segment_stream_linear",
     "laplace_2d_segment_velocity_const",
     "laplace_2d_segment_velocity_eval",
+    "laplace_2d_segment_velocity_eval_into",
     "laplace_2d_segment_velocity_linear",
     "laplace_line_singularity_eval",
+    "laplace_line_singularity_eval_into",
     "laplace_polygon_double_sets",
     "laplace_polygon_eval",
     "laplace_polygon_matrices",
@@ -260,6 +264,80 @@ def _polyline_source_count(vertices) -> int:
             raise ValueError("vertices sequence must contain at least 2 (N_s, 3) arrays.")
         return int(vertices[0].shape[0])
     return int(vertices.shape[0])
+
+
+def biot_savart_2d_proj_into(
+    targets,
+    normals,
+    sources,
+    strength,
+    axis,
+    rc2_arr=None,
+    rc2_scalar: float = 0.0,
+    src_group=None,
+    target_group=None,
+    target_rc2=None,
+    use_cross_group: bool = False,
+    *,
+    out,
+    stream=None,
+    num_threads: int = 0,
+):
+    """Write normal-projected 2D regularized Biot-Savart sums into *out*.
+
+    Allocates no arrays and forwards directly to the compiled kernel.
+    Because ``out`` is required and follows optional parameters in the native
+    signature, ``out``, ``stream``, and ``num_threads`` are keyword-only.
+
+    Parameters
+    ----------
+    targets, normals : array_like
+        Target coordinates and projection vectors, shape ``(N_t, 3)``.
+    sources : array_like
+        Line-source coordinates, shape ``(N_s, 3)``.
+    strength : array_like
+        Source strengths, shape ``(N_s,)``.
+    axis : sequence of 3 floats
+        Shared line-source direction vector.
+    rc2_arr : array_like or None, optional
+        Optional per-source squared smoothing core radius, shape ``(N_s,)``.
+    rc2_scalar : float, default=0.0
+        Scalar squared smoothing core radius used when *rc2_arr* is None.
+    src_group, target_group : array_like or None, optional
+        Optional contiguous ``int32`` or ``int64`` group ID arrays.
+    target_rc2 : array_like or None, optional
+        Optional per-target squared core radius added for cross-group pairs.
+    use_cross_group : bool, default=False
+        When True, add *target_rc2[i]* when ``target_group[i] != src_group[j]``.
+    out : array_like
+        Preallocated C-contiguous output vector of shape ``(N_t,)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int, default=0
+        CPU worker thread count (0 uses the active default pool setting).
+
+    Returns
+    -------
+    array_like
+        The same *out* buffer passed by the caller.
+    """
+    _tenuon.biot_savart_2d_proj_into(
+        targets,
+        normals,
+        sources,
+        strength,
+        (float(axis[0]), float(axis[1]), float(axis[2])),
+        rc2_arr,
+        float(rc2_scalar),
+        src_group,
+        target_group,
+        target_rc2,
+        bool(use_cross_group),
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
 
 
 def biot_savart_2d_proj(
@@ -2568,6 +2646,72 @@ def laplace_2d_segment_velocity_const(
     return o
 
 
+def laplace_2d_segment_velocity_eval_into(
+    targets,
+    seg_start,
+    seg_end,
+    strength_1=None,
+    strength_2=None,
+    const_strength=None,
+    mirror_y_linear_sign: float = 0.0,
+    mirror_y_const_sign: float = 0.0,
+    clean_eta_tol: float = 1.0e-12,
+    *,
+    out,
+    stream=None,
+    num_threads: int = 0,
+):
+    """Write matrix-free 2D segment velocity sums into *out*.
+
+    Allocates no arrays and forwards directly to the compiled kernel.
+    Because ``out`` is required and follows optional parameters in the native
+    signature, ``out``, ``stream``, and ``num_threads`` are keyword-only.
+
+    Parameters
+    ----------
+    targets : array_like
+        Target coordinates, shape ``(N_t, 2)``, C-contiguous.
+    seg_start, seg_end : array_like
+        Segment start and end coordinates, shape ``(N_s, 2)``, C-contiguous.
+    strength_1, strength_2 : array_like or None, optional
+        Linear sheet start and end strengths, shape ``(N_s,)``.
+    const_strength : array_like or None, optional
+        Constant sheet strengths, shape ``(N_s,)``.
+    mirror_y_linear_sign : float, default=0.0
+        Mirror multiplier across ``y = 0`` for the linear term.
+    mirror_y_const_sign : float, default=0.0
+        Mirror multiplier across ``y = 0`` for the constant term.
+    clean_eta_tol : float, default=1e-12
+        Relative normal-distance tolerance below which ``eta`` snaps to ``+0``.
+    out : array_like
+        Preallocated C-contiguous output array of shape ``(N_t, 2)``.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int, default=0
+        CPU worker thread count (0 uses the active default pool setting).
+
+    Returns
+    -------
+    array_like
+        The same *out* buffer passed by the caller.
+    """
+    _tenuon.laplace_2d_segment_velocity_eval_into(
+        targets,
+        seg_start,
+        seg_end,
+        strength_1,
+        strength_2,
+        const_strength,
+        float(mirror_y_linear_sign),
+        float(mirror_y_const_sign),
+        float(clean_eta_tol),
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
+
+
 def laplace_2d_segment_velocity_eval(
     targets,
     seg_start,
@@ -2691,6 +2835,71 @@ def block3_schur_reduce(
         _coerce_num_threads(num_threads),
     )
     return a, b, bad, pivots, scale
+
+
+def block3_schur_rhs_reduce_into(
+    jac,
+    rhs,
+    order,
+    parents,
+    b0,
+    bad,
+    pivots,
+    scale,
+    b,
+    stream=None,
+    num_threads: int = 0,
+):
+    """Apply saved 3-DOF block-DAG Schur RHS elimination directly into *b*.
+
+    Allocates no arrays and forwards directly to the compiled kernel.
+    Integer index inputs (*order*, *parents*, *pivots*) must be contiguous
+    ``int64`` arrays, and *bad* must be a contiguous ``bool`` array.
+
+    Parameters
+    ----------
+    jac : array_like
+        System matrices, shape ``(B, 3N, 3N)``, C-contiguous.
+    rhs : array_like
+        New right-hand sides, shape ``(B, 3N)``, C-contiguous.
+    order : array_like
+        Topological elimination order, shape ``(B, N)``, contiguous ``int64``.
+    parents : array_like
+        Parent indices per node, shape ``(B, N, 2)``, contiguous ``int64``.
+    b0 : array_like
+        Right-hand sides from factorization, shape ``(3, B, N)``, C-contiguous.
+    bad : array_like
+        Singularity flags, shape ``(B,)``, contiguous ``bool``.
+    pivots : array_like
+        Saved pivot row indices, shape ``(B, N, 2)``, contiguous ``int64``.
+    scale : array_like
+        Saved elimination factors, shape ``(B, N, 2, 3)``, C-contiguous.
+    b : array_like
+        Preallocated output buffer, shape ``(3, B, N)``, C-contiguous.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int, default=0
+        CPU worker thread count (0 uses the active default pool setting).
+
+    Returns
+    -------
+    array_like
+        The same *b* buffer passed by the caller.
+    """
+    _tenuon.block3_schur_rhs_reduce_into(
+        jac,
+        rhs,
+        order,
+        parents,
+        b0,
+        bad,
+        pivots,
+        scale,
+        b,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return b
 
 
 def block3_schur_rhs_reduce(
@@ -2894,6 +3103,53 @@ def linear_residual_check(
         _coerce_num_threads(num_threads),
     )
     return o
+
+
+def laplace_line_singularity_eval_into(
+    targets,
+    sources,
+    monopole,
+    dipole,
+    out,
+    stream=None,
+    num_threads: int = 0,
+):
+    """Write 3D point monopole and dipole Laplace vector sums into *out*.
+
+    Allocates no arrays and forwards directly to the compiled kernel.
+
+    Parameters
+    ----------
+    targets : array_like
+        Evaluation point coordinates, shape ``(N_t, 3)``, C-contiguous.
+    sources : array_like
+        Singularity coordinates, shape ``(N_s, 3)``, C-contiguous.
+    monopole : array_like
+        Scalar monopole strengths, shape ``(N_s,)``, C-contiguous.
+    dipole : array_like
+        Vector dipole strengths, shape ``(N_s, 3)``, C-contiguous.
+    out : array_like
+        Preallocated output array, shape ``(N_t, 3)``, C-contiguous.
+    stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
+        Explicit execution stream.
+    num_threads : int, default=0
+        CPU worker thread count (0 uses the active default pool setting).
+
+    Returns
+    -------
+    array_like
+        The same *out* buffer passed by the caller.
+    """
+    _tenuon.laplace_line_singularity_eval_into(
+        targets,
+        sources,
+        monopole,
+        dipole,
+        out,
+        _coerce_stream(stream),
+        _coerce_num_threads(num_threads),
+    )
+    return out
 
 
 def laplace_line_singularity_eval(

@@ -18,6 +18,11 @@ inline int query_omp_max_threads() noexcept {
     return tenuon::core::default_cpu_threads();
 }
 
+/// Return thread count used only for tile-size calculation.
+inline int effective_tile_threads(int num_threads) noexcept {
+    return (num_threads > 0) ? num_threads : query_omp_max_threads();
+}
+
 /// Decide whether a loop should run in parallel.
 inline bool should_run_parallel(
     int num_threads,
@@ -26,15 +31,13 @@ inline bool should_run_parallel(
     if (num_threads == 1) {
         return false;
     }
+    if (tenuon::core::get_force_parallel() && effective_tile_threads(num_threads) > 1) {
+        return true;
+    }
     if (num_threads > 1) {
         return true;
     }
     return (query_omp_max_threads() > 1) && (total_pairs >= min_serial_pairs);
-}
-
-/// Return thread count used only for tile-size calculation.
-inline int effective_tile_threads(int num_threads) noexcept {
-    return (num_threads > 0) ? num_threads : query_omp_max_threads();
 }
 
 /// Execute tile indices [0, n_tiles) either serially or through tenuon::core::CpuPool.

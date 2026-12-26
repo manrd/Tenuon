@@ -404,7 +404,7 @@ void laplace_2d_segment_stream_linear_cpu_avx512(
     const bool has_mirror = (mirror_y_sign != 0.0);
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
     const __m512d tol = _mm512_set1_pd(clean_eta_tol);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -478,7 +478,7 @@ void laplace_2d_segment_stream_const_cpu_avx512(
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
     const __m512d tol = _mm512_set1_pd(clean_eta_tol);
     const __m512d zero = _mm512_setzero_pd();
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -541,7 +541,7 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
     const __m512d tol = _mm512_set1_pd(clean_eta_tol);
     const __m512d zero = _mm512_setzero_pd();
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -620,7 +620,7 @@ void laplace_2d_segment_velocity_const_cpu_avx512(
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
     const __m512d tol = _mm512_set1_pd(clean_eta_tol);
     const __m512d zero = _mm512_setzero_pd();
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -707,7 +707,7 @@ void laplace_2d_segment_velocity_eval_cpu_avx512(
     const __m512d zero = _mm512_setzero_pd();
 
     const Segment2DSoA& s = precompute_segments_2d_vel_soa(seg_start, seg_end, n_s);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,

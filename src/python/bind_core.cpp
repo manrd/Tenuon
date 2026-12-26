@@ -20,6 +20,7 @@
 #include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/stream.hpp"
+#include "tenuon_build_info.hpp"
 
 namespace nb = nanobind;
 
@@ -380,6 +381,29 @@ void bind_core(nb::module_& m) {
             reinterpret_cast<std::uintptr_t>(arr.data()),
             arr.size());
     }, nb::arg("array"));
+
+    m.def("_build_metadata", []() {
+        nb::dict info;
+        info["git_commit"] = std::string(TENUON_GIT_COMMIT);
+        info["cuda_architectures"] = std::string(TENUON_CUDA_ARCH_LIST);
+        info["rocm_architectures"] = std::string(TENUON_ROCM_ARCH_LIST);
+        info["build_type"] = std::string(TENUON_BUILD_TYPE);
+        info["fast_math"] = static_cast<bool>(TENUON_FAST_MATH_ENABLED != 0);
+        return info;
+    }, "Return compiled build metadata dictionary.");
+
+    m.def("get_num_threads", &tenuon::core::get_default_cpu_threads,
+          "Return the active default CPU worker team size.");
+    m.def("set_num_threads", &tenuon::core::set_default_cpu_threads,
+          nb::arg("n"),
+          "Override the default CPU worker team size. Values <= 0 restore automatic detection.");
+    m.def("_get_num_threads_override", &tenuon::core::get_default_cpu_threads_override,
+          "Return the raw CPU thread-count override (0 for automatic detection).");
+    m.def("get_force_parallel", &tenuon::core::get_force_parallel,
+          "Return True when forced parallel CPU execution on small inputs is enabled.");
+    m.def("set_force_parallel", &tenuon::core::set_force_parallel,
+          nb::arg("enable"),
+          "Enable or disable forced parallel CPU execution on small inputs.");
 
     m.def("_shutdown_cpu_pool", &tenuon::core::shutdown_cpu_pool);
 }

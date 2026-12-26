@@ -487,7 +487,7 @@ inline void laplace_2d_segment_stream_linear_cpu(
         return;
     }
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
     tenuon::core::parallel_for(
         n_t,
         nt,
@@ -522,7 +522,7 @@ inline void laplace_2d_segment_stream_const_cpu(
         return;
     }
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
     tenuon::core::parallel_for(
         n_t,
         nt,
@@ -555,7 +555,7 @@ inline void laplace_2d_segment_velocity_linear_cpu(
         return;
     }
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
     tenuon::core::parallel_for(
         n_t,
         nt,
@@ -590,7 +590,7 @@ inline void laplace_2d_segment_velocity_const_cpu(
         return;
     }
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
     tenuon::core::parallel_for(
         n_t,
         nt,
@@ -635,7 +635,7 @@ inline void laplace_2d_segment_velocity_eval_cpu(
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
     const bool has_lin = (strength_1 != nullptr && strength_2 != nullptr);
     const bool has_cst = (const_strength != nullptr);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
     tenuon::core::parallel_for(
         n_t,
         nt,

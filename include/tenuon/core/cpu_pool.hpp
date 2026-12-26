@@ -18,8 +18,23 @@ enum class CpuSchedule : int {
     Dynamic = 1,
 };
 
-/// Return the default CPU worker team size (honors OMP_NUM_THREADS when valid).
+/// Return the default CPU worker team size (override if set, else OMP_NUM_THREADS or hardware concurrency).
 int default_cpu_threads() noexcept;
+
+/// Return the active default CPU worker team size (override if set, else auto).
+int get_default_cpu_threads() noexcept;
+
+/// Override the default CPU worker team size. Values <= 0 restore automatic detection.
+void set_default_cpu_threads(int n) noexcept;
+
+/// Return the raw CPU thread-count override (0 when automatic detection is active).
+int get_default_cpu_threads_override() noexcept;
+
+/// Enable or disable forced parallel execution on small CPU inputs (for testing).
+void set_force_parallel(bool enable) noexcept;
+
+/// Return True when forced parallel execution is enabled.
+bool get_force_parallel() noexcept;
 
 /// Execute fn(ctx, i) for i in [0, n_chunks) across up to num_threads threads.
 /// Passing num_threads <= 0 uses default_cpu_threads().

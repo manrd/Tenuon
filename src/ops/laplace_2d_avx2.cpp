@@ -392,7 +392,7 @@ void laplace_2d_segment_stream_linear_cpu_avx2(
     const bool has_mirror = (mirror_y_sign != 0.0);
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
     const __m256d tol = _mm256_set1_pd(clean_eta_tol);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -460,7 +460,7 @@ void laplace_2d_segment_stream_const_cpu_avx2(
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
     const __m256d tol = _mm256_set1_pd(clean_eta_tol);
     const __m256d zero = _mm256_setzero_pd();
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -518,7 +518,7 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
     const __m256d tol = _mm256_set1_pd(clean_eta_tol);
     const __m256d zero = _mm256_setzero_pd();
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -592,7 +592,7 @@ void laplace_2d_segment_velocity_const_cpu_avx2(
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
     const __m256d tol = _mm256_set1_pd(clean_eta_tol);
     const __m256d zero = _mm256_setzero_pd();
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -769,7 +769,7 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
     }
 
     const Segment2DSoA& s = precompute_segments_2d_vel_soa(seg_start, seg_end, n_s);
-    const int nt = (n_t * n_s < 4096) ? 1 : num_threads;
+    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
