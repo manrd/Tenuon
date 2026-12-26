@@ -24,6 +24,7 @@
 #include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/scratch_arena.hpp"
 #include "tenuon/core/stream.hpp"
+#include "tenuon/ops/block_elim_columns.cuh"
 
 namespace tenuon::ops {
 
@@ -1041,6 +1042,10 @@ inline void block3_schur_reduce_cuda(
     if (batch == 0 || n == 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_block3_columns<Real, false>(
+        {jac, rhs, order, parents, batch, n, a, b, nullptr, bad, pivots, scale}, stream);
+#else
     const std::size_t ws_count =
         static_cast<std::size_t>(batch) * 3U * static_cast<std::size_t>(n + 3);
     tenuon::core::ScratchArena arena(stream.backend());
@@ -1049,6 +1054,7 @@ inline void block3_schur_reduce_cuda(
         <<<static_cast<unsigned int>(batch), 128, 0, stream.native_handle()>>>(
             jac, rhs, order, parents, ws.data(), batch, n, a, b, bad, pivots, scale);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 template <typename Real>
@@ -1068,12 +1074,17 @@ inline void block3_schur_rhs_reduce_cuda(
     if (batch == 0 || n == 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_block3_columns<Real, true>(
+        {jac, rhs, order, parents, batch, n, nullptr, b, b0, bad, pivots, scale}, stream);
+#else
     constexpr int kBlock = 64;
     const unsigned int grid = static_cast<unsigned int>((batch + kBlock - 1) / kBlock);
     detail::block3_schur_rhs_reduce_kernel<Real>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             jac, rhs, order, parents, b0, bad, pivots, scale, batch, n, b);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 template <typename Real>
