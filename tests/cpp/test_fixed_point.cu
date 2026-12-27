@@ -1,6 +1,7 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
-// Accuracy tests of the block fixed-point line-integral forms (fixed_point.hpp and
-// biot_savart_fixed.hpp). The reference uses long double. Every check runs on the host.
+// Accuracy tests of the block fixed-point line-integral forms (fixed_point.hpp,
+// biot_savart_fixed.hpp and biot_savart_fixed_pair.hpp). The reference uses long double. Every
+// check runs on the host.
 // When a GPU is present, a kernel evaluates the same cases, and the same limits apply.
 // CUDA builds do not use these forms.
 #include <iostream>
@@ -24,6 +25,7 @@ int main() {
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon/ops/biot_savart_fixed.hpp"
+#include "tenuon/ops/biot_savart_fixed_pair.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
     do {                                                                        \
@@ -78,6 +80,56 @@ TENUON_HD Vec evaluate(const Case& c) {
     return path.result(c.scale);
 }
 
+/// Value of the same path from the records and pair forms, and the number of near pairs,
+/// which use the single-pair form.
+struct RecordResult {
+    Vec v;
+    int near_pairs;
+};
+
+TENUON_HD RecordResult evaluate_records(const Case& c) {
+    fx::I32 top = fx::largest_field(c.target);
+    for (const Vec& x : c.v) {
+        top = fx::max_i(top, fx::largest_field(x));
+    }
+    const fx::I32 unit = top - 1082;
+    const fx::Triple p = fx::to_units(c.target, top);
+    auto from = [&](const fx::Triple& x) { return fx::Triple{p.x - x.x, p.y - x.y, p.z - x.z}; };
+    fx::CrossSum sum = fx::CrossSum::zero();
+    RecordResult result = {{0.0, 0.0, 0.0}, 0};
+    auto segment = [&](const Vec& a, const Vec& b) {
+        const fx::SegmentRecord s = fx::make_segment_record(a, b, {c.scale, c.rc2, true, true}, top);
+        if (fx::add_segment_pair(sum, from(s.x), unit, s) && s.live) {
+            fx::Path path(c.target - a, c.rc2);
+            path.segment(c.target - b, b - a);
+            result.v += path.result(c.scale);
+            ++result.near_pairs;
+        }
+    };
+    auto ray = [&](const Vec& o, double scale) {
+        const fx::RayRecord s = fx::make_ray_record(o, c.dir, {scale, c.rc2, true, true}, top);
+        if (fx::add_ray_pair(sum, from(s.x), unit, s) && s.live) {
+            fx::Path path(c.target - o, c.rc2);
+            path.ray<false>(c.dir);
+            result.v += path.result(scale);
+            ++result.near_pairs;
+        }
+    };
+    if (c.shape != Shape::Segment) {
+        ray(c.v[0], c.shape == Shape::RayAdd ? c.scale : -c.scale);
+    }
+    if (c.shape == Shape::Segment || c.shape == Shape::Path) {
+        for (int m = 1; m <= (c.shape == Shape::Segment ? 1 : 3); ++m) {
+            segment(c.v[m - 1], c.v[m]);
+        }
+    }
+    if (c.shape == Shape::Path) {
+        ray(c.v[3], c.scale);
+    }
+    result.v += sum.value(fx::make_factor(1.0));
+    return result;
+}
+
 // ---------------------------------------------------------------------------
 // Reference in extended precision
 // ---------------------------------------------------------------------------
@@ -96,6 +148,12 @@ Real dot(const Ext& a, const Ext& b) {
 
 Ext cross(const Ext& a, const Ext& b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+/// |s| |v|. The math functions are in host functions, because the device pass of a HIP compiler
+/// also reads the lambdas and has no overloads for long double.
+Real magnitude(const Ext& v, Real s = 1) {
+    return std::fabs(s) * std::sqrt(dot(v, v));
 }
 
 Ext segment_reference(const Ext& r1, const Ext& r2, const Ext& r0, Real rc2) {
@@ -156,7 +214,7 @@ Reference reference(const Case& c) {
     Reference sum = {{0, 0, 0}, 0};
     auto add = [&](const Ext& v, Real s) {
         sum.value = {sum.value.x + s * v.x, sum.value.y + s * v.y, sum.value.z + s * v.z};
-        sum.magnitude += std::fabs(s) * std::sqrt(dot(v, v));
+        sum.magnitude += magnitude(v, s);
     };
     const Real unit = length_factor(c);
     auto between = [&](const Vec& a, const Vec& b) {
@@ -207,6 +265,11 @@ constexpr Group kGroups[] = {
 // a target near the line of a segment, where the cross product has few digits.
 constexpr double kRmsLimit = 4.0e-16;
 constexpr double kWorstLimit = 4.0e-14;
+// Limits for the pair forms with source records. In flat geometry all targets are near the line
+// of the segment, and the error of a pair is near 2^-52 divided by the angle.
+constexpr double kRecordRmsLimit = 1.0e-15;
+constexpr double kRecordFlatRmsLimit = 5.0e-15;
+constexpr double kRecordWorstLimit = 1.0e-13;
 
 std::vector<Case> make_cases(const Group& g, Shape shape) {
     std::mt19937_64 rng(97U + static_cast<unsigned int>(shape));
@@ -235,7 +298,7 @@ std::vector<Case> make_cases(const Group& g, Shape shape) {
 }
 
 void check_cases(const char* where, const Group& g, Shape shape, const std::vector<Case>& cases,
-                 const std::vector<Vec>& got) {
+                 const std::vector<Vec>& got, double rms_limit = kRmsLimit, double worst_limit = kWorstLimit) {
     Real sum = 0;
     Real worst = 0;
     std::size_t count = 0;
@@ -254,8 +317,62 @@ void check_cases(const char* where, const Group& g, Shape shape, const std::vect
     std::cout << "  " << where << " " << g.name << ", shape " << static_cast<int>(shape) << ": rms " << rms
               << ", worst " << static_cast<double>(worst) << "\n";
     // Without extended precision the reference loses digits near the line of a segment.
-    TENUON_TEST_CHECK(rms <= kRmsLimit * (kExtended ? 1.0 : 1000.0));
-    TENUON_TEST_CHECK(static_cast<double>(worst) <= kWorstLimit * (kExtended ? 1.0 : 1000.0));
+    TENUON_TEST_CHECK(rms <= rms_limit * (kExtended ? 1.0 : 1000.0));
+    TENUON_TEST_CHECK(static_cast<double>(worst) <= worst_limit * (kExtended ? 1.0 : 1000.0));
+}
+
+/// Checks of the record forms. The number of near pairs has a limit for segments that are not
+/// longer than the distance of the targets, because these pairs are slow.
+void check_records(const char* where, const Group& g, Shape shape, const std::vector<Case>& cases,
+                   const std::vector<RecordResult>& got) {
+    std::vector<Vec> values(got.size());
+    std::size_t near_pairs = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        values[i] = got[i].v;
+        near_pairs += static_cast<std::size_t>(got[i].near_pairs);
+    }
+    check_cases(where, g, shape, cases, values, g.flat < 1.0 ? kRecordFlatRmsLimit : kRecordRmsLimit, kRecordWorstLimit);
+    const std::size_t parts = shape == Shape::Path ? 5 : 1;
+    std::cout << "    near pairs: " << near_pairs << " of " << parts * got.size() << "\n";
+    if (g.length < 1.0 && g.flat == 1.0) {
+        TENUON_TEST_CHECK(near_pairs * 100 < parts * got.size());
+    }
+}
+
+/// Segments with digits next to a power of two, where the rounded high digit has one more bit.
+std::vector<Case> make_digit_cases() {
+    std::vector<Case> cases;
+    const Vec target = {0.25, 0.75, -0.5};
+    for (const double x : {1.0, std::nextafter(1.0, 0.0), 1.0 - 0x1p-33, 1.0 - 0x1p-32, 1.0 - 0x1p-31, 1.0 + 0x1p-52,
+                           1.0 + 0x1p-33, 1.0 + 0x1p-32, 1.0 + 0x1p-31}) {
+        for (const double scale : {1.0, std::nextafter(1.0, 0.0), -1.0, 1.0 - 0x1p-32, 2.0 - 0x1p-31}) {
+            for (const Shape shape : {Shape::Segment, Shape::RayAdd}) {
+                const Vec o = {0.0, 0.0, 0.0};
+                const Vec b = {x, 0.0, 0.0};
+                cases.push_back({target, {o, b, b, b}, {1.0, 0.0, 0.0}, 0.01, scale, shape});
+                cases.push_back({target, {o, {0.0, -x, 0.0}, b, b}, {0.0, -1.0, 0.0}, 0.01, scale, shape});
+                cases.push_back({target, {o, {-x, x, 0.0}, b, b}, {-0.6, 0.0, 0.8}, 0.01, scale, shape});
+            }
+        }
+    }
+    return cases;
+}
+
+/// Limit of the error of each case relative to its value.
+void check_digit_cases(const std::vector<Case>& cases, const std::vector<RecordResult>& got) {
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const Reference ref = reference(cases[i]);
+        const Ext e = {Real(got[i].v.x) - ref.value.x, Real(got[i].v.y) - ref.value.y, Real(got[i].v.z) - ref.value.z};
+        TENUON_TEST_CHECK(std::sqrt(dot(e, e)) <= Real(kExtended ? 2.0e-15 : 1.0e-14) * ref.magnitude);
+        TENUON_TEST_CHECK(got[i].near_pairs == 0);
+    }
+}
+
+/// The first exact cases give zero from the record forms, too.
+void check_exact_records(const std::vector<RecordResult>& got) {
+    for (std::size_t i = 0; i < 6U; ++i) {
+        TENUON_TEST_CHECK(got[i].v.x == 0.0 && got[i].v.y == 0.0 && got[i].v.z == 0.0);
+    }
 }
 
 /// Cases whose result does not depend on rounding errors.
@@ -410,36 +527,51 @@ void test_split_forms() {
     mixed_size.check("sum of 112 terms with weights of many sizes", 3.0e-16, 4.0e-15);
 }
 
+/// Functions of a case: the single-pair forms, or the records and pair forms.
+struct SingleForms {
+    using Result = Vec;
+    TENUON_HD static Result run(const Case& c) { return evaluate(c); }
+};
+
+struct RecordForms {
+    using Result = RecordResult;
+    TENUON_HD static Result run(const Case& c) { return evaluate_records(c); }
+};
+
 #if TENUON_GPU_DEVICE_COMPILATION
-__global__ void evaluate_kernel(const Case* cases, Vec* out, int n) {
+template <typename Forms>
+__global__ void evaluate_kernel(const Case* cases, typename Forms::Result* out, int n) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) {
-        out[i] = evaluate(cases[i]);
+        out[i] = Forms::run(cases[i]);
     }
 }
 
-std::vector<Vec> evaluate_on_gpu(const std::vector<Case>& cases) {
+template <typename Forms>
+std::vector<typename Forms::Result> evaluate_on_gpu(const std::vector<Case>& cases) {
+    using Result = typename Forms::Result;
     using namespace tenuon::core;
     const Backend gpu = tenuon::test::gpu_backend();
     Stream st(gpu);
     const std::size_t n = cases.size();
     DeviceBuffer<Case> in(n, st, gpu);
-    DeviceBuffer<Vec> out(n, st, gpu);
+    DeviceBuffer<Result> out(n, st, gpu);
     in.copy_from_host(cases.data(), n, st);
-    evaluate_kernel<<<static_cast<unsigned int>((n + 127U) / 128U), 128, 0, st.native_handle()>>>(
+    evaluate_kernel<Forms><<<static_cast<unsigned int>((n + 127U) / 128U), 128, 0, st.native_handle()>>>(
         in.data(), out.data(), static_cast<int>(n));
     TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
     st.synchronize();
-    std::vector<Vec> got(n);
+    std::vector<Result> got(n);
     out.copy_to_host(got.data(), n, st);
     st.synchronize();
     return got;
 }
 #endif
 
-std::vector<Vec> evaluate_on_host(const std::vector<Case>& cases) {
-    std::vector<Vec> got(cases.size());
-    std::transform(cases.begin(), cases.end(), got.begin(), [](const Case& c) { return evaluate(c); });
+template <typename Forms>
+std::vector<typename Forms::Result> evaluate_on_host(const std::vector<Case>& cases) {
+    std::vector<typename Forms::Result> got(cases.size());
+    std::transform(cases.begin(), cases.end(), got.begin(), [](const Case& c) { return Forms::run(c); });
     return got;
 }
 
@@ -451,18 +583,26 @@ int main() {
     for (const Group& g : kGroups) {
         for (const Shape shape : {Shape::Segment, Shape::RayAdd, Shape::RaySubtract, Shape::Path}) {
             const std::vector<Case> cases = make_cases(g, shape);
-            check_cases("host", g, shape, cases, evaluate_on_host(cases));
+            check_cases("host", g, shape, cases, evaluate_on_host<SingleForms>(cases));
+            check_records("host records", g, shape, cases, evaluate_on_host<RecordForms>(cases));
 #if TENUON_GPU_DEVICE_COMPILATION
             if (tenuon::test::has_gpu()) {
-                check_cases(tenuon::test::gpu_label(), g, shape, cases, evaluate_on_gpu(cases));
+                check_cases(tenuon::test::gpu_label(), g, shape, cases, evaluate_on_gpu<SingleForms>(cases));
+                check_records("GPU records", g, shape, cases, evaluate_on_gpu<RecordForms>(cases));
             }
 #endif
         }
     }
-    check_exact_cases(evaluate_on_host(make_exact_cases()));
+    const std::vector<Case> exact = make_exact_cases();
+    const std::vector<Case> digits = make_digit_cases();
+    check_exact_cases(evaluate_on_host<SingleForms>(exact));
+    check_exact_records(evaluate_on_host<RecordForms>(exact));
+    check_digit_cases(digits, evaluate_on_host<RecordForms>(digits));
 #if TENUON_GPU_DEVICE_COMPILATION
     if (tenuon::test::has_gpu()) {
-        check_exact_cases(evaluate_on_gpu(make_exact_cases()));
+        check_exact_cases(evaluate_on_gpu<SingleForms>(exact));
+        check_exact_records(evaluate_on_gpu<RecordForms>(exact));
+        check_digit_cases(digits, evaluate_on_gpu<RecordForms>(digits));
     }
 #endif
     std::cout << "test_fixed_point: passed\n";

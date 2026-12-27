@@ -318,6 +318,27 @@ struct Vector {
     return (v ^ s) - s;
 }
 
+/// Shift limit for the difference of two coordinates in a common unit (to_units). A smaller
+/// difference has too few digits.
+inline constexpr U32 kNearShiftLimit = 8;
+
+/// x / 2^(top - 1082) truncated to an integer. A number with an exponent field much smaller
+/// than top becomes zero. For numbers with exponent fields up to top, the difference of two
+/// results is below 2^61, and a coordinate above 2^-7 of the largest one is exact.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE I64 to_units(double x, I32 ex, I32 top) noexcept {
+    const U64 b = double_bits(x);
+    const U32 h = (high(b) & 0xfffffU) | 0x100000U;
+    const U64 m = (static_cast<U64>(funnel(h, low(b), 24)) << 32) | (low(b) << 8);
+    const I64 v = static_cast<I64>(m >> (min_i(top + 1 - ex, 63) & 63));
+    const I64 s = static_cast<I64>(static_cast<I32>(high(b)) >> 31);
+    return (v ^ s) - s;
+}
+
+/// Exponent field of a float64 number, or 2047 and more for an infinite, NaN or negative number.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE I32 positive_field(double x) noexcept {
+    return static_cast<I32>(high(double_bits(x)) >> 20);
+}
+
 /// Vector from three float64 numbers. The exponent is kZeroExponent when all of them are
 /// zero, and at least kNotFiniteExponent when one of them is infinite or NaN.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Vector make_vector(double x, double y, double z) noexcept {

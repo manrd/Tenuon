@@ -42,6 +42,16 @@ namespace tenuon::ops::fixed {
 
 using Vec3d = tenuon::core::Vec3<double>;
 
+/// Largest exponent field of three numbers.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE I32 largest_field(const Vec3d& a) noexcept {
+    return max_i(max_i(exponent_field(a.x), exponent_field(a.y)), exponent_field(a.z));
+}
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Triple to_units(const Vec3d& x, I32 top) noexcept {
+    return {to_units(x.x, exponent_field(x.x), top), to_units(x.y, exponent_field(x.y), top),
+            to_units(x.z, exponent_field(x.z), top)};
+}
+
 /// Displacement r from a filament node to the target.
 /// |r|^2 = d 2^(64 + 2 e) and |r| = n 2^e, where e is the exponent of r.
 struct Node {
