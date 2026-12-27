@@ -22,7 +22,13 @@ def _torch_gpu():
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-@pytest.mark.parametrize("rows,cols", [(1, 1), (31, 33), (200, 65)])
+@pytest.mark.parametrize("rows,cols", [
+    (1, 1), (31, 33), (200, 65),
+    # From 2^19 entries AMD GPUs use a float32 kernel with tiles of 64 x 64 entries.
+    (1, 524288), (33, 16000), (64, 8192), (5000, 105), (8130, 65), (729, 767),
+    # For matrices above the size of the caches, the lines must start at a multiple of 256 bytes.
+    (2944, 2880), (2945, 2880),
+])
 def test_matrix_layout_gpu_is_bit_exact(dtype, rows, cols):
     """The GPU copy and add return the exact values in the requested layout."""
     torch = _torch_gpu()

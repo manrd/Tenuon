@@ -12,6 +12,7 @@
 #include "tenuon/core/cpu_pool.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon/core/views.hpp"
+#include "tenuon/ops/matrix_layout_rocm.cuh"
 
 namespace tenuon::ops {
 
@@ -296,6 +297,11 @@ void matrix_copy_layout_cuda(
         detail::matrix_copy_same_layout_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(
             src.ptr, dst.ptr, total);
     } else {
+#if TENUON_ROCM_DEVICE_COMPILATION
+        if (detail::launch_large_tiles<Real>(src, {}, dst, stream)) {
+            return;
+        }
+#endif
         constexpr int kTile = 32;
         const dim3 block(kTile, kTile, 1);
         const dim3 grid(
@@ -332,6 +338,11 @@ void matrix_add_layout_cuda(
         detail::matrix_add_same_layout_kernel<Real><<<grid, kBlock, 0, stream.native_handle()>>>(
             a.ptr, b.ptr, dst.ptr, total);
     } else {
+#if TENUON_ROCM_DEVICE_COMPILATION
+        if (detail::launch_large_tiles<Real>(a, b, dst, stream)) {
+            return;
+        }
+#endif
         constexpr int kTile = 32;
         const dim3 block(kTile, kTile, 1);
         const dim3 grid(
