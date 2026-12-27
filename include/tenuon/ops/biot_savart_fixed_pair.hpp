@@ -83,7 +83,7 @@ struct Length {
     const float g = a * y;
     const float r = ::fmaf(b, 0x1p-25f, ::fmaf(-g, g, a));
     const float f = g * 0x1p16f;
-    const U32 n = static_cast<U32>(static_cast<I32>(f) + nearest_small(r * (y * 0x1p15f)));
+    const U32 n = static_cast<U32>(wrapped_sum(static_cast<I32>(f), nearest_small(r * (y * 0x1p15f))));
     // The remainder d - n^2 is below 2^31, so the low words give it without an error.
     const I32 p = static_cast<I32>(l - n * n);
     return {n, f, static_cast<float>(p) * (y * 0x1p-17f)};
@@ -126,7 +126,7 @@ struct PairQuotient {
     const float g = c * y;
     const float r = ::fmaf(::fmaf(-g, b, d), 0x1p-24f, ::fmaf(-g, a, c));
     const I32 j = 30 - float_exponent(g);
-    const I32 q = static_cast<I32>(::ldexpf(g, j)) + nearest_small(::ldexpf(r * y, j));
+    const I32 q = wrapped_sum(static_cast<I32>(::ldexpf(g, j)), nearest_small(::ldexpf(r * y, j)));
     // Remainder u 2^j - q v modulo 2^64. Its magnitude is near v / 2, so the value is exact.
     const U32 nq = 0U - static_cast<U32>(q);
     const U64 m = mad(nq, vl, u << (j & 63));

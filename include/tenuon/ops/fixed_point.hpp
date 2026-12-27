@@ -73,14 +73,21 @@ template <typename T>
     return a;
 }
 
-/// a b + c with a 64-bit sum. One GPU instruction.
+/// a b + c modulo 2^64. One GPU instruction. The exact remainders overflow on purpose, so the
+/// addition has unsigned operands.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE I64 mad(I32 a, I32 b, I64 c) noexcept {
-    return keep_term(c + static_cast<I64>(a) * static_cast<I64>(b));
+    return keep_term(static_cast<I64>(static_cast<U64>(c) + static_cast<U64>(static_cast<I64>(a) * static_cast<I64>(b))));
 }
 
 /// a b + c with a 64-bit sum. One GPU instruction.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE U64 mad(U32 a, U32 b, U64 c) noexcept {
     return keep_term(c + static_cast<U64>(a) * static_cast<U64>(b));
+}
+
+/// a + b modulo 2^32. For operands outside their range the sum can overflow. The kernels drop
+/// these results.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE I32 wrapped_sum(I32 a, I32 b) noexcept {
+    return static_cast<I32>(static_cast<U32>(a) + static_cast<U32>(b));
 }
 
 /// Constant factor of a multiply-add. The optimizer does not see the value, so it does not
@@ -246,7 +253,7 @@ template <typename T>
 /// Nearest integer of |a| < 2^22 without a float to integer conversion. The constant
 /// 1.5 2^23 moves the integer part into the last bits of the float32 number.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE I32 nearest_small(float a) noexcept {
-    return float_bits(a + 0x1.8p23f) - 0x4b400000;
+    return wrapped_sum(float_bits(a + 0x1.8p23f), -0x4b400000);
 }
 
 /// Nearest integer of a float32 number with |a| < 2^31.
@@ -435,7 +442,7 @@ struct Scalar {
     const float g = a * y;
     const float r = ::fmaf(b, 0x1p-27f, ::fmaf(-g, g, a));
     const float s = y * 0x1p16f;
-    const I32 n = static_cast<I32>(g * 0x1p17f) + nearest_small(r * s);
+    const I32 n = wrapped_sum(static_cast<I32>(g * 0x1p17f), nearest_small(r * s));
     // The remainder p = 4 d - n^2 has a magnitude of at most n < 2^31, so the low words
     // give it without an error. The rest of the root is p / (2 n).
     const I32 p = static_cast<I32>((l << 2) - static_cast<U32>(n) * static_cast<U32>(n));
@@ -464,7 +471,7 @@ struct Quotient {
     const float g = c * x;
     const float r = ::fmaf(::fmaf(-g, b, d), 0x1p-25f, ::fmaf(-g, a, c));
     const I32 j = 30 - float_exponent(g);
-    const U32 q = static_cast<U32>(static_cast<I32>(::ldexpf(g, j)) + nearest_small(::ldexpf(r * x, j)));
+    const U32 q = static_cast<U32>(wrapped_sum(static_cast<I32>(::ldexpf(g, j)), nearest_small(::ldexpf(r * x, j))));
     // Remainder u 2^j - q v modulo 2^64. Its magnitude is at most v / 2 plus a small part,
     // so the signed 64-bit value is exact.
     const U32 nq = 0U - q;
@@ -496,7 +503,7 @@ struct RatioDigits {
     const float g = -c * x;
     const float r = ::fmaf(::fmaf(g, b, d), 0x1p-25f, ::fmaf(g, a, c));
     const float w = x * 0x1p28f;
-    const I32 q = nearest(g * 0x1p28f) + (float_bits(::fmaf(-r, w, 0x1.8p23f)) - 0x4b400000);
+    const I32 q = wrapped_sum(nearest(g * 0x1p28f), wrapped_sum(float_bits(::fmaf(-r, w, 0x1.8p23f)), -0x4b400000));
     // q is an integer next to -2^28 u / v. The remainder 2^28 u + q v is below 1.1 v, so its
     // value modulo 2^64 is exact.
     const I64 t = mad(q, digit_low(static_cast<I64>(v)), static_cast<I64>(static_cast<U64>(u) << 28));
