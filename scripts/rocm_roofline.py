@@ -6,15 +6,17 @@ architecture, wave size) and the measured STREAM triad bandwidth. This script tu
 them into the bounds used by the gate report:
 
 * attainable memory bandwidth: the measured triad bandwidth (float64 and float32),
-* peak vector FP32 and FP64 rates: compute units x lanes per clock x 2 (FMA) x clock,
+* peak vector FP32 and FP64 rates: compute units x lanes per clock x 2 (FMA) x clock.
+  HIP counts work-group processors on RDNA GPUs, and each one has two compute units,
 * the ridge points (flop per byte) of FP32 and FP64.
 
 Lanes per compute unit and clock come from the vendor architecture documents:
 
 * RDNA 3 (gfx11): 2 SIMD32 per compute unit (64 FP32 lanes), dual-issue VOPD doubles
-  FP32 throughput for paired instructions, FP64 runs at 1/32 of the FP32 lane rate
-  ("AMD RDNA 3 Instruction Set Architecture Reference Guide", 2023; "AMD RDNA 3
-  architecture" whitepaper, 2022).
+  FP32 throughput for paired instructions ("AMD RDNA 3 Instruction Set Architecture
+  Reference Guide", 2023). FP64 runs at 1/32 of the FP32 lane rate. This is a measured
+  value: a wave of 32 lanes needs 32 clocks for each FP64 add, multiply or FMA on an
+  RX 7700 XT. The data sheet of this GPU gives two times this rate.
 * RDNA 1/2 (gfx10): 64 FP32 lanes, FP64 at 1/16 ("RDNA 2 ISA Reference Guide", 2020).
 * CDNA 2/3 (gfx90a, gfx942): 64 FP32 lanes, FP64 vector at the FP32 lane rate,
   packed FP32 doubles FP32 ("AMD CDNA 2/3 Instruction Set Architecture", 2021, 2023).
@@ -38,17 +40,17 @@ PROP_RE = re.compile(r"\[GPU properties\](.*)")
 KV_RE = re.compile(r'(\w+)=("([^"]*)"|\S+)')
 TRIAD_RE = re.compile(r"\[(ROCm|CUDA) STREAM Triad (FP32|FP64)\].*bandwidth=([0-9.]+) GB/s")
 
-# (FP32 lanes per CU per clock, FP32 dual-issue factor, FP64 lanes per CU per clock)
+# (CUs per multiprocessor of HIP, FP32 lanes per CU per clock, FP32 dual-issue factor, FP64 lanes per CU per clock)
 ARCH_TABLE = {
-    "gfx11": (64, 2, 2),
-    "gfx10": (64, 1, 4),
-    "gfx90a": (64, 2, 64),
-    "gfx942": (64, 2, 64),
-    "gfx908": (64, 1, 32),
+    "gfx11": (2, 64, 2, 2),
+    "gfx10": (2, 64, 1, 4),
+    "gfx90a": (1, 64, 2, 64),
+    "gfx942": (1, 64, 2, 64),
+    "gfx908": (1, 64, 1, 32),
 }
 
 
-def arch_rates(arch: str) -> tuple[int, int, int]:
+def arch_rates(arch: str) -> tuple[int, int, int, int]:
     """Return the lane table entry for a gfx architecture string."""
     base = arch.split(":")[0]
     for key, val in ARCH_TABLE.items():
@@ -77,9 +79,9 @@ def parse(text: str) -> dict:
 def bounds(parsed: dict) -> dict:
     """Return the roofline bounds."""
     p = parsed["props"]
-    cus = int(p["compute_units"])
+    units, fp32_lanes, dual, fp64_lanes = arch_rates(p["arch"])
+    cus = units * int(p["compute_units"])
     clock_ghz = int(p["clock_khz"]) / 1.0e6
-    fp32_lanes, dual, fp64_lanes = arch_rates(p["arch"])
     fp32_fma = cus * fp32_lanes * 2 * clock_ghz  # GFLOP/s, FMA = 2 flop
     fp64_fma = cus * fp64_lanes * 2 * clock_ghz
     bw64 = parsed["triad_gbps"].get("FP64", 0.0)
