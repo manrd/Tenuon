@@ -42,6 +42,7 @@ inline void deinterleave_xy_4(
     y_out = _mm256_permute4x64_pd(hi, 0xD8);      // [y0, y1, y2, y3]
 }
 
+// The velocity forms do not use the angle of the segment, so theta stays empty here.
 inline const Segment2DSoA& precompute_segments_2d_vel_soa(
     const double* seg_start, const double* seg_end, tenuon::core::Index n_s) {
     const auto n = static_cast<std::size_t>(n_s);
@@ -659,7 +660,7 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
             }
             for (; j < n_s; ++j) {
                 const Segment2DGeom<double> g{
-                    s.sx[j], s.sy[j], s.len[j], s.inv_len[j], s.tx[j], s.ty[j], s.theta[j]};
+                    s.sx[j], s.sy[j], s.len[j], s.inv_len[j], s.tx[j], s.ty[j], 0.0};
                 eval_vel_linear_pair(
                     px_s, py_s, g, mirror_y_sign, g1x_row[j], g1y_row[j], g2x_row[j], g2y_row[j], clean_eta_tol);
             }
@@ -725,7 +726,7 @@ void laplace_2d_segment_velocity_const_cpu_avx2(
             }
             for (; j < n_s; ++j) {
                 const Segment2DGeom<double> g{
-                    s.sx[j], s.sy[j], s.len[j], s.inv_len[j], s.tx[j], s.ty[j], s.theta[j]};
+                    s.sx[j], s.sy[j], s.len[j], s.inv_len[j], s.tx[j], s.ty[j], 0.0};
                 eval_vel_const_pair(px_s, py_s, g, mirror_y_sign, clean_eta_tol, gx_row[j], gy_row[j]);
             }
         },
@@ -931,7 +932,7 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
             double uy = hsum4_ordered(uy_v);
             for (; j < n_s; ++j) {
                 const Segment2DGeom<double> g{
-                    s.sx[j], s.sy[j], s.len[j], s.inv_len[j], s.tx[j], s.ty[j], s.theta[j]};
+                    s.sx[j], s.sy[j], s.len[j], s.inv_len[j], s.tx[j], s.ty[j], 0.0};
                 if (has_lin) {
                     double g1x = 0.0;
                     double g1y = 0.0;
