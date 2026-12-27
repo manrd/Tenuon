@@ -138,6 +138,56 @@ struct ClosedLoopColumns {
 };
 
 }  // namespace fixed
+
+namespace compact {
+
+/// Legs of closed loops without side nodes and with a core radius per loop, for the sums in
+/// biot_savart_compact_sums.cuh.
+template <typename Real>
+struct ClosedLoopForm : SegmentSteps<Real> {
+    using Sources = ClosedLoopView<Real>;
+    using Group = SegmentGroup<Real>;
+
+    TENUON_HD static TENUON_FORCEINLINE bool supports(const Sources& s) noexcept {
+        return s.size > 0 && s.size <= fixed::ClosedLoopForm::kMaxLoops && !s.has_side_nodes() && !s.rc2_is_2d;
+    }
+
+    TENUON_HD static TENUON_FORCEINLINE tenuon::core::Index count(const Sources& s) noexcept {
+        return 4 * s.size;
+    }
+
+    __device__ static TENUON_FORCEINLINE Group load(const Sources& s, tenuon::core::Index first, int lane) noexcept {
+        const tenuon::core::Index i = first + lane;
+        const bool valid = i < 4 * s.size;
+        const tenuon::core::Index j = valid ? i / 4 : s.size - 1;
+        const int leg = static_cast<int>(static_cast<U32>(i) % 4U);
+        return {s.load_corner(j, leg), s.load_corner(j, (leg + 1) % 4),
+                {to_float(s.load_weight(j)), to_float(s.load_rc2(0, j)), valid}, 0};
+    }
+};
+
+/// Columns of closed loops, for the matrices in biot_savart_compact_matrix.cuh.
+template <typename Real>
+struct ClosedLoopColumns {
+    using Sources = ClosedLoopView<Real>;
+
+    TENUON_HD static TENUON_FORCEINLINE tenuon::core::Index count(const Sources& s) noexcept { return s.size; }
+
+    template <typename Function>
+    __device__ static TENUON_FORCEINLINE void for_each_part(
+        const Sources& s, tenuon::core::Index first, int lane, const Function& f) noexcept {
+        const bool valid = first + lane < s.size;
+        const tenuon::core::Index j = valid ? first + lane : s.size - 1;
+        const SourceScalars scalars = {to_float(s.load_weight(j)), to_float(s.load_rc2(0, j)), valid};
+        #pragma unroll 1
+        for (int leg = 0; leg < 4; ++leg) {
+            f(SegmentSteps<Real>{},
+              SegmentGroup<Real>{s.load_corner(j, leg), s.load_corner(j, (leg + 1) % 4), scalars, 0});
+        }
+    }
+};
+
+}  // namespace compact
 #endif
 
 /// View over indexed curved polylines minus reference outgoing semi-infinite rays.
@@ -1038,6 +1088,10 @@ void biot_savart_closed_loop_eval_cuda(
             fixed::velocity_sum_fixed_rocm<fixed::ClosedLoopForm>(fixed::VelocityOutput{{}, targets, out}, loops, stream);
             return;
         }
+    } else if (compact::ClosedLoopForm<Real>::supports(loops) && tenuon::core::current_device_is_rdna()) {
+        compact::velocity_sum_compact_rocm<compact::ClosedLoopForm<Real>>(
+            compact::VelocityOutput<Real>{{}, targets, out}, loops, stream);
+        return;
     }
 #endif
     constexpr int kBlock = 128;
@@ -1080,6 +1134,10 @@ void biot_savart_closed_loop_normal_eval_cuda(
             fixed::velocity_sum_fixed_rocm<fixed::ClosedLoopForm>(fixed::NormalVelocityOutput{{}, targets, out}, loops, stream);
             return;
         }
+    } else if (compact::ClosedLoopForm<Real>::supports(loops) && tenuon::core::current_device_is_rdna()) {
+        compact::velocity_sum_compact_rocm<compact::ClosedLoopForm<Real>>(
+            compact::NormalVelocityOutput<Real>{{}, targets, out}, loops, stream);
+        return;
     }
 #endif
     constexpr int kBlock = 128;
@@ -1125,6 +1183,12 @@ void biot_savart_closed_loop_matrix_cuda(
             fixed::velocity_matrix_fixed_rocm<fixed::ClosedLoopColumns>(fixed::MatrixOutput{{}, targets, out}, loops, stream);
             return;
         }
+    } else if (compact::ClosedLoopForm<Real>::supports(loops) && tenuon::core::current_device_is_rdna()) {
+        const compact::MatrixOutput<Real> output{{}, targets, out};
+        if (compact::matrix_kernel_is_better(output, loops.size, loops.size)) {
+            compact::velocity_matrix_compact_rocm<compact::ClosedLoopColumns<Real>>(output, loops, stream);
+            return;
+        }
     }
 #endif
     constexpr int kBlock = 128;
@@ -1150,6 +1214,12 @@ void biot_savart_closed_loop_tensor_cuda(
         if (fixed::ClosedLoopForm::supports(loops) && tenuon::core::current_device_is_rdna() &&
             fixed::matrix_kernel_is_better(targets.size, loops.size, loops.size)) {
             fixed::velocity_matrix_fixed_rocm<fixed::ClosedLoopColumns>(fixed::TensorOutput{{}, targets, out, loops.size}, loops, stream);
+            return;
+        }
+    } else if (compact::ClosedLoopForm<Real>::supports(loops) && tenuon::core::current_device_is_rdna()) {
+        const compact::TensorOutput<Real> output{{}, targets, out, loops.size};
+        if (compact::matrix_kernel_is_better(output, loops.size, loops.size)) {
+            compact::velocity_matrix_compact_rocm<compact::ClosedLoopColumns<Real>>(output, loops, stream);
             return;
         }
     }

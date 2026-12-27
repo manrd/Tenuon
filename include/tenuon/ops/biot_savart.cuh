@@ -961,6 +961,77 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     }
 }
 
+}  // namespace tenuon::ops
+
+#if TENUON_ROCM_DEVICE_COMPILATION
+#include "tenuon/ops/biot_savart_compact_matrix.cuh"
+#endif
+
+namespace tenuon::ops {
+
+#if TENUON_ROCM_DEVICE_COMPILATION
+// Float32 kernels for RDNA GPUs (see launch_own_kernel() above for the float64 kernels). The sum
+// with an error term replaces the compensated sum and the float64 sum of the functors.
+
+template <typename Real, bool UseCompensated, typename Acc>
+    requires std::is_same_v<Real, float>
+[[nodiscard]] bool launch_own_kernel(
+    const SegmentReduceFunctor<Real, Regularization::FiniteScully, UseCompensated, Acc>&,
+    const tenuon::core::ConstVec3AoS<Real>& targets, const SegmentSourceView<Real>& sources,
+    const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
+    if (!has_fixed_sum(sources.size)) {
+        return false;
+    }
+    constexpr int kPart = std::is_same_v<Acc, double> ? 1 : compact::kPartTerms;
+    compact::velocity_sum_compact_rocm<compact::SegmentForm<Real>, compact::NoForm, kPart>(
+        compact::VelocityOutput<Real>{{}, targets, out}, sources, stream);
+    return true;
+}
+
+template <typename Real, bool UseCompensated, typename Acc>
+    requires std::is_same_v<Real, float>
+[[nodiscard]] bool launch_own_kernel(
+    const RayReduceFunctor<Real, Regularization::FiniteScully, UseCompensated, Acc>&,
+    const tenuon::core::ConstVec3AoS<Real>& targets, const RaySourceView<Real>& sources,
+    const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
+    if (!has_fixed_sum(sources.size)) {
+        return false;
+    }
+    constexpr int kPart = std::is_same_v<Acc, double> ? 1 : compact::kPartTerms;
+    compact::velocity_sum_compact_rocm<compact::RayForm<Real>, compact::NoForm, kPart>(
+        compact::VelocityOutput<Real>{{}, targets, out}, sources, stream);
+    return true;
+}
+
+template <typename Real>
+    requires std::is_same_v<Real, float>
+[[nodiscard]] bool launch_own_kernel(
+    const SegmentMatrixFunctor<Real, Regularization::FiniteScully>&,
+    const OrientedTargetView<Real>& targets, const SegmentSourceView<Real>& sources,
+    const tenuon::core::MatrixView<Real>& out, const tenuon::core::Stream& stream) {
+    const compact::MatrixOutput<Real> output{{}, targets, out};
+    if (!has_fixed_sum(sources.size) || !compact::matrix_kernel_is_better(output, sources.size, sources.size)) {
+        return false;
+    }
+    compact::velocity_matrix_compact_rocm<compact::SegmentColumns<Real>>(output, sources, stream);
+    return true;
+}
+
+template <typename Real>
+    requires std::is_same_v<Real, float>
+[[nodiscard]] bool launch_own_kernel(
+    const RayMatrixFunctor<Real, Regularization::FiniteScully>&,
+    const OrientedTargetView<Real>& targets, const RaySourceView<Real>& sources,
+    const tenuon::core::MatrixView<Real>& out, const tenuon::core::Stream& stream) {
+    const compact::MatrixOutput<Real> output{{}, targets, out};
+    if (!has_fixed_sum(sources.size) || !compact::matrix_kernel_is_better(output, sources.size, sources.size)) {
+        return false;
+    }
+    compact::velocity_matrix_compact_rocm<compact::RayColumns<Real>>(output, sources, stream);
+    return true;
+}
+#endif
+
 #if TENUON_FIXED_POINT_F64
 /// Unit-weight velocity of one open polyline in fixed-point arithmetic. The function object
 /// load(m) returns vertex m. The rays start at the first vertex (-) and the last vertex (+).
@@ -3397,6 +3468,15 @@ void biot_savart_open_polyline_eval_cuda(
             }
             return;
         }
+    } else if (compact::supports_polylines(sources, include_segments, include_rays, reg)) {
+        const compact::VelocityOutput<Real> output = {{}, targets, out};
+        const compact::PolylineSources<Real> lines = {sources, include_segments, include_rays};
+        if (acc_mode == AccumulateMode::Float64) {
+            compact::polyline_sum_compact_rocm<1>(output, target_core, lines, stream);
+        } else {
+            compact::polyline_sum_compact_rocm(output, target_core, lines, stream);
+        }
+        return;
     }
 #endif
     constexpr int kBlock = 128;
@@ -3496,6 +3576,10 @@ void biot_savart_open_polyline_matrix_cuda(
                     {{sources, include_segments, include_rays}, sources.size, nullptr, nullptr}, stream);
                 return;
             }
+        } else if (compact::launch_polyline_matrix(
+                       compact::MatrixOutput<Real>{{}, targets, out}, target_core,
+                       {{sources, include_segments, include_rays}, sources.size, nullptr, nullptr}, reg, stream)) {
+            return;
         }
 #endif
         const int grid = detail::open_polyline_flat_grid(
@@ -3566,6 +3650,10 @@ void biot_savart_open_polyline_matrix_cuda(
                 {{sources, include_segments, include_rays}, out.cols, col_ptr, col_src}, stream);
             return;
         }
+    } else if (compact::launch_polyline_matrix(
+                   compact::MatrixOutput<Real>{{}, targets, out}, target_core,
+                   {{sources, include_segments, include_rays}, out.cols, col_ptr, col_src}, reg, stream)) {
+        return;
     }
 #endif
     const int grid = detail::open_polyline_flat_grid(
@@ -3623,6 +3711,10 @@ void biot_savart_open_polyline_tensor_cuda(
                     {{sources, include_segments, include_rays}, sources.size, nullptr, nullptr}, stream);
                 return;
             }
+        } else if (compact::launch_polyline_matrix(
+                       compact::TensorOutput<Real>{{}, targets, out, sources.size}, target_core,
+                       {{sources, include_segments, include_rays}, sources.size, nullptr, nullptr}, reg, stream)) {
+            return;
         }
 #endif
         const int grid = detail::open_polyline_flat_grid(
@@ -3663,6 +3755,10 @@ void biot_savart_open_polyline_tensor_cuda(
                 {{sources, include_segments, include_rays}, out_cols, col_ptr, col_src}, stream);
             return;
         }
+    } else if (compact::launch_polyline_matrix(
+                   compact::TensorOutput<Real>{{}, targets, out, out_cols}, target_core,
+                   {{sources, include_segments, include_rays}, out_cols, col_ptr, col_src}, reg, stream)) {
+        return;
     }
 #endif
     const int grid = detail::open_polyline_flat_grid(
@@ -3688,7 +3784,8 @@ void biot_savart_open_polyline_tensor_cuda(
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
-inline void biot_savart_open_polyline_eval_mixed_f64_f32_cuda(
+template <typename = void>
+void biot_savart_open_polyline_eval_mixed_f64_f32_cuda(
     tenuon::core::ConstVec3AoS<double> targets,
     OpenPolylineView<double> sources,
     TargetCoreView<double> target_core,
@@ -3702,6 +3799,14 @@ inline void biot_savart_open_polyline_eval_mixed_f64_f32_cuda(
     if (targets.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (compact::supports_polylines(sources, include_segments, include_rays, reg)) {
+        compact::polyline_sum_compact_rocm(
+            compact::VelocityOutput<double>{{}, targets, out}, target_core,
+            {sources, include_segments, include_rays}, stream);
+        return;
+    }
+#endif
     constexpr int kBlock = 128;
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     const std::int64_t sm_count = tenuon::core::current_device_sm_count();
@@ -3744,7 +3849,8 @@ inline void biot_savart_open_polyline_eval_mixed_f64_f32_cuda(
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
-inline void biot_savart_open_polyline_matrix_mixed_f64_f32_cuda(
+template <typename = void>
+void biot_savart_open_polyline_matrix_mixed_f64_f32_cuda(
     OrientedTargetView<double> targets,
     OpenPolylineView<double> sources,
     TargetCoreView<double> target_core,
@@ -3769,6 +3875,13 @@ inline void biot_savart_open_polyline_matrix_mixed_f64_f32_cuda(
         if (sources.size <= 0) {
             return;
         }
+#if TENUON_ROCM_DEVICE_COMPILATION
+        if (compact::launch_polyline_matrix(
+                compact::MatrixOutput<double>{{}, targets, out}, target_core,
+                {{sources, include_segments, include_rays}, sources.size, nullptr, nullptr}, reg, stream)) {
+            return;
+        }
+#endif
         const int grid = detail::open_polyline_flat_grid(
             static_cast<std::int64_t>(targets.size) * sources.size, kBlock);
         auto run_flat = [&](auto reg_tag) {
@@ -3798,6 +3911,13 @@ inline void biot_savart_open_polyline_matrix_mixed_f64_f32_cuda(
     std::int32_t* col_src = nullptr;
     detail::build_open_polyline_column_lists_cuda(
         sources, out.cols, arena, stream, lists, cursor, col_ptr, col_src);
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (compact::launch_polyline_matrix(
+            compact::MatrixOutput<double>{{}, targets, out}, target_core,
+            {{sources, include_segments, include_rays}, out.cols, col_ptr, col_src}, reg, stream)) {
+        return;
+    }
+#endif
     const int grid = detail::open_polyline_flat_grid(
         static_cast<std::int64_t>(targets.size) * out.cols, kBlock);
     auto run_scatter = [&](auto reg_tag) {
@@ -3821,7 +3941,8 @@ inline void biot_savart_open_polyline_matrix_mixed_f64_f32_cuda(
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
-inline void biot_savart_open_polyline_tensor_mixed_f64_f32_cuda(
+template <typename = void>
+void biot_savart_open_polyline_tensor_mixed_f64_f32_cuda(
     tenuon::core::ConstVec3AoS<double> targets,
     OpenPolylineView<double> sources,
     TargetCoreView<double> target_core,
@@ -3843,6 +3964,13 @@ inline void biot_savart_open_polyline_tensor_mixed_f64_f32_cuda(
     }
     constexpr int kBlock = 128;
     if (!scatter) {
+#if TENUON_ROCM_DEVICE_COMPILATION
+        if (compact::launch_polyline_matrix(
+                compact::TensorOutput<double>{{}, targets, out, sources.size}, target_core,
+                {{sources, include_segments, include_rays}, sources.size, nullptr, nullptr}, reg, stream)) {
+            return;
+        }
+#endif
         const int grid = detail::open_polyline_flat_grid(
             static_cast<std::int64_t>(targets.size) * sources.size, kBlock);
         auto run_flat = [&](auto reg_tag) {
@@ -3872,6 +4000,13 @@ inline void biot_savart_open_polyline_tensor_mixed_f64_f32_cuda(
     std::int32_t* col_src = nullptr;
     detail::build_open_polyline_column_lists_cuda(
         sources, out_cols, arena, stream, lists, cursor, col_ptr, col_src);
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (compact::launch_polyline_matrix(
+            compact::TensorOutput<double>{{}, targets, out, out_cols}, target_core,
+            {{sources, include_segments, include_rays}, out_cols, col_ptr, col_src}, reg, stream)) {
+        return;
+    }
+#endif
     const int grid = detail::open_polyline_flat_grid(
         static_cast<std::int64_t>(targets.size) * out_cols, kBlock);
     auto run_scatter = [&](auto reg_tag) {

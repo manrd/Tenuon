@@ -1,0 +1,317 @@
+// Author: Manuel Alejandro Rodriguez Diaz, PhD
+#pragma once
+
+// Pair forms of FiniteScully line integrals in float32 arithmetic, for long sums and matrices.
+//
+// A record holds everything that depends on the source only. A pair then has no branch. It has
+// one reciprocal, one or two reciprocal square roots and about 50 other float32 operations.
+//
+// Segment with the nodes x_a and x_b, r_0 = x_b - x_a, r_a = x_p - x_a and r_b = x_p - x_b. Let r
+// be the shorter one of r_a and r_b, d = |r|^2, and let o be the part of r . r_0 that is outside
+// of the segment: o = -r . r_0 for r = r_a, and o = r . r_0 for r = r_b. Then
+//   g = r_a . r_b = d + o,    e = |r_a| |r_b| + |g|,    y = 1 / |r_a| + 1 / |r_b|,
+//   z = |r_0 x r|^2 + max(o, 0)^2 = D^2 |r_0|^2,        c = z + r_c^2 |r_0|^2,
+// where D is the distance from the target to the segment. The velocity is k r_0 x r with
+//   g >= 0:  k = y z / (e c),    g < 0:  k = y e / c.
+// The code uses s = r_0 2^-m with a largest component between 1/2 and 1. The scale is a power of
+// two, so it causes no error. The denominator is then near |r|^4 and has a large range.
+//
+// Ray from a node along the unit direction d. With r = x_p - x_a, n = |r|, a = d . r and
+// b = n + |a|, the velocity is k d x r with
+//   a >= 0:  k = b / (n (|d x r|^2 + r_c^2)),    a < 0:  k = n / (b (n^2 + r_c^2)).
+// Every sum has terms of one sign, except o + d for a target next to the middle of the segment,
+// where e is large. No form loses digits by cancellation.
+//
+// Accuracy: the estimates of 1 / a and 1 / sqrt(a) have an error of at most one unit in the last
+// place. The quotient gets a correction with its exact remainder. For random pairs, with the
+// largest error in each estimate, the root mean square of the relative error is 1.0e-7 to 1.3e-7.
+// The forms in biot_savart.cuh with correctly rounded roots and quotients have 1.2e-7.
+//
+// A pair is "rare" when the reciprocal of its denominator is not a normal number: a target on a
+// node, a target on the line of a segment without a core radius, extreme units, or an operand
+// that is not finite. The functions for pairs add nothing for a rare pair and return true. The
+// caller evaluates it with the forms in biot_savart.cuh.
+//
+// A float64 coordinate is the sum of two float32 numbers with at least 48 bits. A difference of
+// two coordinates then needs three float32 operations and has an error near one unit in the last
+// place of the float32 result, also for points that are next to each other.
+//
+// References:
+//   - M. P. Scully, ASRL TR 178-1, MIT, 1975 (finite-filament core regularization).
+//   - T. J. Dekker, "A floating-point technique for extending the available precision",
+//     Numerische Mathematik 18, 1971 (numbers as sums of two parts).
+//   - D. E. Knuth, "The Art of Computer Programming", volume 2, 3rd ed., Addison-Wesley, 1997,
+//     section 4.2.2 (error of a floating-point sum).
+
+#include <cmath>
+#include <limits>
+#include <type_traits>
+
+#include "tenuon/core/config.hpp"
+#include "tenuon/core/math_types.hpp"
+#include "tenuon/ops/fixed_point.hpp"
+
+#if !defined(__CUDACC__)
+
+namespace tenuon::ops::compact {
+
+using fixed::I32;
+using fixed::U32;
+using fixed::U64;
+using Vec3f = tenuon::core::Vec3<float>;
+
+// ---------------------------------------------------------------------------
+// Coordinates
+// ---------------------------------------------------------------------------
+
+/// Number hi + lo.
+struct FloatPair {
+    float hi, lo;
+};
+
+/// Float64 number as a pair. A number outside the float32 range becomes 0 or infinity, and a NaN
+/// becomes infinity.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE FloatPair split(double x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // The 24 leading bits and the other 29 bits of the mantissa are integers. On RDNA GPUs these
+    // operations are much faster than float64 conversions.
+    const U64 b = fixed::double_bits(x);
+    const U32 h = fixed::high(b);
+    const U32 l = fixed::low(b);
+    const I32 e = static_cast<I32>((h >> 20) & 0x7ffU) - 1075;
+    const U32 lead = (fixed::funnel(h, l, 29) & 0x7fffffU) | 0x800000U;
+    const float sign = __builtin_bit_cast(float, h);
+    return {__builtin_copysignf(::ldexpf(static_cast<float>(static_cast<I32>(lead)), e + 29), sign),
+            __builtin_copysignf(::ldexpf(static_cast<float>(static_cast<I32>(l & 0x1fffffffU)), e), sign)};
+#else
+    const float hi = static_cast<float>(x);
+    const float lo = static_cast<float>(x - static_cast<double>(hi));
+    return {hi, lo == lo ? lo : 0.0f};
+#endif
+}
+
+/// Float32 number next to x.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float to_float(double x) noexcept {
+    const FloatPair p = split(x);
+    return x == x ? p.hi + p.lo : std::numeric_limits<float>::quiet_NaN();
+}
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float to_float(float x) noexcept { return x; }
+
+/// Point with coordinates of the type Real. A float64 coordinate is hi + lo.
+template <typename Real>
+struct Point {
+    Vec3f hi;
+};
+
+template <>
+struct Point<double> {
+    Vec3f hi, lo;
+};
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Point<float> make_point(const Vec3f& x) noexcept { return {x}; }
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Point<double> make_point(const tenuon::core::Vec3<double>& x) noexcept {
+    const FloatPair a = split(x.x);
+    const FloatPair b = split(x.y);
+    const FloatPair c = split(x.z);
+    return {{a.hi, b.hi, c.hi}, {a.lo, b.lo, c.lo}};
+}
+
+/// a - b
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Vec3f difference(const Point<float>& a, const Point<float>& b) noexcept {
+    return a.hi - b.hi;
+}
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Vec3f difference(const Point<double>& a, const Point<double>& b) noexcept {
+    return (a.hi - b.hi) + (a.lo - b.lo);
+}
+
+// ---------------------------------------------------------------------------
+// Vector operations with fused operations on all targets
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float dot(const Vec3f& a, const Vec3f& b) noexcept {
+    return ::fmaf(a.z, b.z, ::fmaf(a.y, b.y, a.x * b.x));
+}
+
+/// a x b, where m = -a. The products then need no sign change.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Vec3f cross(const Vec3f& a, const Vec3f& m, const Vec3f& b) noexcept {
+    return {::fmaf(a.y, b.z, m.z * b.y), ::fmaf(a.z, b.x, m.x * b.z), ::fmaf(a.x, b.y, m.y * b.x)};
+}
+
+/// Quotient a / b. The flag rare is true when 1 / b is not a positive normal number.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float quotient(float a, float b, bool& rare) noexcept {
+    const float y = fixed::reciprocal_estimate(b);
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr int kPositiveNormal = 1 << 8;
+    rare = !__builtin_amdgcn_classf(y, kPositiveNormal);
+#else
+    rare = !(y >= std::numeric_limits<float>::min() && y <= std::numeric_limits<float>::max());
+#endif
+    const float q = a * y;
+    return ::fmaf(::fmaf(-q, b, a), y, q);
+}
+
+// ---------------------------------------------------------------------------
+// Sums
+// ---------------------------------------------------------------------------
+
+/// Sum of float32 terms with the sum of the rounding errors.
+struct ErrorSum {
+    float sum, error;
+
+    [[nodiscard]] static TENUON_HD TENUON_FORCEINLINE ErrorSum zero() noexcept { return {0.0f, 0.0f}; }
+
+    TENUON_HD TENUON_FORCEINLINE void add(float v) noexcept {
+        const float s = sum + v;
+        const float b = s - sum;
+        error += (sum - (s - b)) + (v - b);
+        sum = s;
+    }
+
+    TENUON_HD TENUON_FORCEINLINE void add(const ErrorSum& v) noexcept {
+        add(v.sum);
+        error += v.error;
+    }
+
+    /// The sum plus its error. An infinite sum has no error.
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE double value() const noexcept {
+        const bool finite = tenuon::core::Math<float>::isfinite(error);
+        return static_cast<double>(sum) + (finite ? static_cast<double>(error) : 0.0);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Source records
+// ---------------------------------------------------------------------------
+
+/// Strength and squared core radius of a source. A source with valid = false has no effect.
+struct SourceScalars {
+    float strength;
+    float rc2;
+    bool valid;
+};
+
+/// Squared core radius that a target adds to the core of a source.
+struct ExtraCore {
+    float rc2;
+};
+
+/// The pair has only the core of the source.
+struct NoExtraCore {};
+
+/// Core c + (extra core) f.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float add_core(float c, float f, const ExtraCore& extra) noexcept {
+    return ::fmaf(extra.rc2, f, c);
+}
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float add_core(float c, float, const NoExtraCore&) noexcept { return c; }
+
+/// Data of one segment.
+template <typename Real>
+struct SegmentRecord {
+    Point<Real> a, b;  // nodes
+    Vec3f s, m;        // s = r_0 2^-m, and -s
+    float size, size2;  // 2^m and 4^m
+    float ss;          // |s|^2
+    float core;        // r_c^2 |s|^2
+    float w;           // strength times 2^m
+    bool live;         // the segment has an effect
+};
+
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE SegmentRecord<Real> make_segment_record(
+    const Point<Real>& a, const Point<Real>& b, const SourceScalars& g) noexcept {
+    const Vec3f d = difference(b, a);
+    const float largest = ::fmaxf(::fmaxf(::fabsf(d.x), ::fabsf(d.y)), ::fabsf(d.z));
+    const I32 e = fixed::float_exponent(largest);
+    SegmentRecord<Real> r;
+    r.a = a;
+    r.b = b;
+    r.s = {g.valid ? ::ldexpf(d.x, -e) : 0.0f, g.valid ? ::ldexpf(d.y, -e) : 0.0f,
+           g.valid ? ::ldexpf(d.z, -e) : 0.0f};
+    r.m = {-r.s.x, -r.s.y, -r.s.z};
+    r.size = ::ldexpf(1.0f, e);
+    r.size2 = r.size * r.size;
+    r.ss = dot(r.s, r.s);
+    r.core = g.rc2 * r.ss;
+    r.w = g.strength * r.size;
+    r.live = !(r.ss == 0.0f);
+    return r;
+}
+
+/// Data of one ray from a node along a unit direction.
+template <typename Real>
+struct RayRecord {
+    Point<Real> a;  // node
+    Vec3f s, m;     // direction d, and -d
+    float core;     // r_c^2
+    float w;        // strength
+    bool live;
+};
+
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE RayRecord<Real> make_ray_record(
+    const Point<Real>& a, const Vec3f& d, const SourceScalars& g) noexcept {
+    return {a, d, {-d.x, -d.y, -d.z}, g.rc2, g.valid ? g.strength : 0.0f, g.valid};
+}
+
+// ---------------------------------------------------------------------------
+// Pairs
+// ---------------------------------------------------------------------------
+
+/// Velocity f c of a pair without the factor 1 / (4 pi). A rare pair has f = 0.
+struct Term {
+    Vec3f c;
+    float f;
+    bool rare;
+};
+
+template <typename Real, typename Extra>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Term segment_term(
+    const Point<Real>& p, const SegmentRecord<Real>& s, const Extra& extra) noexcept {
+    const Vec3f ra = difference(p, s.a);
+    const Vec3f rb = difference(p, s.b);
+    const float da = dot(ra, ra);
+    const float db = dot(rb, rb);
+    const float ya = fixed::rsqrt_estimate(da);
+    const float yb = fixed::rsqrt_estimate(db);
+    const bool first = da <= db;
+    const Vec3f r = {first ? ra.x : rb.x, first ? ra.y : rb.y, first ? ra.z : rb.z};
+    const float t = dot(s.s, r);
+    const float o = first ? -t : t;
+    const float g = ::fmaf(o, s.size, first ? da : db);
+    const float e = ::fmaf(da * ya, db * yb, ::fabsf(g));
+    const float q = ::fmaxf(o, 0.0f);
+    Term v;
+    v.c = cross(s.s, s.m, r);
+    const float z = ::fmaf(v.c.z, v.c.z, ::fmaf(v.c.y, v.c.y, ::fmaf(v.c.x, v.c.x, q * q)));
+    const bool acute = g >= 0.0f;
+    const float den = (acute ? e : s.size2) * (z + add_core(s.core, s.ss, extra));
+    const float k = quotient((ya + yb) * (acute ? z : e), den, v.rare);
+    v.f = v.rare ? 0.0f : k * s.w;
+    return v;
+}
+
+template <typename Real, typename Extra>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Term ray_term(
+    const Point<Real>& p, const RayRecord<Real>& s, const Extra& extra) noexcept {
+    const Vec3f r = difference(p, s.a);
+    const float d = dot(r, r);
+    const float n = d * fixed::rsqrt_estimate(d);
+    const float a = dot(s.s, r);
+    const float b = n + ::fabsf(a);
+    Term v;
+    v.c = cross(s.s, s.m, r);
+    const float cc = dot(v.c, v.c);
+    const bool behind = a < 0.0f;
+    const float den = (behind ? b : n) * ((behind ? d : cc) + add_core(s.core, 1.0f, extra));
+    const float k = quotient(behind ? n : b, den, v.rare);
+    v.f = v.rare ? 0.0f : k * s.w;
+    return v;
+}
+
+}  // namespace tenuon::ops::compact
+
+#endif  // !defined(__CUDACC__)
