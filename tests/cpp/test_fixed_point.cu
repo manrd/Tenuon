@@ -527,6 +527,56 @@ void test_split_forms() {
     mixed_size.check("sum of 112 terms with weights of many sizes", 3.0e-16, 4.0e-15);
 }
 
+/// Vector sums with changes of the unit, and their product with a normal. In some sums only the
+/// first terms count, so the later calls of make_room() must not remove their digits.
+void test_vector_sum() {
+    std::mt19937_64 rng(5U);
+    std::uniform_real_distribution<double> uni(-1.0, 1.0);
+    auto random = [&](double bits) { return static_cast<fx::I64>(uni(rng) * std::exp2(bits)); };
+    const double s = -0.079577471545947673;
+    const fx::Factor factor = fx::make_factor(s);
+    Error value_error;
+    Error dot_error;
+    for (int i = 0; i < 4000; ++i) {
+        fx::CrossSum sum = fx::CrossSum::zero();
+        Ext ref = {0, 0, 0};
+        Real scale = 0;
+        const int terms = 1 + (i % 7) * 49;
+        const int used = (i % 3) == 0 ? 1 + i % 5 : terms;
+        const int spread = (i % 4) * 9;
+        int space = 31;
+        for (int m = 0; m < terms; ++m, --space) {
+            if (space == 0) {
+                sum.make_room();
+                space = 30;
+            }
+            const fx::Triple c = {random(61.0), (fx::I64{1} << 60) + std::abs(random(60.0)), random(50.0)};
+            const auto q = static_cast<fx::I32>((uni(rng) < 0.0 ? -1.0 : 1.0) * std::exp2(29.0 + uni(rng)));
+            const auto f = static_cast<float>(0.5 * uni(rng));
+            const auto ew = static_cast<fx::I32>(spread * uni(rng));
+            sum.add(fx::split_scaled(fx::digits(c)), q, f, ew, m >= used);
+            if (m < used) {
+                const Real k = std::ldexp((Real(q) + Real(f)) * Real(s), ew - 32);
+                const Ext t = {Real(c.x) * k, Real(c.y) * k, Real(c.z) * k};
+                ref = {ref.x + t.x, ref.y + t.y, ref.z + t.z};
+                scale += std::sqrt(dot(t, t));
+            }
+        }
+        const Vec v = sum.value(factor);
+        value_error.add(Real(v.x), ref.x, scale);
+        value_error.add(Real(v.y), ref.y, scale);
+        value_error.add(Real(v.z), ref.z, scale);
+        const double size = std::exp2(200.0 * uni(rng));
+        const Vec n = {(i % 5) != 0 ? size * uni(rng) : 0.0, (i % 6) != 0 ? size * uni(rng) : 0.0, size * uni(rng)};
+        const Ext e = {Real(n.x), Real(n.y), Real(n.z)};
+        dot_error.add(Real(sum.dot(n, factor)), dot(ref, e), scale * std::sqrt(dot(e, e)));
+        TENUON_TEST_CHECK(sum.dot({0.0, 0.0, 0.0}, factor) == 0.0);
+        TENUON_TEST_CHECK(fx::CrossSum::zero().dot(n, factor) == 0.0);
+    }
+    value_error.check("vector sum with changes of the unit", 3.0e-16, 4.0e-15);
+    dot_error.check("product of a vector sum with a normal", 3.0e-16, 4.0e-15);
+}
+
 /// Functions of a case: the single-pair forms, or the records and pair forms.
 struct SingleForms {
     using Result = Vec;
@@ -580,6 +630,7 @@ std::vector<typename Forms::Result> evaluate_on_host(const std::vector<Case>& ca
 int main() {
     test_elementary_functions();
     test_split_forms();
+    test_vector_sum();
     for (const Group& g : kGroups) {
         for (const Shape shape : {Shape::Segment, Shape::RayAdd, Shape::RaySubtract, Shape::Path}) {
             const std::vector<Case> cases = make_cases(g, shape);

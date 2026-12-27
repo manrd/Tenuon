@@ -499,9 +499,31 @@ struct CrossSum {
                   mad(c.zh, q, static_cast<I64>(nearest(::fmaf(c.zl, qf, ::fmaf(c.zf, fs, half)))))}, n, skip);
     }
 
+    /// Give a sum of at most 31 terms space for 30 more terms. Only a sum above 2^56 gets a
+    /// larger unit, so a sum that gets no more large terms keeps its digits.
+    TENUON_HD TENUON_FORCEINLINE void make_room() noexcept {
+        const I32 n = 5 - static_cast<I32>(min_u(normal_shift({x, y, z}), 5U));
+        const I64 half = (I64{1} << n) >> 1;
+        x = shift_right(x + half, n);
+        y = shift_right(y + half, n);
+        z = shift_right(z + half, n);
+        e += n;
+    }
+
     /// Value of the sum times the factor s.
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Vec3d value(const Factor& s) const noexcept {
         return {to_double(x, e, s), to_double(y, e, s), to_double(z, e, s)};
+    }
+
+    /// Product with the vector n times the factor s. The sum has at most 31 terms after zero() or
+    /// 30 terms after make_room(), and the components of n are finite. The error of the product
+    /// is about as large as the error of value().
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE double dot(const Vec3d& n, const Factor& s) const noexcept {
+        const Vector v = make_vector(n.x, n.y, n.z);
+        const Triple t = {x, y, z};
+        const I32 up = static_cast<I32>(min_u(normal_shift(t), 28U));
+        const I64 d = tenuon::ops::fixed::dot(split(shift_left(t, up)), split_scaled(v.d));
+        return to_double(v.e == kZeroExponent ? I64{0} : d, e - up + 64 + v.e, s);
     }
 
 private:
