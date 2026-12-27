@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Tests for the ROCm DLL directory setup of the Python package on Windows."""
+"""Tests for the CUDA and ROCm DLL directory setup of the Python package on Windows."""
 
 from __future__ import annotations
 
@@ -8,6 +8,18 @@ import sys
 import pytest
 
 import tenuon
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the DLL directory setup is for Windows only")
+@pytest.mark.parametrize("dll_folder", ["bin", "bin/x64"])
+def test_cuda_dll_directories_on_windows(tmp_path, monkeypatch, dll_folder):
+    """CUDA_PATH adds the folder bin, and the folder bin/x64 of CUDA 13."""
+    folder = tmp_path / dll_folder
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(tenuon, "_SEARCHED_CUDA_DLL_DIRS", [])
+    monkeypatch.setenv("CUDA_PATH", str(tmp_path))
+    tenuon._register_windows_cuda_dll_dirs()
+    assert tenuon._SEARCHED_CUDA_DLL_DIRS.count(str(folder)) == 1
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the DLL directory setup is for Windows only")

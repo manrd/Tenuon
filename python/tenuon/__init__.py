@@ -33,6 +33,12 @@ def _add_dll_dir(path: Path, seen: set[str]) -> None:
     _DLL_DIR_HANDLES.append(os.add_dll_directory(resolved))
 
 
+def _add_cuda_dll_dirs(root: Path, seen: set[str]) -> None:
+    """Register the DLL folders of a CUDA Toolkit. CUDA 13 has its DLL files in bin/x64."""
+    _add_dll_dir(root / "bin", seen)
+    _add_dll_dir(root / "bin" / "x64", seen)
+
+
 def _register_windows_cuda_dll_dirs() -> None:
     """Register candidate CUDA and cuSOLVER DLL directories on Windows."""
     if os.name != "nt" or not hasattr(os, "add_dll_directory"):
@@ -40,7 +46,7 @@ def _register_windows_cuda_dll_dirs() -> None:
     seen: set[str] = set()
     cuda_path = os.environ.get("CUDA_PATH")
     if cuda_path:
-        _add_dll_dir(Path(cuda_path) / "bin", seen)
+        _add_cuda_dll_dirs(Path(cuda_path), seen)
 
     prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
     toolkit_root = Path(prog_files) / "NVIDIA GPU Computing Toolkit" / "CUDA"
@@ -51,7 +57,7 @@ def _register_windows_cuda_dll_dirs() -> None:
             reverse=True,
         )
         for cand in candidates:
-            _add_dll_dir(cand / "bin", seen)
+            _add_cuda_dll_dirs(cand, seen)
 
     for pkg_name in (
         "nvidia.cuda_runtime",
