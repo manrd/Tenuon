@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "tenuon/core/gpu_pool.hpp"
+
 namespace tenuon::core {
 
 Stream::Stream(Backend backend, bool blocking)
@@ -16,6 +18,7 @@ Stream::Stream(Backend backend, bool blocking)
         const unsigned int flags = blocking ? cudaStreamDefault : cudaStreamNonBlocking;
         TENUON_GPU_CHECK(cudaStreamCreateWithFlags(&handle_, flags));
         owned_ = true;
+        detail::gpu_pool_add_stream(handle_);
 #else
         (void)blocking;
         throw std::runtime_error("Cannot create a CUDA stream when TENUON_ENABLE_CUDA is OFF");
@@ -25,6 +28,7 @@ Stream::Stream(Backend backend, bool blocking)
         const unsigned int flags = blocking ? hipStreamDefault : hipStreamNonBlocking;
         TENUON_GPU_CHECK(hipStreamCreateWithFlags(&handle_, flags));
         owned_ = true;
+        detail::gpu_pool_add_stream(handle_);
 #else
         (void)blocking;
         throw std::runtime_error("Cannot create a ROCm stream when TENUON_ENABLE_ROCM is OFF");
@@ -112,6 +116,7 @@ void Stream::synchronize() const {
 void Stream::release() noexcept {
     if (owned_ && is_gpu_backend(backend_) && handle_ != nullptr) {
 #if TENUON_GPU_ENABLED
+        detail::gpu_pool_remove_stream(handle_);
         (void)cudaStreamDestroy(handle_);
 #endif
     }

@@ -1,10 +1,13 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 // Regression tests for the stream-ordered GPU caching pool (tenuon/core/gpu_pool.hpp).
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <thread>
 #include <vector>
 
 #include "gpu_test_backend.hpp"
@@ -34,6 +37,10 @@ __global__ void spin_then_write_kernel(int iters, int* flag) {
         x = x * 1.0000000001 + 1.0e-12;
     }
     *flag = (x > 0.0) ? 7 : 8;
+}
+
+__global__ void write_value_kernel(int value, int* out) {
+    *out = value;
 }
 
 // Output view with the device pointer inside a by-value struct, as Tenuon views pass it.
@@ -176,6 +183,209 @@ void test_pool_reuse_and_stream_order() {
     gpu_pool_trim();
 }
 
+// Fill the free memory of the host heap with the value 1. A runtime call that reads a
+// destroyed stream object then reads this value: HIP takes it for a stream that captures a
+// graph and stops. Without the fill, such a call fails only once in some thousand calls.
+std::vector<std::unique_ptr<int[]>> fill_free_host_memory() {
+    std::vector<std::unique_ptr<int[]>> blocks;
+    for (std::size_t bytes = 0x2E0U; bytes <= 0xC00U; bytes += 16U) {
+        const std::size_t n = bytes / sizeof(int);
+        for (int k = 0; k < 40; ++k) {
+            blocks.emplace_back(new int[n]);
+            std::fill_n(blocks.back().get(), n, 1);
+        }
+    }
+    return blocks;
+}
+
+int read_int(const void* ptr, const tenuon::core::Stream& stream) {
+    int value = 0;
+    TENUON_TEST_CHECK(cudaMemcpyAsync(&value, ptr, sizeof(int), cudaMemcpyDeviceToHost,
+                                      stream.native_handle()) == cudaSuccess);
+    stream.synchronize();
+    return value;
+}
+
+// Use one block on a stream that ends, then allocate the same size on `next`. The stream is a
+// Tenuon stream, or an external stream that its owner destroys.
+void use_block_after_stream_end(bool external, bool wait, const tenuon::core::Stream& next) {
+    using namespace tenuon::core;
+    constexpr std::size_t kBytes = std::size_t{3} << 20U;
+    constexpr int kIters = 1000000;
+    const Backend gpu = tenuon::test::gpu_backend();
+    next.synchronize();
+    gpu_pool_trim();
+    const std::size_t idle_bytes = gpu_pool_stats().cached_bytes;
+    void* first = nullptr;
+    const auto work = [&](const Stream& stream) {
+        first = detail::gpu_allocate(kBytes, stream.native_handle());
+        void* second = detail::gpu_allocate(kBytes, stream.native_handle());
+        spin_then_write_kernel<<<1, 1, 0, stream.native_handle()>>>(kIters, static_cast<int*>(first));
+        spin_then_write_kernel<<<1, 1, 0, stream.native_handle()>>>(kIters, static_cast<int*>(second));
+        TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+        detail::gpu_free(first, stream.native_handle());
+        detail::gpu_free(second, stream.native_handle());
+        if (wait) {
+            stream.synchronize();
+        }
+    };
+    if (external) {
+        cudaStream_t raw = nullptr;
+        TENUON_TEST_CHECK(cudaStreamCreateWithFlags(&raw, cudaStreamNonBlocking) == cudaSuccess);
+        work(Stream::from_external(raw, gpu));
+        TENUON_TEST_CHECK(cudaStreamDestroy(raw) == cudaSuccess);
+    } else {
+        const Stream ended(gpu);
+        work(ended);
+    }
+    const auto fill = fill_free_host_memory();
+    TENUON_TEST_CHECK(!fill.empty());
+
+    // The work of `next` on the block must run after the work of the ended stream.
+    const GpuPoolStats before = gpu_pool_stats();
+    void* again = detail::gpu_allocate(kBytes, next.native_handle());
+    if (wait) {
+        TENUON_TEST_CHECK(gpu_pool_stats().driver_allocations == before.driver_allocations);
+        TENUON_TEST_CHECK(gpu_pool_stats().reused_allocations == before.reused_allocations + 1U);
+    }
+    write_value_kernel<<<1, 1, 0, next.native_handle()>>>(3, static_cast<int*>(again));
+    TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+    TENUON_TEST_CHECK(read_int(again, next) == 3);
+    detail::gpu_free(again, next.native_handle());
+    next.synchronize();
+
+    // The trim gives both blocks back to the driver.
+    if (wait) {
+        gpu_pool_trim();
+        TENUON_TEST_CHECK(gpu_pool_stats().cached_bytes == idle_bytes);
+    }
+}
+
+// Regression test: the pool holds blocks of streams that do not exist any more. It used the
+// events of such streams, and HIP then read the destroyed stream object.
+void test_blocks_of_ended_streams() {
+    using namespace tenuon::core;
+    const Backend gpu = tenuon::test::gpu_backend();
+    const Stream next(gpu);
+    for (int round = 0; round < 3; ++round) {
+        for (const bool external : {false, true}) {
+            use_block_after_stream_end(external, /*wait=*/true, next);
+        }
+        // An external stream must be idle at its end, so only a Tenuon stream is tested here.
+        use_block_after_stream_end(/*external=*/false, /*wait=*/false, next);
+    }
+
+#if TENUON_ROCM_ENABLED
+    // A buffer that lives longer than its stream frees its block without the stream.
+    {
+        DeviceBuffer<double> late(gpu);
+        {
+            const Stream ended(gpu);
+            late.resize(4096U, ended);
+        }
+        const auto fill = fill_free_host_memory();
+        TENUON_TEST_CHECK(!fill.empty());
+        const std::size_t live = gpu_pool_stats().live_bytes;
+        late = DeviceBuffer<double>(gpu);
+        TENUON_TEST_CHECK(gpu_pool_stats().live_bytes < live);
+    }
+
+    // The blocks of an external stream stay with this stream while it exists.
+    cudaStream_t raw = nullptr;
+    TENUON_TEST_CHECK(cudaStreamCreateWithFlags(&raw, cudaStreamNonBlocking) == cudaSuccess);
+    gpu_pool_trim();
+    void* a = detail::gpu_allocate(4096U, raw);
+    detail::gpu_free(a, raw);
+    TENUON_TEST_CHECK(cudaStreamSynchronize(raw) == cudaSuccess);
+    void* b = detail::gpu_allocate(4096U, next.native_handle());
+    TENUON_TEST_CHECK(b != a);
+    TENUON_TEST_CHECK(detail::gpu_allocate(4096U, raw) == a);
+    detail::gpu_free(a, raw);
+    detail::gpu_free(b, next.native_handle());
+    TENUON_TEST_CHECK(cudaStreamSynchronize(raw) == cudaSuccess);
+    TENUON_TEST_CHECK(cudaStreamDestroy(raw) == cudaSuccess);
+#endif
+    next.synchronize();
+    gpu_pool_trim();
+}
+
+// The pool gives blocks back to the driver without a wait of its own, because the free of the
+// runtime waits for the pending work.
+void test_free_without_stream_waits() {
+    using namespace tenuon::core;
+    const Stream stream(tenuon::test::gpu_backend());
+    void* ptr = detail::gpu_allocate(4096U, stream.native_handle());
+    cudaEvent_t ev = nullptr;
+    TENUON_TEST_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess);
+    spin_then_write_kernel<<<1, 1, 0, stream.native_handle()>>>(5000000, static_cast<int*>(ptr));
+    TENUON_TEST_CHECK(detail::gpu_record_event(ev, stream.native_handle()) == cudaSuccess);
+    TENUON_TEST_CHECK(cudaEventQuery(ev) == cudaErrorNotReady);
+    (void)cudaGetLastError();
+    detail::gpu_free(ptr, nullptr);
+    TENUON_TEST_CHECK(cudaEventQuery(ev) == cudaSuccess);
+    TENUON_TEST_CHECK(cudaEventDestroy(ev) == cudaSuccess);
+}
+
+// Two threads use the handle of the per-thread stream. It names two different streams, so the
+// second thread must not get the block of the first thread before the work of the first ends.
+void test_per_thread_stream_handle() {
+    using namespace tenuon::core;
+    const Backend gpu = tenuon::test::gpu_backend();
+    const Stream stream = Stream::from_external(cudaStreamPerThread, gpu);
+    void* first = detail::gpu_allocate(4096U, stream.native_handle());
+    spin_then_write_kernel<<<1, 1, 0, stream.native_handle()>>>(20000000, static_cast<int*>(first));
+    TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+    detail::gpu_free(first, stream.native_handle());
+    void* second = nullptr;
+    std::thread other([&stream, &second] {
+        second = detail::gpu_allocate(4096U, stream.native_handle());
+        write_value_kernel<<<1, 1, 0, stream.native_handle()>>>(3, static_cast<int*>(second));
+        TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+        stream.synchronize();
+    });
+    other.join();
+    // Wait for the long kernel. It writes 7 to the first block.
+    stream.synchronize();
+    TENUON_TEST_CHECK(read_int(second, stream) == 3);
+    detail::gpu_free(second, stream.native_handle());
+    stream.synchronize();
+    gpu_pool_trim();
+}
+
+// Threads use their own cached stream, which ends with the thread, while this thread also
+// uses the pool.
+void test_threads_with_own_streams() {
+    using namespace tenuon::core;
+    const Backend gpu = tenuon::test::gpu_backend();
+    const Stream stream(gpu);
+    const ScratchArena arena(gpu);
+    const auto use_scratch = [&arena](const Stream& on, int value) {
+        for (int it = 0; it < 20; ++it) {
+            const std::size_t count = static_cast<std::size_t>(500 + 137 * ((value + it) % 11));
+            auto tmp = arena.allocate<int>(count, on);
+            write_value_kernel<<<1, 1, 0, on.native_handle()>>>(value, tmp.data());
+            TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+            TENUON_TEST_CHECK(read_int(tmp.data(), on) == value);
+        }
+    };
+    for (int round = 0; round < 4; ++round) {
+        std::vector<std::thread> threads;
+        for (int k = 0; k < 4; ++k) {
+            threads.emplace_back([&use_scratch, gpu, round, k] {
+                use_scratch(Stream::thread_blocking_gpu(gpu), 10 * round + k);
+            });
+        }
+        use_scratch(stream, 100 + round);
+        for (std::thread& t : threads) {
+            t.join();
+        }
+        const auto fill = fill_free_host_memory();
+        TENUON_TEST_CHECK(!fill.empty());
+        use_scratch(stream, 200 + round);
+        gpu_pool_trim();
+    }
+}
+
 }  // namespace
 #endif
 
@@ -185,7 +395,11 @@ int main() {
         test_event_record_keeps_results_visible();
         if (tenuon::core::gpu_allocator() == tenuon::core::GpuAllocator::Pool) {
             test_pool_reuse_and_stream_order();
+            test_free_without_stream_waits();
+            test_blocks_of_ended_streams();
+            test_per_thread_stream_handle();
         }
+        test_threads_with_own_streams();
         std::cout << "test_gpu_pool: " << tenuon::test::gpu_label() << " "
                   << tenuon::core::gpu_allocator_name() << " passed\n";
         return 0;

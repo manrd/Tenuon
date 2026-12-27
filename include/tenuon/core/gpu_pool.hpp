@@ -7,11 +7,19 @@
 //   - "pool":  a Tenuon caching pool on top of cudaMalloc / hipMalloc. A freed block
 //              is reused at once by later allocations on the same stream (stream
 //              order makes this safe). Another stream reuses it only after an event,
-//              recorded on the freeing stream at free time, has completed.
+//              recorded on the freeing stream at free time, has completed. When the
+//              freeing stream does not exist any more, the other stream waits for the
+//              event on the device.
 //   - "async": the runtime stream-ordered allocator (cudaMallocAsync / hipMallocAsync).
 // Default: "pool" on ROCm and "async" on CUDA. On ROCm 7.2 under WSL2, one
 // hipMallocAsync + hipFreeAsync + stream synchronization cycle costs about 6 ms, so
 // the runtime pool is not usable for small per-call workspaces there.
+//
+// Streams that Tenuon did not create ("external" streams): on ROCm the pool keeps their
+// freed blocks for the same stream while it exists, because HIP has no safe query for an
+// event of a stream that another thread can destroy. The owner of an external stream must
+// wait for the work of the stream before the owner destroys it, because the runtime can
+// give the same handle to a new stream.
 //
 // Method: size-class free lists with stream-ordered reuse, the scheme of caching
 // device allocators (see N. Bell and J. Hoberock, "Thrust: A productivity-oriented
@@ -51,7 +59,8 @@ struct GpuPoolStats {
 [[nodiscard]] GpuPoolStats gpu_pool_stats();
 
 /// Return all idle cached blocks of the current device to the driver.
-/// Blocks whose release event is not complete stay in the pool.
+/// Blocks whose release event is not complete stay in the pool. On ROCm the call also
+/// returns the blocks of external streams, and the driver waits for the work of the device.
 void gpu_pool_trim();
 
 namespace detail {
@@ -61,6 +70,13 @@ namespace detail {
 
 /// Free ptr, ordered on stream. A null stream frees synchronously (cudaFree semantics).
 void gpu_free(void* ptr, Stream::NativeHandle stream) noexcept;
+
+/// Tell the pool that Tenuon created stream. Stream calls this function.
+void gpu_pool_add_stream(Stream::NativeHandle stream) noexcept;
+
+/// Tell the pool that Tenuon is about to destroy stream. Stream calls this function before
+/// the destroy. After it, the pool does not use the handle again.
+void gpu_pool_remove_stream(Stream::NativeHandle stream) noexcept;
 
 #if TENUON_GPU_ENABLED
 /// Record event on stream and return the runtime error code. Use this function for all

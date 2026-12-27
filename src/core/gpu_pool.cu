@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tenuon::core {
@@ -93,9 +94,57 @@ constexpr unsigned int kPoolEventFlags = cudaEventDisableTiming;
 
 struct CachedBlock {
     void* ptr = nullptr;
-    Stream::NativeHandle stream = nullptr;  // stream of the last free
+    Stream::NativeHandle stream = nullptr;  // stream of the last free, null when not known
     cudaEvent_t event = nullptr;            // recorded on that stream at free time
+    bool own_stream = false;                // a Tenuon Stream object owns that stream
 };
+
+// HIP faults with the events of a destroyed stream (measured with ROCm 7.2.1 on Linux and
+// ROCm 7.13 on Windows): hipEventQuery and hipEventSynchronize read the stream object of the
+// event after its end, so they can hang or stop the process. hipEventRecord on another
+// stream, hipStreamWaitEvent and hipEventDestroy do not read it. So the pool queries an event
+// only when its stream exists for sure: the stream belongs to a Tenuon Stream object, which
+// calls remove_stream() before the destroy, and the caller holds the mutex of the pool.
+// CUDA permits the query of each event.
+bool can_query(const CachedBlock& blk) noexcept {
+#if TENUON_ROCM_ENABLED
+    return blk.stream != nullptr && blk.own_stream;
+#else
+    return blk.event != nullptr;
+#endif
+}
+
+#if TENUON_ROCM_ENABLED
+/// Return true when the owner of stream destroyed it. hipStreamGetDevice is the stream query
+/// that compares the handle with the list of the existing streams.
+bool stream_ended(Stream::NativeHandle stream) noexcept {
+    hipDevice_t device = 0;
+    if (hipStreamGetDevice(stream, &device) == hipSuccess) {
+        return false;
+    }
+    (void)hipGetLastError();
+    return true;
+}
+#endif
+
+/// Return true when work on stream can use blk from now on.
+bool make_ready(const CachedBlock& blk, Stream::NativeHandle stream) noexcept {
+    if (blk.stream != nullptr && blk.stream == stream) {
+        return true;
+    }
+    if (can_query(blk)) {
+        return cudaEventQuery(blk.event) == cudaSuccess;
+    }
+#if TENUON_ROCM_ENABLED
+    if (blk.stream == nullptr || stream_ended(blk.stream)) {
+        if (cudaStreamWaitEvent(stream, blk.event, 0) == cudaSuccess) {
+            return true;
+        }
+        (void)cudaGetLastError();
+    }
+#endif
+    return false;
+}
 
 class DevicePool {
 public:
@@ -105,12 +154,8 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             const std::size_t limit = (2U * cls > kLargeStep) ? 2U * cls : kLargeStep;
             for (auto it = free_.lower_bound(cls); it != free_.end() && it->first <= limit; ++it) {
-                CachedBlock& blk = it->second;
-                bool ready = (blk.stream == stream);
-                if (!ready && blk.event != nullptr) {
-                    ready = (cudaEventQuery(blk.event) == cudaSuccess);
-                }
-                if (!ready) {
+                const CachedBlock& blk = it->second;
+                if (!make_ready(blk, stream)) {
                     continue;
                 }
                 void* ptr = blk.ptr;
@@ -142,14 +187,15 @@ public:
         return ptr;
     }
 
-    void release(void* ptr, Stream::NativeHandle stream) noexcept {
+    /// Free ptr, ordered on stream. Return false when ptr is not a block of this pool.
+    bool release(void* ptr, Stream::NativeHandle stream, bool own_stream) noexcept {
         std::size_t bytes = 0U;
         cudaEvent_t event = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = live_.find(ptr);
             if (it == live_.end()) {
-                return;  // not a pool block
+                return false;
             }
             bytes = it->second;
             live_.erase(it);
@@ -166,25 +212,39 @@ public:
                 (void)cudaEventDestroy(event);
             }
             (void)cudaFree(ptr);
-            return;
+            return true;
         }
         if (event == nullptr &&
             cudaEventCreateWithFlags(&event, kPoolEventFlags) != cudaSuccess) {
             (void)cudaGetLastError();
             (void)cudaStreamSynchronize(stream);
             (void)cudaFree(ptr);
-            return;
+            return true;
         }
         if (detail::gpu_record_event(event, stream) != cudaSuccess) {
             (void)cudaGetLastError();
             (void)cudaStreamSynchronize(stream);
             (void)cudaEventDestroy(event);
             (void)cudaFree(ptr);
-            return;
+            return true;
         }
+        // The per-thread handle names another stream in each thread, so it does not identify
+        // the stream. The next user of such a block always waits for the event.
+        const Stream::NativeHandle key = (stream == cudaStreamPerThread) ? nullptr : stream;
         std::lock_guard<std::mutex> lock(mutex_);
-        free_.emplace(bytes, CachedBlock{ptr, stream, event});
+        free_.emplace(bytes, CachedBlock{ptr, key, event, own_stream});
         cached_bytes_ += bytes;
+        return true;
+    }
+
+    /// Forget the handle of a stream that ends. Its blocks stay in the pool.
+    void remove_stream(Stream::NativeHandle stream) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& entry : free_) {
+            if (entry.second.stream == stream) {
+                entry.second.stream = nullptr;
+            }
+        }
     }
 
     void release_cached(bool wait) noexcept {
@@ -192,23 +252,20 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto it = free_.begin(); it != free_.end();) {
-                const bool done = (it->second.event == nullptr) ||
-                                  (cudaEventQuery(it->second.event) == cudaSuccess);
-                if (wait || done) {
+                const bool busy = !wait && can_query(it->second) &&
+                                  cudaEventQuery(it->second.event) != cudaSuccess;
+                if (busy) {
+                    ++it;
+                } else {
                     cached_bytes_ -= it->first;
                     drop.push_back(it->second);
                     it = free_.erase(it);
-                } else {
-                    ++it;
                 }
             }
         }
         for (const CachedBlock& blk : drop) {
-            if (blk.event != nullptr) {
-                (void)cudaEventSynchronize(blk.event);
-                (void)cudaEventDestroy(blk.event);
-            }
-            (void)cudaFree(blk.ptr);
+            (void)cudaEventDestroy(blk.event);
+            (void)cudaFree(blk.ptr);  // the runtime waits for pending work
         }
         (void)cudaGetLastError();
     }
@@ -229,19 +286,46 @@ private:
     std::size_t live_bytes_ = 0U;
 };
 
+// The pools of all devices and the streams that Tenuon Stream objects own. The object lives
+// until process exit and is never destroyed: a destructor that ran after the GPU runtime
+// shut down would call into a dead runtime, and the stream of a thread can end late.
+struct PoolRegistry {
+    std::mutex mutex;
+    std::unordered_map<int, DevicePool*> pools;
+    std::unordered_set<Stream::NativeHandle> own_streams;
+};
+
+PoolRegistry& registry() {
+    static auto* r = new PoolRegistry();
+    return *r;
+}
+
 DevicePool& pool_for_current_device() {
-    // The pools live until process exit and are never destroyed: a destructor that
-    // ran after the GPU runtime shut down would call into a dead runtime.
-    static std::mutex map_mutex;
-    static auto* pools = new std::unordered_map<int, DevicePool*>();
     int device = 0;
     (void)cudaGetDevice(&device);
-    std::lock_guard<std::mutex> lock(map_mutex);
-    DevicePool*& p = (*pools)[device];
+    PoolRegistry& reg = registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    DevicePool*& p = reg.pools[device];
     if (p == nullptr) {
         p = new DevicePool();
     }
     return *p;
+}
+
+std::vector<DevicePool*> all_pools() {
+    PoolRegistry& reg = registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::vector<DevicePool*> pools;
+    for (const auto& entry : reg.pools) {
+        pools.push_back(entry.second);
+    }
+    return pools;
+}
+
+bool is_own_stream(Stream::NativeHandle stream) {
+    PoolRegistry& reg = registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    return reg.own_streams.count(stream) != 0U;
 }
 
 }  // namespace
@@ -304,12 +388,52 @@ void gpu_free(void* ptr, Stream::NativeHandle stream) noexcept {
         return;
     }
     if (gpu_allocator() == GpuAllocator::Pool) {
-        pool_for_current_device().release(ptr, stream);
+        const bool own_stream = stream != nullptr && is_own_stream(stream);
+#if TENUON_ROCM_ENABLED
+        // An event record on a destroyed stream stops the process. This can occur when a
+        // buffer lives longer than its stream. Such a block goes back to the driver.
+        if (stream != nullptr && !own_stream && stream_ended(stream)) {
+            stream = nullptr;
+        }
+#endif
+        if (!pool_for_current_device().release(ptr, stream, own_stream)) {
+            // The caller changed the current device after the allocation.
+            for (DevicePool* pool : all_pools()) {
+                if (pool->release(ptr, stream, own_stream)) {
+                    break;
+                }
+            }
+        }
         return;
     }
     // Free on the default stream when no stream is known. A plain cudaFree on memory of
     // the stream-ordered allocator is undefined behavior.
     (void)cudaFreeAsync(ptr, stream);
+}
+
+void gpu_pool_add_stream(Stream::NativeHandle stream) noexcept {
+    if (gpu_allocator() != GpuAllocator::Pool) {
+        return;
+    }
+    try {
+        PoolRegistry& reg = registry();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        reg.own_streams.insert(stream);
+    } catch (const std::bad_alloc&) {
+        // The pool then uses the rules of an external stream, which are also safe.
+    }
+}
+
+void gpu_pool_remove_stream(Stream::NativeHandle stream) noexcept {
+    if (gpu_allocator() != GpuAllocator::Pool) {
+        return;
+    }
+    PoolRegistry& reg = registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.own_streams.erase(stream);
+    for (const auto& entry : reg.pools) {
+        entry.second->remove_stream(stream);
+    }
 }
 
 }  // namespace detail
@@ -332,6 +456,14 @@ void* gpu_allocate(std::size_t bytes, Stream::NativeHandle stream) {
 
 void gpu_free(void* ptr, Stream::NativeHandle stream) noexcept {
     (void)ptr;
+    (void)stream;
+}
+
+void gpu_pool_add_stream(Stream::NativeHandle stream) noexcept {
+    (void)stream;
+}
+
+void gpu_pool_remove_stream(Stream::NativeHandle stream) noexcept {
     (void)stream;
 }
 
