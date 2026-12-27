@@ -11,6 +11,9 @@
 #include "tenuon/core/stream.hpp"
 #include "tenuon/core/views.hpp"
 #include "tenuon/interact/vec_ops.cuh"
+#if TENUON_ROCM_ENABLED
+#include "dispatch_odr_operators.hpp"
+#endif
 
 using AxpbyFn = void (*)(
     double, tenuon::core::Span<const double>, double, tenuon::core::Span<double>,
@@ -27,3 +30,14 @@ double tenuon_test_odr_host_axpby() {
         tenuon::core::Span<double>{y.data(), 3}, tenuon::core::Backend::Cpu, cpu, 1);
     return y[0] + y[1] + y[2];
 }
+
+#if TENUON_ROCM_ENABLED
+// Host instances of the operators that have their own kernels on ROCm, and their CPU results.
+std::vector<double> tenuon_test_odr_host_operators() {
+    const std::vector<double> in = odr_operand_values();
+    std::vector<double> out(OdrResults::kValues);
+    const tenuon::core::Stream cpu(tenuon::core::Backend::Cpu);
+    call_odr_operators(in.data(), out.data(), tenuon::core::Backend::Cpu, cpu);
+    return out;
+}
+#endif

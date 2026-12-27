@@ -176,6 +176,11 @@ void tiled_reduce_cuda(
     Functor functor,
     const tenuon::core::Stream& stream) {
     tenuon::core::require_gpu_stream(stream, "tiled_reduce");
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (launch_own_kernel(functor, targets, sources, out, stream)) {
+        return;
+    }
+#endif
     if constexpr (TARGETS_PER_THREAD == 1) {
         if (targets.size <= kSourceSplitMaxTargets ||
             targets.size < kSourceSplitTargetsPerSm *

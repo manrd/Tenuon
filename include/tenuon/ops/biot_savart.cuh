@@ -576,6 +576,41 @@ struct RayMatrixFunctor {
     }
 };
 
+#if TENUON_ROCM_DEVICE_COMPILATION
+// Kernels in fixed-point arithmetic for RDNA GPUs, which have a slow float64 unit. The function
+// tiled_reduce() calls these overloads.
+
+[[nodiscard]] inline bool has_fixed_sum(tenuon::core::Index sources) {
+    return sources > 0 && tenuon::core::current_device_is_rdna();
+}
+
+template <typename Real>
+    requires std::is_same_v<Real, double>
+[[nodiscard]] bool launch_own_kernel(
+    const SegmentReduceFunctor<Real, Regularization::FiniteScully, false, double>&,
+    const tenuon::core::ConstVec3AoS<Real>& targets, const SegmentSourceView<Real>& sources,
+    const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
+    if (!has_fixed_sum(sources.size)) {
+        return false;
+    }
+    fixed::velocity_sum_fixed_rocm<fixed::SegmentForm>(fixed::VelocityOutput{{}, targets, out}, sources, stream);
+    return true;
+}
+
+template <typename Real>
+    requires std::is_same_v<Real, double>
+[[nodiscard]] bool launch_own_kernel(
+    const RayReduceFunctor<Real, Regularization::FiniteScully, false, double>&,
+    const tenuon::core::ConstVec3AoS<Real>& targets, const RaySourceView<Real>& sources,
+    const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
+    if (!has_fixed_sum(sources.size)) {
+        return false;
+    }
+    fixed::velocity_sum_fixed_rocm<fixed::RayForm>(fixed::VelocityOutput{{}, targets, out}, sources, stream);
+    return true;
+}
+#endif
+
 /// Dispatch finite-segment Biot-Savart reduction over Regularization and AccumulateMode.
 template <typename Real, int BLOCK_SIZE = 128, int TARGETS_PER_THREAD = 1>
 void biot_savart_segment_eval(
@@ -587,16 +622,6 @@ void biot_savart_segment_eval(
     const tenuon::core::Stream& stream,
     AccumulateMode acc_mode = AccumulateMode::Auto,
     int num_threads = 0) {
-#if TENUON_ROCM_DEVICE_COMPILATION
-    if constexpr (std::is_same_v<Real, double>) {
-        if (reg == Regularization::FiniteScully && targets.size > 0 && sources.size > 0 &&
-            tenuon::core::is_gpu_backend(backend) && tenuon::core::current_device_is_rdna()) {
-            tenuon::core::require_gpu_stream(stream, "biot_savart_segment_eval");
-            fixed::velocity_sum_fixed_rocm<fixed::SegmentForm>(fixed::VelocityOutput{{}, targets, out}, sources, stream);
-            return;
-        }
-    }
-#endif
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
     auto run = [&](auto reg_tag) {
         constexpr Regularization R = decltype(reg_tag)::value;
@@ -668,16 +693,6 @@ void biot_savart_ray_eval(
     const tenuon::core::Stream& stream,
     AccumulateMode acc_mode = AccumulateMode::Auto,
     int num_threads = 0) {
-#if TENUON_ROCM_DEVICE_COMPILATION
-    if constexpr (std::is_same_v<Real, double>) {
-        if (reg == Regularization::FiniteScully && targets.size > 0 && sources.size > 0 &&
-            tenuon::core::is_gpu_backend(backend) && tenuon::core::current_device_is_rdna()) {
-            tenuon::core::require_gpu_stream(stream, "biot_savart_ray_eval");
-            fixed::velocity_sum_fixed_rocm<fixed::RayForm>(fixed::VelocityOutput{{}, targets, out}, sources, stream);
-            return;
-        }
-    }
-#endif
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
     auto run = [&](auto reg_tag) {
         constexpr Regularization R = decltype(reg_tag)::value;

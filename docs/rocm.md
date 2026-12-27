@@ -50,6 +50,10 @@ These kernels run only on RDNA GPUs (gfx10, gfx11 and gfx12). CDNA GPUs have a f
 
 The float64 velocity sums compute a record of each source once and use it for up to eight targets. A target next to a node or next to the line of a source needs more digits than this form has. The kernel evaluates such a pair with the form for single pairs. When most pairs need that form, for example for segments that are much longer than the distance of the targets, a kernel uses only the form for single pairs. The sum is then about two times slower, with the same accuracy.
 
+### Backend branches in shared headers
+
+Do not put a ROCm branch into a function template that a CPU translation unit also instantiates. The program then has two different copies of one function. The linker keeps one of them, and this can be the copy without the branch. Put the branch into a function that only GPU translation units use, for example a function with the suffix `_cuda`. For `tiled_reduce()`, add an overload of `launch_own_kernel()` (see `interact/concepts.hpp`).
+
 ## GPU memory allocator
 
 `DeviceBuffer` and the work memory of the operators use the allocator that `TENUON_GPU_ALLOCATOR` selects at run time:

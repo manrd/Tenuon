@@ -4,6 +4,10 @@
 // host-only translation unit and links first. This device translation unit calls
 // the same template on the GPU backend. The GPU call must launch the kernel and must
 // not reach the host-only branch that throws "CUDA is disabled".
+//
+// On ROCm, the same rule applies to the operators that have their own fixed-point kernels. Both
+// units define the operator templates. The GPU call must launch the fixed-point kernels, so its
+// result must be equal, bit by bit, to the result of a direct launch.
 
 #include <cmath>
 #include <cstdlib>
@@ -16,6 +20,11 @@
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon/interact/vec_ops.cuh"
+#if TENUON_ROCM_ENABLED
+#include "dispatch_odr_operators.hpp"
+
+std::vector<double> tenuon_test_odr_host_operators();
+#endif
 
 double tenuon_test_odr_host_axpby();
 
@@ -27,6 +36,39 @@ double tenuon_test_odr_host_axpby();
             std::exit(1);                                                       \
         }                                                                       \
     } while (0)
+
+#if TENUON_ROCM_DEVICE_COMPILATION
+void test_operators_with_own_kernels(const tenuon::core::Stream& st, tenuon::core::Backend gpu) {
+    namespace fixed = tenuon::ops::fixed;
+    if (!tenuon::core::current_device_is_rdna()) {
+        return;
+    }
+    const std::vector<double> host_in = odr_operand_values();
+    tenuon::core::DeviceBuffer<double> in(host_in.size(), st, gpu);
+    tenuon::core::DeviceBuffer<double> called(OdrResults::kValues, st, gpu);
+    tenuon::core::DeviceBuffer<double> direct(OdrResults::kValues, st, gpu);
+    in.copy_from_host(host_in.data(), host_in.size(), st);
+    call_odr_operators(in.data(), called.data(), gpu, st);
+
+    const OdrOperands operand(in.data());
+    const OdrResults result(direct.data());
+    fixed::velocity_sum_fixed_rocm<fixed::SegmentForm>(
+        fixed::VelocityOutput{{}, operand.targets, result.segment_sum}, operand.segments, st);
+    fixed::velocity_sum_fixed_rocm<fixed::RayForm>(
+        fixed::VelocityOutput{{}, operand.targets, result.ray_sum}, operand.rays, st);
+
+    std::vector<double> a(OdrResults::kValues);
+    std::vector<double> b(OdrResults::kValues);
+    called.copy_to_host(a.data(), a.size(), st);
+    direct.copy_to_host(b.data(), b.size(), st);
+    st.synchronize();
+    const std::vector<double> cpu = tenuon_test_odr_host_operators();
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        TENUON_TEST_CHECK(a[i] == b[i]);
+        TENUON_TEST_CHECK(std::abs(a[i] - cpu[i]) < 1e-11);
+    }
+}
+#endif
 
 int main() {
     // Host translation unit result: 2 * (1 + 2 + 3) + (4 + 5 + 6) = 27.
@@ -62,6 +104,9 @@ int main() {
     for (std::size_t i = 0; i < out.size(); ++i) {
         TENUON_TEST_CHECK(std::abs(out[i] - (3.0 * hx[i] - 2.0 * hy[i])) < 1e-14);
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    test_operators_with_own_kernels(st, gpu);
+#endif
     std::cout << "test_dispatch_odr: CPU + " << tenuon::test::gpu_label() << " passed\n";
     return 0;
 }
