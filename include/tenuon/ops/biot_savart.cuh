@@ -259,6 +259,14 @@ struct OrientedTargetView {
     }
 };
 
+}  // namespace tenuon::ops
+
+#if TENUON_ROCM_DEVICE_COMPILATION
+#include "tenuon/ops/biot_savart_fixed_sums.cuh"
+#endif
+
+namespace tenuon::ops {
+
 /// Evaluate a single finite-segment Biot-Savart kernel at point xp.
 template <typename Real, Regularization Reg = Regularization::FiniteScully>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_biot_savart_segment(
@@ -579,6 +587,16 @@ void biot_savart_segment_eval(
     const tenuon::core::Stream& stream,
     AccumulateMode acc_mode = AccumulateMode::Auto,
     int num_threads = 0) {
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (reg == Regularization::FiniteScully && targets.size > 0 && sources.size > 0 &&
+            tenuon::core::is_gpu_backend(backend) && tenuon::core::current_device_is_rdna()) {
+            tenuon::core::require_gpu_stream(stream, "biot_savart_segment_eval");
+            fixed::velocity_sum_fixed_rocm<fixed::SegmentForm>(fixed::VelocityOutput{{}, targets, out}, sources, stream);
+            return;
+        }
+    }
+#endif
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
     auto run = [&](auto reg_tag) {
         constexpr Regularization R = decltype(reg_tag)::value;
@@ -650,6 +668,16 @@ void biot_savart_ray_eval(
     const tenuon::core::Stream& stream,
     AccumulateMode acc_mode = AccumulateMode::Auto,
     int num_threads = 0) {
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (reg == Regularization::FiniteScully && targets.size > 0 && sources.size > 0 &&
+            tenuon::core::is_gpu_backend(backend) && tenuon::core::current_device_is_rdna()) {
+            tenuon::core::require_gpu_stream(stream, "biot_savart_ray_eval");
+            fixed::velocity_sum_fixed_rocm<fixed::RayForm>(fixed::VelocityOutput{{}, targets, out}, sources, stream);
+            return;
+        }
+    }
+#endif
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
     auto run = [&](auto reg_tag) {
         constexpr Regularization R = decltype(reg_tag)::value;
@@ -3301,6 +3329,24 @@ void biot_savart_open_polyline_eval_cuda(
     if (targets.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (reg == Regularization::FiniteScully && (include_segments || include_rays) &&
+            sources.size > 0 && sources.n_verts >= 2 && tenuon::core::current_device_is_rdna() &&
+            static_cast<std::int64_t>(sources.size + 32) * (sources.n_verts + 1) < (std::int64_t{1} << 31)) {
+            const fixed::PolylineSources lines{sources, include_segments, include_rays};
+            const fixed::VelocityOutput output{{}, targets, out};
+            if (target_core.use_cross_group && target_core.target_rc2 != nullptr && sources.has_src_group() &&
+                (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr)) {
+                fixed::velocity_sum_fixed_rocm<fixed::PolylineLegForm, fixed::PolylineRayForm>(
+                    fixed::GroupedVelocityOutput{output, target_core}, lines, stream);
+            } else {
+                fixed::velocity_sum_fixed_rocm<fixed::PolylineLegForm, fixed::PolylineRayForm>(output, lines, stream);
+            }
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;

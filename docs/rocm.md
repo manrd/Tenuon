@@ -44,9 +44,11 @@ HIP code compiles with `-ffp-contract=off`, the same policy as the CPU SIMD sour
 
 ## Integer arithmetic in float64 kernels
 
-RDNA GPUs run a float64 instruction at 1/16 to 1/32 of the float32 rate. A 32-bit integer multiply-add with a 64-bit sum is about eight times faster than a float64 instruction. Some float64 kernels therefore use 64-bit fixed-point numbers with a common exponent for each vector. The headers `fixed_point.hpp`, `biot_savart_fixed.hpp`, `laplace_fixed_math.hpp` and `laplace_polygon_fixed.hpp` give the methods and the error bounds. The results have float64 accuracy, and the tests compare them with values of a higher precision.
+RDNA GPUs run a float64 instruction at 1/16 to 1/32 of the float32 rate. A 32-bit integer multiply-add with a 64-bit sum is about eight times faster than a float64 instruction. Some float64 kernels therefore use 64-bit fixed-point numbers with a common exponent for each vector. The headers `fixed_point.hpp`, `biot_savart_fixed.hpp`, `biot_savart_fixed_pair.hpp`, `laplace_fixed_math.hpp` and `laplace_polygon_fixed.hpp` give the methods and the error bounds. The results have float64 accuracy, and the tests compare them with values of a higher precision.
 
 These kernels run only on RDNA GPUs (gfx10, gfx11 and gfx12). CDNA GPUs have a fast float64 unit and use the float64 kernels. Pairs outside the range of the fixed-point forms go to the float64 reference functions. Infinite and NaN operands do this too.
+
+The float64 velocity sums compute a record of each source once and use it for up to eight targets. A target next to a node or next to the line of a source needs more digits than this form has. The kernel evaluates such a pair with the form for single pairs. When most pairs need that form, for example for segments that are much longer than the distance of the targets, a kernel uses only the form for single pairs. The sum is then about two times slower, with the same accuracy.
 
 ## GPU memory allocator
 

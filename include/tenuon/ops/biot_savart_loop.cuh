@@ -89,6 +89,38 @@ struct ClosedLoopView {
     }
 };
 
+#if TENUON_ROCM_DEVICE_COMPILATION
+namespace fixed {
+
+/// Legs of closed loops without side nodes and with a core radius per loop, for the sums in
+/// biot_savart_fixed_sums.cuh.
+struct ClosedLoopForm : SegmentSteps {
+    using Sources = ClosedLoopView<double>;
+
+    /// Largest number of loops, so that the number of a leg is a 32-bit integer.
+    static constexpr std::int64_t kMaxLoops = std::int64_t{1} << 28;
+
+    TENUON_HD static TENUON_FORCEINLINE bool supports(const Sources& s) noexcept {
+        return s.size > 0 && s.size <= kMaxLoops && !s.has_side_nodes() && !s.rc2_is_2d;
+    }
+
+    TENUON_HD static TENUON_FORCEINLINE tenuon::core::Index count(const Sources& s) noexcept {
+        return 4 * s.size;
+    }
+
+    __device__ static TENUON_FORCEINLINE Group load(const Sources& s, tenuon::core::Index first, int lane) noexcept {
+        const tenuon::core::Index i = first + lane;
+        const bool valid = i < 4 * s.size;
+        const tenuon::core::Index j = valid ? i / 4 : s.size - 1;
+        const int leg = static_cast<int>(static_cast<U32>(i) % 4U);
+        return make_group(s.load_corner(j, leg), s.load_corner(j, (leg + 1) % 4),
+                          {s.load_weight(j), s.load_rc2(0, j), valid, true});
+    }
+};
+
+}  // namespace fixed
+#endif
+
 /// View over indexed curved polylines minus reference outgoing semi-infinite rays.
 /// Entry j evaluates: -ray(w[0], direction) + sum seg(w[k], w[k+1]) + ray(w[L-1], direction).
 template <typename Real>
@@ -981,6 +1013,14 @@ void biot_savart_closed_loop_eval_cuda(
     if (targets.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (fixed::ClosedLoopForm::supports(loops) && tenuon::core::current_device_is_rdna()) {
+            fixed::velocity_sum_fixed_rocm<fixed::ClosedLoopForm>(fixed::VelocityOutput{{}, targets, out}, loops, stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     if (static_cast<std::int64_t>(targets.size) <
         detail::kClosedLoopSplitTargetsPerSm * tenuon::core::current_device_sm_count()) {
@@ -1015,6 +1055,14 @@ void biot_savart_closed_loop_normal_eval_cuda(
     if (targets.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (fixed::ClosedLoopForm::supports(loops) && tenuon::core::current_device_is_rdna()) {
+            fixed::velocity_sum_fixed_rocm<fixed::ClosedLoopForm>(fixed::NormalVelocityOutput{{}, targets, out}, loops, stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     const std::int64_t sm_count = tenuon::core::current_device_sm_count();
     if (static_cast<std::int64_t>(targets.size) <
