@@ -212,7 +212,7 @@ template <typename Real>
         return V3::zero();
     }
     const Real eps = M::eps_floor();
-    const V3 c = tenuon::core::cross(r1, r2);
+    const V3 c = segment_cross(r0, r1, n1, r2, n2);
     const Real d01 = tenuon::core::dot(r0, r1);
     const Real d02 = tenuon::core::dot(r0, r2);
     // Each branch forms one numerator and one denominator, so a segment needs

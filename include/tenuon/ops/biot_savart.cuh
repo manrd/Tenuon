@@ -267,6 +267,19 @@ struct OrientedTargetView {
 
 namespace tenuon::ops {
 
+/// Cross product r1 x r2 of the displacements from the two ends of a segment to the target.
+/// With the segment vector r0 = r1 - r2, it is equal to r0 x r1 and to r0 x r2. The product with
+/// the shorter displacement has a rounding error of eps |r0| min(|r1|, |r2|). The product
+/// r1 x r2 has an error of eps |r1| |r2|. For a short segment far from the target, this error is
+/// larger than the result. size1 and size2 are |r1| and |r2|, or their squares.
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> segment_cross(
+    const tenuon::core::Vec3<Real>& r0,
+    const tenuon::core::Vec3<Real>& r1, Real size1,
+    const tenuon::core::Vec3<Real>& r2, Real size2) noexcept {
+    return tenuon::core::cross(r0, (size1 <= size2) ? r1 : r2);
+}
+
 /// Evaluate a single finite-segment Biot-Savart kernel at point xp.
 template <typename Real, Regularization Reg = Regularization::FiniteScully>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_biot_savart_segment(
@@ -292,7 +305,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     const V3 r2 = xp - xb;
     const V3 r0 = xb - xa;
 
-    const V3 c = tenuon::core::cross(r1, r2);
+    const V3 c = segment_cross(r0, r1, tenuon::core::dot(r1, r1), r2, tenuon::core::dot(r2, r2));
     const Real cr2 = tenuon::core::dot(c, c);
     const Real r0_sq = tenuon::core::dot(r0, r0);
 
@@ -800,7 +813,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     using M = tenuon::core::Math<Real>;
     using Vec3T = tenuon::core::Vec3<Real>;
 
-    const Vec3T c = tenuon::core::cross(r1, r2);
+    const Vec3T c = segment_cross(r0, r1, d1_raw, r2, d2_raw);
     const Real cr2 = tenuon::core::dot(c, c);
 
     if constexpr (Reg == Regularization::FiniteScully) {
