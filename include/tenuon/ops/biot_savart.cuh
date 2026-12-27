@@ -589,67 +589,6 @@ struct RayMatrixFunctor {
     }
 };
 
-#if TENUON_ROCM_DEVICE_COMPILATION
-// Kernels in fixed-point arithmetic for RDNA GPUs, which have a slow float64 unit. The functions
-// tiled_reduce() and tiled_assemble() call these overloads.
-
-[[nodiscard]] inline bool has_fixed_sum(tenuon::core::Index sources) {
-    return sources > 0 && tenuon::core::current_device_is_rdna();
-}
-
-template <typename Real>
-    requires std::is_same_v<Real, double>
-[[nodiscard]] bool launch_own_kernel(
-    const SegmentReduceFunctor<Real, Regularization::FiniteScully, false, double>&,
-    const tenuon::core::ConstVec3AoS<Real>& targets, const SegmentSourceView<Real>& sources,
-    const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
-    if (!has_fixed_sum(sources.size)) {
-        return false;
-    }
-    fixed::velocity_sum_fixed_rocm<fixed::SegmentForm>(fixed::VelocityOutput{{}, targets, out}, sources, stream);
-    return true;
-}
-
-template <typename Real>
-    requires std::is_same_v<Real, double>
-[[nodiscard]] bool launch_own_kernel(
-    const RayReduceFunctor<Real, Regularization::FiniteScully, false, double>&,
-    const tenuon::core::ConstVec3AoS<Real>& targets, const RaySourceView<Real>& sources,
-    const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
-    if (!has_fixed_sum(sources.size)) {
-        return false;
-    }
-    fixed::velocity_sum_fixed_rocm<fixed::RayForm>(fixed::VelocityOutput{{}, targets, out}, sources, stream);
-    return true;
-}
-
-template <typename Real>
-    requires std::is_same_v<Real, double>
-[[nodiscard]] bool launch_own_kernel(
-    const SegmentMatrixFunctor<Real, Regularization::FiniteScully>&,
-    const OrientedTargetView<Real>& targets, const SegmentSourceView<Real>& sources,
-    const tenuon::core::MatrixView<Real>& out, const tenuon::core::Stream& stream) {
-    if (!has_fixed_sum(sources.size) || !fixed::matrix_kernel_is_better(targets.size, sources.size, sources.size)) {
-        return false;
-    }
-    fixed::velocity_matrix_fixed_rocm<fixed::SegmentColumns>(fixed::MatrixOutput{{}, targets, out}, sources, stream);
-    return true;
-}
-
-template <typename Real>
-    requires std::is_same_v<Real, double>
-[[nodiscard]] bool launch_own_kernel(
-    const RayMatrixFunctor<Real, Regularization::FiniteScully>&,
-    const OrientedTargetView<Real>& targets, const RaySourceView<Real>& sources,
-    const tenuon::core::MatrixView<Real>& out, const tenuon::core::Stream& stream) {
-    if (!has_fixed_sum(sources.size) || !fixed::matrix_kernel_is_better(targets.size, sources.size, sources.size)) {
-        return false;
-    }
-    fixed::velocity_matrix_fixed_rocm<fixed::RayColumns>(fixed::MatrixOutput{{}, targets, out}, sources, stream);
-    return true;
-}
-#endif
-
 /// Dispatch finite-segment Biot-Savart reduction over Regularization and AccumulateMode.
 template <typename Real, int BLOCK_SIZE = 128, int TARGETS_PER_THREAD = 1>
 void biot_savart_segment_eval(
@@ -970,65 +909,137 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
 namespace tenuon::ops {
 
 #if TENUON_ROCM_DEVICE_COMPILATION
-// Float32 kernels for RDNA GPUs (see launch_own_kernel() above for the float64 kernels). The sum
-// with an error term replaces the compensated sum and the float64 sum of the functors.
+// Kernels for RDNA GPUs. These GPUs have a slow float64 unit, so the float64 operators use
+// fixed-point arithmetic. The float32 operators use the compact forms, and a sum with an error
+// term replaces the compensated sum and the float64 sum of the functors. The functions
+// tiled_reduce() and tiled_assemble() call the overloads of launch_own_kernel().
 
-template <typename Real, bool UseCompensated, typename Acc>
-    requires std::is_same_v<Real, float>
+namespace fixed {
+
+/// The sources of the policy Form, where the core radius is a cutoff distance.
+template <typename Form>
+struct WithCutoff : Form {
+    template <typename Extra>
+    __device__ static TENUON_FORCEINLINE bool add(
+        CrossSum& sum, const Triple& r, I32 unit, const typename Form::Record& s, const Extra& extra) noexcept {
+        return Form::add(sum, r, unit, s, Cutoff<Extra>{extra});
+    }
+
+    /// Velocity of one source from the float64 form.
+    __device__ static TENUON_FORCEINLINE Vec3d single(
+        const Vec3d& p, const typename Form::Group& g, double extra_rc2) noexcept {
+        return velocity(p, g, g.s.factor(), g.s.rc2() + extra_rc2);
+    }
+
+private:
+    __device__ static TENUON_FORCEINLINE Vec3d velocity(
+        const Vec3d& p, const SegmentGroup& g, double w, double rc2) noexcept {
+        return eval_biot_savart_segment<double, Regularization::Cutoff>(
+            p, {{g.a.x, g.a.y, g.a.z, w}, {g.b.x, g.b.y, g.b.z, rc2}});
+    }
+
+    __device__ static TENUON_FORCEINLINE Vec3d velocity(
+        const Vec3d& p, const RayGroup& g, double w, double rc2) noexcept {
+        return eval_biot_savart_ray<double, Regularization::Cutoff>(
+            p, {{g.o.x, g.o.y, g.o.z, w}, {g.d.x, g.d.y, g.d.z, rc2}});
+    }
+};
+
+}  // namespace fixed
+
+namespace detail {
+
+template <typename Form, Regularization Reg>
+using FixedForm = std::conditional_t<Reg == Regularization::Cutoff, fixed::WithCutoff<Form>, Form>;
+template <typename Form, Regularization Reg>
+using CompactForm = std::conditional_t<Reg == Regularization::Cutoff, compact::WithCutoff<Form>, Form>;
+
+/// Launch the sum over independent sources. Fixed and Compact are the policies of the source type
+/// for the two numbers of bits, and Acc is the type of the sum. Return false without a launch
+/// when the general kernel must evaluate the sum.
+template <Regularization Reg, typename Acc, typename Fixed, typename Compact, typename Real, typename Sources>
+[[nodiscard]] bool launch_velocity_sum(
+    const tenuon::core::ConstVec3AoS<Real>& targets, const Sources& sources,
+    const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
+    if (sources.size <= 0 || !tenuon::core::current_device_is_rdna()) {
+        return false;
+    }
+    if constexpr (std::is_same_v<Real, double>) {
+        fixed::velocity_sum_fixed_rocm<FixedForm<Fixed, Reg>>(
+            fixed::VelocityOutput{{}, targets, out}, sources, stream);
+    } else {
+        constexpr int kPart = std::is_same_v<Acc, double> ? 1 : compact::kPartTerms;
+        compact::velocity_sum_compact_rocm<CompactForm<Compact, Reg>, compact::NoForm, kPart>(
+            compact::VelocityOutput<Real>{{}, targets, out}, sources, stream);
+    }
+    return true;
+}
+
+/// Launch the kernel for a matrix with one source for each column (see launch_velocity_sum()).
+template <Regularization Reg, typename Fixed, typename Compact, typename Real, typename Sources>
+[[nodiscard]] bool launch_velocity_matrix(
+    const OrientedTargetView<Real>& targets, const Sources& sources,
+    const tenuon::core::MatrixView<Real>& out, const tenuon::core::Stream& stream) {
+    if (sources.size <= 0 || !tenuon::core::current_device_is_rdna()) {
+        return false;
+    }
+    if constexpr (std::is_same_v<Real, double>) {
+        if (!fixed::matrix_kernel_is_better(targets.size, sources.size, sources.size)) {
+            return false;
+        }
+        fixed::velocity_matrix_fixed_rocm<fixed::SourceColumns<FixedForm<Fixed, Reg>>>(
+            fixed::MatrixOutput{{}, targets, out}, sources, stream);
+    } else {
+        const compact::MatrixOutput<Real> output{{}, targets, out};
+        if (!compact::matrix_kernel_is_better(output, sources.size, sources.size)) {
+            return false;
+        }
+        compact::velocity_matrix_compact_rocm<compact::SourceColumns<CompactForm<Compact, Reg>>>(
+            output, sources, stream);
+    }
+    return true;
+}
+
+}  // namespace detail
+
+template <typename Real, Regularization Reg, bool UseCompensated, typename Acc>
+    requires(Reg != Regularization::Algebraic)
 [[nodiscard]] bool launch_own_kernel(
-    const SegmentReduceFunctor<Real, Regularization::FiniteScully, UseCompensated, Acc>&,
+    const SegmentReduceFunctor<Real, Reg, UseCompensated, Acc>&,
     const tenuon::core::ConstVec3AoS<Real>& targets, const SegmentSourceView<Real>& sources,
     const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
-    if (!has_fixed_sum(sources.size)) {
-        return false;
-    }
-    constexpr int kPart = std::is_same_v<Acc, double> ? 1 : compact::kPartTerms;
-    compact::velocity_sum_compact_rocm<compact::SegmentForm<Real>, compact::NoForm, kPart>(
-        compact::VelocityOutput<Real>{{}, targets, out}, sources, stream);
-    return true;
+    return detail::launch_velocity_sum<Reg, Acc, fixed::SegmentForm, compact::SegmentForm<Real>>(
+        targets, sources, out, stream);
 }
 
-template <typename Real, bool UseCompensated, typename Acc>
-    requires std::is_same_v<Real, float>
+template <typename Real, Regularization Reg, bool UseCompensated, typename Acc>
+    requires(Reg != Regularization::Algebraic)
 [[nodiscard]] bool launch_own_kernel(
-    const RayReduceFunctor<Real, Regularization::FiniteScully, UseCompensated, Acc>&,
+    const RayReduceFunctor<Real, Reg, UseCompensated, Acc>&,
     const tenuon::core::ConstVec3AoS<Real>& targets, const RaySourceView<Real>& sources,
     const tenuon::core::Vec3AoS<Real>& out, const tenuon::core::Stream& stream) {
-    if (!has_fixed_sum(sources.size)) {
-        return false;
-    }
-    constexpr int kPart = std::is_same_v<Acc, double> ? 1 : compact::kPartTerms;
-    compact::velocity_sum_compact_rocm<compact::RayForm<Real>, compact::NoForm, kPart>(
-        compact::VelocityOutput<Real>{{}, targets, out}, sources, stream);
-    return true;
+    return detail::launch_velocity_sum<Reg, Acc, fixed::RayForm, compact::RayForm<Real>>(
+        targets, sources, out, stream);
 }
 
-template <typename Real>
-    requires std::is_same_v<Real, float>
+template <typename Real, Regularization Reg>
+    requires(Reg != Regularization::Algebraic)
 [[nodiscard]] bool launch_own_kernel(
-    const SegmentMatrixFunctor<Real, Regularization::FiniteScully>&,
+    const SegmentMatrixFunctor<Real, Reg>&,
     const OrientedTargetView<Real>& targets, const SegmentSourceView<Real>& sources,
     const tenuon::core::MatrixView<Real>& out, const tenuon::core::Stream& stream) {
-    const compact::MatrixOutput<Real> output{{}, targets, out};
-    if (!has_fixed_sum(sources.size) || !compact::matrix_kernel_is_better(output, sources.size, sources.size)) {
-        return false;
-    }
-    compact::velocity_matrix_compact_rocm<compact::SegmentColumns<Real>>(output, sources, stream);
-    return true;
+    return detail::launch_velocity_matrix<Reg, fixed::SegmentForm, compact::SegmentForm<Real>>(
+        targets, sources, out, stream);
 }
 
-template <typename Real>
-    requires std::is_same_v<Real, float>
+template <typename Real, Regularization Reg>
+    requires(Reg != Regularization::Algebraic)
 [[nodiscard]] bool launch_own_kernel(
-    const RayMatrixFunctor<Real, Regularization::FiniteScully>&,
+    const RayMatrixFunctor<Real, Reg>&,
     const OrientedTargetView<Real>& targets, const RaySourceView<Real>& sources,
     const tenuon::core::MatrixView<Real>& out, const tenuon::core::Stream& stream) {
-    const compact::MatrixOutput<Real> output{{}, targets, out};
-    if (!has_fixed_sum(sources.size) || !compact::matrix_kernel_is_better(output, sources.size, sources.size)) {
-        return false;
-    }
-    compact::velocity_matrix_compact_rocm<compact::RayColumns<Real>>(output, sources, stream);
-    return true;
+    return detail::launch_velocity_matrix<Reg, fixed::RayForm, compact::RayForm<Real>>(
+        targets, sources, out, stream);
 }
 #endif
 

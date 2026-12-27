@@ -23,31 +23,19 @@
 
 namespace tenuon::ops::fixed {
 
-/// One segment for each column.
-struct SegmentColumns {
-    using Sources = SegmentSourceView<double>;
+/// One source of the policy Form for each column.
+template <typename Form>
+struct SourceColumns {
+    using Sources = typename Form::Sources;
 
-    TENUON_HD static TENUON_FORCEINLINE Index count(const Sources& s) noexcept { return s.size; }
+    TENUON_HD static TENUON_FORCEINLINE Index count(const Sources& s) noexcept { return Form::count(s); }
 
     /// Call f(steps, group) for each part of the 32 columns from the column first. The sources s
     /// are in the argument memory of the kernel.
     template <typename Function>
     __device__ static TENUON_FORCEINLINE void for_each_part(
         const Sources& s, Index first, int lane, const Function& f) noexcept {
-        f(SegmentSteps{}, SegmentForm::load(s, first, lane));
-    }
-};
-
-/// One ray for each column.
-struct RayColumns {
-    using Sources = RaySourceView<double>;
-
-    TENUON_HD static TENUON_FORCEINLINE Index count(const Sources& s) noexcept { return s.size; }
-
-    template <typename Function>
-    __device__ static TENUON_FORCEINLINE void for_each_part(
-        const Sources& s, Index first, int lane, const Function& f) noexcept {
-        f(RaySteps{}, RayForm::load(s, first, lane));
+        f(Form{}, Form::load(s, first, lane));
     }
 };
 

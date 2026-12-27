@@ -22,13 +22,19 @@
 //   a >= 0:  k = (n + a) / (n (h^2 + r_c^2)),
 //   a <  0:  k = n / ((n + |a|) (n^2 + r_c^2)).
 //
+// With the type Cutoff, r_c is a cutoff distance and not a core radius (Regularization::Cutoff).
+// The formulas then have r_c = 0. A target gets no velocity from a source when the distance to
+// the source is not larger than r_c. This distance is D for g < 0, the distance to the nearer
+// node for g >= 0, h for a >= 0, and n for a < 0.
+//
 // The functions for pairs return true for a "near" pair, and add nothing. The caller evaluates
 // these pairs with the forms in biot_savart_fixed.hpp. A pair is near when
 //   - the displacement from the node has less than about 2^-8 of the size of the coordinates,
 //   - for a segment, m or D^2 + r_c^2 is below about 2^-7 of |r_a|^2, or the angle between r_a
 //     and r_0 is below about 2^-6,
 //   - for a ray, the angle between r and the line of the ray is below about 2^-10, or the
-//     length of the direction is not 1.
+//     length of the direction is not 1,
+//   - with a cutoff, the target is next to the cutoff distance.
 // For targets in all directions, the root mean square of the error of the other pairs is about
 // 2^-51 of the term. For a segment, the error is about 2^-52 divided by the angle between r_a
 // and r_0. The tests limit the largest error. A source without an effect (no source, a strength
@@ -357,6 +363,17 @@ inline constexpr I32 kNoCoreExponent = -(1 << 22);
 /// The pair has only the core of the source.
 struct NoExtraCore {};
 
+/// The squared core radii of the pair are the square of a cutoff distance.
+template <typename Extra>
+struct Cutoff {
+    Extra extra;
+};
+
+template <typename Extra>
+inline constexpr bool kIsCutoff = false;
+template <typename Extra>
+inline constexpr bool kIsCutoff<Cutoff<Extra>> = true;
+
 /// Sum of a squared distance z and squared core radii, in units of z 2^down.
 struct CoreSum {
     U64 c;
@@ -371,6 +388,14 @@ struct CoreSum {
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE CoreSum add_core(U64 z, U64 a, I32 ea, U64 b, I32 eb) noexcept {
     const I32 down = max_i(max_i(ea, eb), 0);
     return {shift_right(z, down) + shift_right(a, down - ea) + shift_right(b, down - eb), down};
+}
+
+/// True when the squared distance v is below the square of the cutoff distance, which is limit.
+/// The flag near is set for a target next to the limit.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool inside_cutoff(U64 v, const CoreSum& limit, bool& near) noexcept {
+    const I32 d = static_cast<I32>(high(shift_right(v, limit.down)) - high(limit.c));
+    near = near | (static_cast<U32>(d + 1) < 2U);
+    return !near & (d < 0);
 }
 
 /// First node of a pair: r = digits 2^e, |r|^2 = d 2^(64 + 2 e).
@@ -398,12 +423,24 @@ struct SegmentFactor {
     I32 e;
 };
 
+/// z plus the squared cores times |r_0|^2, for a z with the exponent -ez relative to |r_0|^2.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE CoreSum add_cores(
+    U64 z, const SegmentRecord& s, I32 ez, const NoExtraCore&) noexcept {
+    return add_core(z, s.core, s.ec + ez);
+}
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE CoreSum add_cores(
+    U64 z, const SegmentRecord& s, I32 ez, const ExtraCore& extra) noexcept {
+    return add_core(z, s.core, s.ec + ez, mul_high(extra.m, s.unit), extra.e - 64 + ez);
+}
+
 /// Factor k of the segment between two nodes. ta = r_a . r_0 has the exponent 64 + f.e + s.es.
-/// The flag near is set for a target near the line of the segment.
+/// The flag near is set for a target near the line of the segment, and skip is set for a target
+/// inside of the cutoff distance.
 template <typename Extra>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE SegmentFactor segment_factor(
     const PairFrame& f, I64 da, const Length& na, I64 db, const Length& nb, I64 ta, const SegmentRecord& s,
-    [[maybe_unused]] const Extra& extra, bool& near) noexcept {
+    const Extra& extra, bool& near, [[maybe_unused]] bool& skip) noexcept {
     const I32 sigma = f.e - s.es;
     const U64 p = static_cast<U64>(length_product(na, nb));
     const I64 g = da - shift_right(ta, sigma);
@@ -419,10 +456,11 @@ template <typename Extra>
     // c = z + r_c^2 |r_0|^2 in units of z 2^down.
     const I32 ez = 2 * (up - f.e);
     const CoreSum c = [&] {
-        if constexpr (std::is_same_v<Extra, NoExtraCore>) {
-            return add_core(z, s.core, s.ec + ez);
+        if constexpr (kIsCutoff<Extra>) {
+            skip = inside_cutoff(obtuse ? z : mr, add_cores(U64{0}, s, ez, extra.extra), near);
+            return CoreSum{z, 0};
         } else {
-            return add_core(z, s.core, s.ec + ez, mul_high(extra.m, s.unit), extra.e - 64 + ez);
+            return add_cores(z, s, ez, extra);
         }
     }();
     // The shift is not negative for m above the limit kNearestNode.
@@ -567,8 +605,9 @@ template <typename Extra = NoExtraCore>
     bool near = f.near | (min_i(static_cast<I32>(high(static_cast<U64>(f.d))), static_cast<I32>(high(static_cast<U64>(db)))) < kNearestNode);
     const Length na = length_of(f.d);
     const Length nb = length_of(db);
-    const SegmentFactor k = segment_factor(f, f.d, na, db, nb, ta, s, extra, near);
-    return sum.add(scale_weight(k.k, s.w), f.r, 96 + s.ew + f.e + k.e, near);
+    bool skip = false;
+    const SegmentFactor k = segment_factor(f, f.d, na, db, nb, ta, s, extra, near, skip);
+    return sum.add(scale_weight(k.k, s.w), f.r, 96 + s.ew + f.e + k.e, near | skip) & !skip;
 }
 
 /// d x r / 2^64 with d from split_scaled.
@@ -579,6 +618,17 @@ template <typename Extra = NoExtraCore>
     return {mad(d.yh, r.zh, mad(-d.zh, r.yh, static_cast<I64>(cx))),
             mad(d.zh, r.xh, mad(-d.xh, r.zh, static_cast<I64>(cy))),
             mad(d.xh, r.yh, mad(-d.yh, r.xh, static_cast<I64>(cz)))};
+}
+
+/// z plus the squared cores, for a z with the exponent ez.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE CoreSum add_cores(
+    U64 z, const RayRecord& s, I32 ez, const NoExtraCore&) noexcept {
+    return add_core(z, s.core, s.ec - ez);
+}
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE CoreSum add_cores(
+    U64 z, const RayRecord& s, I32 ez, const ExtraCore& extra) noexcept {
+    return add_core(z, s.core, s.ec - ez, extra.m, extra.e - ez);
 }
 
 /// Add the velocity of the ray with the record s. r is the displacement from its node in units
@@ -608,14 +658,16 @@ template <typename Extra = NoExtraCore>
     // v = z + r_c^2 in units of 2^(ez + down).
     const U64 z = static_cast<U64>(behind ? d : cc) << 2;
     const I32 ez = 62 + 2 * (behind ? e : ex + 64);
+    bool near = !s.unit | (up > kPairShiftLimit) | (uc > kAxisShiftLimit);
+    bool skip = false;
     const CoreSum v = [&] {
-        if constexpr (std::is_same_v<Extra, NoExtraCore>) {
-            return add_core(z, s.core, s.ec - ez);
+        if constexpr (kIsCutoff<Extra>) {
+            skip = inside_cutoff(z, add_cores(U64{0}, s, ez, extra.extra), near);
+            return CoreSum{z, 0};
         } else {
-            return add_core(z, s.core, s.ec - ez, extra.m, extra.e - ez);
+            return add_cores(z, s, ez, extra);
         }
     }();
-    const bool near = !s.unit | (up > kPairShiftLimit) | (uc > kAxisShiftLimit);
     const I32 lz = leading_zeros(high(v.c) | 1U) - 1;
     const PairQuotient q = pair_quotient(behind ? nn : na, mul_high(behind ? na : nn, v.c << (lz & 63)));
     // Strength times k as p + f with 28 to 30 bits in p.
@@ -623,7 +675,7 @@ template <typename Extra = NoExtraCore>
     const U64 g = static_cast<U64>(mad(q.k.q, s.gh, static_cast<I64>(mid + (1 << 29))));
     const I32 p = static_cast<I32>(funnel(high(g), low(g), 30));
     const float f = ::fmaf(static_cast<float>(low(g) & 0x3fffffffU), 0x1p-30f, -0.5f);
-    sum.add(c, p, f, s.eg + lz - q.j - ez - v.down + ex + 62, near);
+    sum.add(c, p, f, s.eg + lz - q.j - ez - v.down + ex + 62, near | skip);
     return near;
 }
 

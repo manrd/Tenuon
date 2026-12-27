@@ -148,6 +148,7 @@ struct SegmentSteps {
     }
 
     /// Velocity of one source from the general form, without the factor 1 / (4 pi).
+    template <Regularization REG = Regularization::FiniteScully>
     __device__ static TENUON_FORCEINLINE Vec3f single(const Vec3<Real>& p, const Group& g, float extra_rc2) noexcept {
         const Vec3f r1 = rounded_difference(p, g.a);
         const Vec3f r2 = rounded_difference(p, g.b);
@@ -158,7 +159,7 @@ struct SegmentSteps {
         const float d1 = tenuon::core::dot(r1, r1);
         const float d2 = tenuon::core::dot(r2, r2);
         const float eps = tenuon::core::Math<float>::eps_floor();
-        return eval_biot_savart_segment_from_r<float, Regularization::FiniteScully>(
+        return eval_biot_savart_segment_from_r<float, REG>(
                    r1, d1, ::sqrtf(d1 + eps), r2, d2, ::sqrtf(d2 + eps), r0, tenuon::core::dot(r0, r0),
                    g.s.rc2 + extra_rc2) * g.s.strength;
     }
@@ -189,10 +190,11 @@ struct RaySteps {
         return ray_term(p, s, extra);
     }
 
+    template <Regularization REG = Regularization::FiniteScully>
     __device__ static TENUON_FORCEINLINE Vec3f single(const Vec3<Real>& p, const Group& g, float extra_rc2) noexcept {
         const Vec3f r = rounded_difference(p, g.o);
         const float d = tenuon::core::dot(r, r);
-        return eval_biot_savart_ray_from_r<float, Regularization::FiniteScully>(
+        return eval_biot_savart_ray_from_r<float, REG>(
                    r, d, ::sqrtf(d + tenuon::core::Math<float>::eps_floor()), g.d, g.s.rc2 + extra_rc2) *
                g.s.strength;
     }
@@ -299,6 +301,28 @@ struct PolylineRayForm : RaySteps<Real> {
         scalars.strength = last ? scalars.strength : -scalars.strength;
         return {s.lines.load_vertex(j, last ? s.lines.n_verts - 1 : 0), to_float(load_row(s.lines.ray_dir, j)),
                 scalars, s.lines.has_src_group() ? s.lines.load_src_group(j) : 0};
+    }
+};
+
+/// The sources of the policy Form, where the core radius is a cutoff distance. A source with a
+/// strength that is not finite has no effect, as in the forms in biot_savart.cuh.
+template <typename Form>
+struct WithCutoff : Form {
+    __device__ static TENUON_FORCEINLINE typename Form::Record record(typename Form::Group g) noexcept {
+        g.s.valid = g.s.valid && tenuon::core::Math<float>::isfinite(g.s.strength);
+        return Form::record(g);
+    }
+
+    template <typename Target, typename Extra>
+    __device__ static TENUON_FORCEINLINE Term term(
+        const Target& p, const typename Form::Record& s, const Extra& extra) noexcept {
+        return Form::term(p, s, Cutoff<Extra>{extra});
+    }
+
+    template <typename Real>
+    __device__ static TENUON_FORCEINLINE Vec3f single(
+        const Vec3<Real>& p, const typename Form::Group& g, float extra_rc2) noexcept {
+        return Form::template single<Regularization::Cutoff>(p, g, extra_rc2);
     }
 };
 

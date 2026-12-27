@@ -57,9 +57,9 @@ void test_operators_with_own_kernels(const tenuon::core::Stream& st, tenuon::cor
         fixed::VelocityOutput{{}, targets, result.segment_sum}, operand.segments, st);
     fixed::velocity_sum_fixed_rocm<fixed::RayForm>(
         fixed::VelocityOutput{{}, targets, result.ray_sum}, operand.rays, st);
-    fixed::velocity_matrix_fixed_rocm<fixed::SegmentColumns>(
+    fixed::velocity_matrix_fixed_rocm<fixed::SourceColumns<fixed::SegmentForm>>(
         fixed::MatrixOutput{{}, operand.targets, result.segment_matrix}, operand.segments, st);
-    fixed::velocity_matrix_fixed_rocm<fixed::RayColumns>(
+    fixed::velocity_matrix_fixed_rocm<fixed::SourceColumns<fixed::RayForm>>(
         fixed::MatrixOutput{{}, operand.targets, result.ray_matrix}, operand.rays, st);
 
     std::vector<double> a(OdrResults::kValues);

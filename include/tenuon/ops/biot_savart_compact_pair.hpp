@@ -22,6 +22,11 @@
 // Every sum has terms of one sign, except o + d for a target next to the middle of the segment,
 // where e is large. No form loses digits by cancellation.
 //
+// With the type Cutoff, r_c is a cutoff distance and not a core radius (Regularization::Cutoff).
+// The formulas then have r_c = 0. A target gets no velocity from a source when the distance to
+// the source is not larger than r_c. This distance is D for g < 0, |r| for g >= 0, |d x r| for
+// a >= 0, and n for a < 0.
+//
 // Accuracy: the estimates of 1 / a and 1 / sqrt(a) have an error of at most one unit in the last
 // place. The quotient gets a correction with its exact remainder. For random pairs, with the
 // largest error in each estimate, the root mean square of the relative error is 1.0e-7 to 1.3e-7.
@@ -29,8 +34,9 @@
 //
 // A pair is "rare" when the reciprocal of its denominator is not a normal number: a target on a
 // node, a target on the line of a segment without a core radius, extreme units, or an operand
-// that is not finite. The functions for pairs add nothing for a rare pair and return true. The
-// caller evaluates it with the forms in biot_savart.cuh.
+// that is not finite. A target next to a cutoff distance is a rare pair too. The functions for
+// pairs add nothing for a rare pair and return true. The caller evaluates it with the forms in
+// biot_savart.cuh.
 //
 // A float64 coordinate is the sum of two float32 numbers with at least 48 bits. A difference of
 // two coordinates then needs three float32 operations and has an error near one unit in the last
@@ -208,6 +214,26 @@ struct NoExtraCore {};
 
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE float add_core(float c, float, const NoExtraCore&) noexcept { return c; }
 
+/// The squared core radii of the pair are the square of a cutoff distance.
+template <typename Extra>
+struct Cutoff {
+    Extra extra;
+};
+
+template <typename Extra>
+inline constexpr bool kIsCutoff = false;
+template <typename Extra>
+inline constexpr bool kIsCutoff<Cutoff<Extra>> = true;
+
+/// True when the squared distance v is below the square of the cutoff distance, which is limit.
+/// The flag near is set for a target next to the limit. The errors of v and limit are a few
+/// units in the last place of the number largest.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool inside_cutoff(float v, float limit, float largest, bool& near) noexcept {
+    const float d = v - limit;
+    near = !(::fabsf(d) > (limit + largest) * 0x1p-20f);
+    return !near & (d < 0.0f);
+}
+
 /// Data of one segment.
 template <typename Real>
 struct SegmentRecord {
@@ -268,6 +294,32 @@ struct Term {
     bool rare;
 };
 
+/// Finish the term v = c w a / (b (z + core)). For a cutoff, distance is the squared distance to
+/// compare with the core, and largest is not smaller than the parts of its sum.
+template <typename Extra>
+TENUON_HD TENUON_FORCEINLINE void finish_term(
+    Term& v, float w, float a, float b, float z, float core, [[maybe_unused]] float distance,
+    [[maybe_unused]] float largest) noexcept {
+    if constexpr (kIsCutoff<Extra>) {
+        bool near;
+        const bool inside = inside_cutoff(distance, core, largest, near);
+        const float k = quotient(a, b * z, v.rare);
+        v.rare = (v.rare | near) & !inside;
+        // The general form gives a zero, and not a NaN, for a coordinate that is not finite.
+        const bool none = v.rare | inside;
+        v.f = none ? 0.0f : k * w;
+        v.c = {none ? 0.0f : v.c.x, none ? 0.0f : v.c.y, none ? 0.0f : v.c.z};
+    } else {
+        const float k = quotient(a, b * (z + core), v.rare);
+        v.f = v.rare ? 0.0f : k * w;
+    }
+}
+
+template <typename Extra>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE float add_core(float c, float f, const Cutoff<Extra>& cutoff) noexcept {
+    return add_core(c, f, cutoff.extra);
+}
+
 template <typename Real, typename Extra>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Term segment_term(
     const Point<Real>& p, const SegmentRecord<Real>& s, const Extra& extra) noexcept {
@@ -288,9 +340,9 @@ template <typename Real, typename Extra>
     v.c = cross(s.s, s.m, r);
     const float z = ::fmaf(v.c.z, v.c.z, ::fmaf(v.c.y, v.c.y, ::fmaf(v.c.x, v.c.x, q * q)));
     const bool acute = g >= 0.0f;
-    const float den = (acute ? e : s.size2) * (z + add_core(s.core, s.ss, extra));
-    const float k = quotient((ya + yb) * (acute ? z : e), den, v.rare);
-    v.f = v.rare ? 0.0f : k * s.w;
+    const float whole = (first ? da : db) * s.ss;
+    finish_term<Extra>(v, s.w, (ya + yb) * (acute ? z : e), acute ? e : s.size2, z,
+                       add_core(s.core, s.ss, extra), acute ? whole : z, whole);
     return v;
 }
 
@@ -306,9 +358,8 @@ template <typename Real, typename Extra>
     v.c = cross(s.s, s.m, r);
     const float cc = dot(v.c, v.c);
     const bool behind = a < 0.0f;
-    const float den = (behind ? b : n) * ((behind ? d : cc) + add_core(s.core, 1.0f, extra));
-    const float k = quotient(behind ? n : b, den, v.rare);
-    v.f = v.rare ? 0.0f : k * s.w;
+    const float z = behind ? d : cc;
+    finish_term<Extra>(v, s.w, behind ? n : b, behind ? b : n, z, add_core(s.core, 1.0f, extra), z, d);
     return v;
 }
 

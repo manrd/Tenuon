@@ -21,34 +21,14 @@
 
 namespace tenuon::ops::compact {
 
-/// One segment for each column.
-template <typename Real>
-struct SegmentColumns {
-    using Sources = SegmentSourceView<Real>;
+using fixed::SourceColumns;
 
-    TENUON_HD static TENUON_FORCEINLINE Index count(const Sources& s) noexcept { return s.size; }
-
-    /// Call f(steps, group) for each part of the 32 columns from the column first.
-    template <typename Function>
-    __device__ static TENUON_FORCEINLINE void for_each_part(
-        const Sources& s, Index first, int lane, const Function& f) noexcept {
-        f(SegmentSteps<Real>{}, SegmentForm<Real>::load(s, first, lane));
-    }
-};
-
-/// One ray for each column.
-template <typename Real>
-struct RayColumns {
-    using Sources = RaySourceView<Real>;
-
-    TENUON_HD static TENUON_FORCEINLINE Index count(const Sources& s) noexcept { return s.size; }
-
-    template <typename Function>
-    __device__ static TENUON_FORCEINLINE void for_each_part(
-        const Sources& s, Index first, int lane, const Function& f) noexcept {
-        f(RaySteps<Real>{}, RayForm<Real>::load(s, first, lane));
-    }
-};
+/// The largest number of targets per wave for a type of columns. A cutoff form needs more scalar
+/// registers than the other forms.
+template <typename Columns>
+inline constexpr int kTargetLimit = 8;
+template <typename Form>
+inline constexpr int kTargetLimit<SourceColumns<WithCutoff<Form>>> = 6;
 
 /// Sources and column lists of an open-polyline matrix. Without lists, column c has the polyline
 /// c. With lists, it has the polylines col_src[k] for col_ptr[c] <= k < col_ptr[c + 1].
@@ -317,10 +297,11 @@ void velocity_matrix_compact_rocm(
                     output, sources, static_cast<I32>(units), static_cast<I32>(per_wave)});
         TENUON_GPU_CHECK(cudaGetLastError());
     };
-    if ((nt + Output::kMostTargets - 1) / Output::kMostTargets * groups < 4 * simds) {
+    constexpr int kMost = Output::kMostTargets < kTargetLimit<Columns> ? Output::kMostTargets : kTargetLimit<Columns>;
+    if ((nt + kMost - 1) / kMost * groups < 4 * simds) {
         launch.template operator()<2>();
     } else {
-        launch.template operator()<Output::kMostTargets>();
+        launch.template operator()<kMost>();
     }
 }
 
