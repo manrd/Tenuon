@@ -1,6 +1,8 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include "tenuon/core/scratch_arena.hpp"
 
+#include "tenuon/core/gpu_pool.hpp"
+
 #include <cstdlib>
 #include <new>
 #include <stdexcept>
@@ -29,9 +31,7 @@ void* ScratchArena::allocate_raw(
         return ptr;
     }
 #if TENUON_GPU_ENABLED
-    void* ptr = nullptr;
-    gpu_malloc_async(&ptr, padded, stream_handle);
-    return ptr;
+    return detail::gpu_allocate(padded, stream_handle);
 #else
     (void)stream_handle;
     throw std::runtime_error(
@@ -55,7 +55,7 @@ void ScratchArena::free_raw(
         return;
     }
 #if TENUON_GPU_ENABLED
-    (void)cudaFreeAsync(ptr, stream_handle);
+    detail::gpu_free(ptr, stream_handle);
 #else
     (void)stream_handle;
 #endif

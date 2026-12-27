@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "tenuon/core/config.hpp"
+#include "gpu_test_backend.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/stream.hpp"
@@ -336,25 +337,25 @@ void test_closed_sphere_greens_identity() {
         TENUON_TEST_CHECK(std::abs(static_cast<double>(mat_s32[k]) - mat_s[k]) < 1e-6 * (1.0 + std::abs(mat_s[k])));
     }
 
-    // Full CUDA vs CPU parity for matrices, eval, and tiled single_matvec.
-    if (has_cuda_backend()) {
-        Stream gpu_st(Backend::Cuda);
-        DeviceBuffer<double> d_corners(corners.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_targets(6U, gpu_st, Backend::Cuda);
-        DeviceBuffer<Polygon3DElement<double>> d_elems(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_ones(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_phi(2U, gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_mat_d(mat_d.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_mat_s(mat_s.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_sigma(sigma.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_rhs(rhs_mf.size(), gpu_st, Backend::Cuda);
+    // Full GPU vs CPU parity for matrices, eval, and tiled single_matvec.
+    if (tenuon::test::has_gpu()) {
+        Stream gpu_st(tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_corners(corners.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_targets(6U, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Polygon3DElement<double>> d_elems(static_cast<std::size_t>(n_polys), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_ones(static_cast<std::size_t>(n_polys), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_phi(2U, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_mat_d(mat_d.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_mat_s(mat_s.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_sigma(sigma.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_rhs(rhs_mf.size(), gpu_st, tenuon::test::gpu_backend());
 
         d_corners.copy_from_host(corners.data(), corners.size(), gpu_st);
         d_targets.copy_from_host(targets, 6U, gpu_st);
         d_ones.copy_from_host(ones.data(), ones.size(), gpu_st);
         d_sigma.copy_from_host(sigma.data(), sigma.size(), gpu_st);
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
         precompute_polygons_3d_from_corners_cuda<double>(d_corners.data(), n_polys, d_elems.data(), gpu_st);
         laplace_polygon_eval(
             {d_targets.data(), 2},
@@ -364,7 +365,7 @@ void test_closed_sphere_greens_identity() {
             std::numeric_limits<double>::infinity(),
             FarFieldMode::Quadrupole,
             {d_phi.data(), nullptr, 2},
-            Backend::Cuda,
+            tenuon::test::gpu_backend(),
             gpu_st);
         laplace_polygon_matrices<double>(
             {d_targets.data(), 2},
@@ -374,7 +375,7 @@ void test_closed_sphere_greens_identity() {
             FarFieldMode::Quadrupole,
             MatrixView<double>::make(d_mat_d.data(), 2, n_polys, Layout::RowMajor),
             MatrixView<double>::make(d_mat_s.data(), 2, n_polys, Layout::RowMajor),
-            Backend::Cuda,
+            tenuon::test::gpu_backend(),
             gpu_st);
         laplace_polygon_single_matvec_cuda(
             {d_targets.data(), 2},
@@ -523,24 +524,24 @@ void test_pair_system_operator() {
         }
     }
 
-    if (has_cuda_backend()) {
-        Stream gpu_st(Backend::Cuda);
-        DeviceBuffer<double> d_ca(corners_a.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_cb(corners_b.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_t(targets.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Polygon3DElement<double>> d_ea(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
-        DeviceBuffer<Polygon3DElement<double>> d_eb(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_sig(sigma.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_out_d(mat_sz, gpu_st, Backend::Cuda);
-        DeviceBuffer<float> d_out_d32(mat_sz, gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_out_r(rhs_sz, gpu_st, Backend::Cuda);
+    if (tenuon::test::has_gpu()) {
+        Stream gpu_st(tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_ca(corners_a.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_cb(corners_b.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_t(targets.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Polygon3DElement<double>> d_ea(static_cast<std::size_t>(n_polys), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Polygon3DElement<double>> d_eb(static_cast<std::size_t>(n_polys), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_sig(sigma.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_out_d(mat_sz, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<float> d_out_d32(mat_sz, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_out_r(rhs_sz, gpu_st, tenuon::test::gpu_backend());
 
         d_ca.copy_from_host(corners_a.data(), corners_a.size(), gpu_st);
         d_cb.copy_from_host(corners_b.data(), corners_b.size(), gpu_st);
         d_t.copy_from_host(targets.data(), targets.size(), gpu_st);
         d_sig.copy_from_host(sigma.data(), sigma.size(), gpu_st);
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
         precompute_polygons_3d_from_corners_cuda<double>(d_ca.data(), n_polys, d_ea.data(), gpu_st);
         precompute_polygons_3d_from_corners_cuda<double>(d_cb.data(), n_polys, d_eb.data(), gpu_st);
         for (int has_b_i = 0; has_b_i < 2; ++has_b_i) {
@@ -926,20 +927,20 @@ void test_double_sets_and_velocities() {
         }
     }
 
-    if (has_cuda_backend()) {
-        Stream gpu_st(Backend::Cuda);
-        DeviceBuffer<double> d_t(targets.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_c0(corners[0].size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_c1(corners[1].size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Polygon3DElement<double>> d_e0(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
-        DeviceBuffer<Polygon3DElement<double>> d_e1(static_cast<std::size_t>(n_polys), gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_ds(mat_sz, gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_vs(vel_sz, gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_vd(vel_sz, gpu_st, Backend::Cuda);
+    if (tenuon::test::has_gpu()) {
+        Stream gpu_st(tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_t(targets.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_c0(corners[0].size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_c1(corners[1].size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Polygon3DElement<double>> d_e0(static_cast<std::size_t>(n_polys), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Polygon3DElement<double>> d_e1(static_cast<std::size_t>(n_polys), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_ds(mat_sz, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_vs(vel_sz, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_vd(vel_sz, gpu_st, tenuon::test::gpu_backend());
         d_t.copy_from_host(targets.data(), targets.size(), gpu_st);
         d_c0.copy_from_host(corners[0].data(), corners[0].size(), gpu_st);
         d_c1.copy_from_host(corners[1].data(), corners[1].size(), gpu_st);
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
         precompute_polygons_3d_from_corners_cuda<double>(d_c0.data(), n_polys, d_e0.data(), gpu_st);
         precompute_polygons_3d_from_corners_cuda<double>(d_c1.data(), n_polys, d_e1.data(), gpu_st);
         const Polygon3DView<double> d_views[2] = {{d_e0.data(), n_polys}, {d_e1.data(), n_polys}};
@@ -1057,15 +1058,15 @@ void test_matrix_layout_ops() {
         }
     }
 
-    if (has_cuda_backend()) {
-        Stream gpu_st(Backend::Cuda);
-        DeviceBuffer<double> d_a_rm(total, gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_b_cm(total, gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_out_cm(total, gpu_st, Backend::Cuda);
-        DeviceBuffer<double> d_add_cm(total, gpu_st, Backend::Cuda);
+    if (tenuon::test::has_gpu()) {
+        Stream gpu_st(tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_a_rm(total, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_b_cm(total, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_out_cm(total, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_add_cm(total, gpu_st, tenuon::test::gpu_backend());
         d_a_rm.copy_from_host(a_rm.data(), total, gpu_st);
         d_b_cm.copy_from_host(b_cm.data(), total, gpu_st);
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
         matrix_copy_layout_cuda<double>(
             MatrixView<const double>::make(d_a_rm.data(), rows, cols, Layout::RowMajor),
             MatrixView<double>::make(d_out_cm.data(), rows, cols, Layout::ColMajor), gpu_st);

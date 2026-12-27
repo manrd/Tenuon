@@ -58,6 +58,17 @@ struct Math {
         }
     }
 
+    /// a * b + c: one fused operation on the GPU, separate operations on the host. The GPU
+    /// code compiles without automatic contraction, and a float64 multiply, add or fused
+    /// operation has the same cost there. A host fma can be a slow library call.
+    [[nodiscard]] static TENUON_HD TENUON_FORCEINLINE Real mul_add(Real a, Real b, Real c) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        return fma(a, b, c);
+#else
+        return a * b + c;
+#endif
+    }
+
     [[nodiscard]] static TENUON_HD TENUON_FORCEINLINE Real sqrt(Real x) noexcept {
         if constexpr (std::is_same_v<Real, float>) {
             return ::sqrtf(x);

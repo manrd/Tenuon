@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "tenuon/core/device_buffer.hpp"
+#include "gpu_test_backend.hpp"
 #include "tenuon/core/stream.hpp"
 #include "tenuon/ops/dispatch.hpp"
 #include "tenuon/ops/laplace_singularity_avx2.hpp"
@@ -249,20 +250,20 @@ void test_laplace_line_singularity_cpu() {
     TENUON_TEST_CHECK(threw_avx2);
 }
 
-#if TENUON_ENABLE_CUDA && defined(__CUDACC__)
-void test_cuda_smoke() {
-    if (!tenuon::core::has_cuda_backend()) {
+#if TENUON_GPU_DEVICE_COMPILATION
+void test_gpu_smoke() {
+    if (!tenuon::test::has_gpu()) {
         return;
     }
-    tenuon::core::Stream st(tenuon::core::Backend::Cuda);
+    tenuon::core::Stream st(tenuon::test::gpu_backend());
     const std::vector<double> h_t = {0.5, 0.4, 1.5, 0.8};
     const std::vector<double> h_s = {0.0, 0.1, 1.0, 0.2};
     const std::vector<double> h_e = {1.0, 0.2, 2.0, 0.1};
-    tenuon::core::DeviceBuffer<double> d_t(h_t.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_s(h_s.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_e(h_e.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_o1(4U, st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_o2(4U, st, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<double> d_t(h_t.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_s(h_s.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_e(h_e.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_o1(4U, st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_o2(4U, st, tenuon::test::gpu_backend());
     d_t.copy_from_host(h_t.data(), h_t.size(), st);
     d_s.copy_from_host(h_s.data(), h_s.size(), st);
     d_e.copy_from_host(h_e.data(), h_e.size(), st);
@@ -280,16 +281,16 @@ void test_cuda_smoke() {
         TENUON_TEST_CHECK(std::abs(h_o2[i] - ref2[i]) < 1.0e-12);
     }
 
-    // Laplace line singularity CUDA smoke + coincident NaN guard (double and float).
+    // Laplace line singularity GPU smoke + coincident NaN guard (double and float).
     const std::vector<double> h_lt = {2.0, 0.0, 0.0, 0.0, 0.0, 2.0};
     const std::vector<double> h_ls = {0.0, 0.0, 0.0};
     const std::vector<double> h_lm = {1.5};
     const std::vector<double> h_ld = {0.0, 0.0, 3.0};
-    tenuon::core::DeviceBuffer<double> d_lt(h_lt.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_ls(h_ls.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_lm(h_lm.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_ld(h_ld.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<double> d_lo(h_lt.size(), st, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<double> d_lt(h_lt.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_ls(h_ls.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_lm(h_lm.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_ld(h_ld.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_lo(h_lt.size(), st, tenuon::test::gpu_backend());
     d_lt.copy_from_host(h_lt.data(), h_lt.size(), st);
     d_ls.copy_from_host(h_ls.data(), h_ls.size(), st);
     d_lm.copy_from_host(h_lm.data(), h_lm.size(), st);
@@ -310,11 +311,11 @@ void test_cuda_smoke() {
     const std::vector<float> h_lsf = {0.0f, 0.0f, 0.0f};
     const std::vector<float> h_lmf = {1.5f};
     const std::vector<float> h_ldf = {0.0f, 0.0f, 3.0f};
-    tenuon::core::DeviceBuffer<float> d_ltf(h_ltf.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<float> d_lsf(h_lsf.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<float> d_lmf(h_lmf.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<float> d_ldf(h_ldf.size(), st, tenuon::core::Backend::Cuda);
-    tenuon::core::DeviceBuffer<float> d_lof(h_ltf.size(), st, tenuon::core::Backend::Cuda);
+    tenuon::core::DeviceBuffer<float> d_ltf(h_ltf.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<float> d_lsf(h_lsf.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<float> d_lmf(h_lmf.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<float> d_ldf(h_ldf.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<float> d_lof(h_ltf.size(), st, tenuon::test::gpu_backend());
     d_ltf.copy_from_host(h_ltf.data(), h_ltf.size(), st);
     d_lsf.copy_from_host(h_lsf.data(), h_lsf.size(), st);
     d_lmf.copy_from_host(h_lmf.data(), h_lmf.size(), st);
@@ -338,8 +339,8 @@ int main() {
     test_laplace_2d_cpu();
     test_block_elim_cpu();
     test_laplace_line_singularity_cpu();
-#if TENUON_ENABLE_CUDA && defined(__CUDACC__)
-    test_cuda_smoke();
+#if TENUON_GPU_DEVICE_COMPILATION
+    test_gpu_smoke();
 #endif
     std::cout << "test_panel2d_and_block_elim: passed\n";
     return 0;

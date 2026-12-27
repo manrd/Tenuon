@@ -218,6 +218,14 @@ __global__ void __launch_bounds__(BLOCK) laplace_line_singularity_split_kernel(
 
 }  // namespace detail
 
+}  // namespace tenuon::ops
+
+#if TENUON_ROCM_ENABLED && TENUON_GPU_DEVICE_COMPILATION
+#include "tenuon/ops/laplace_singularity_rocm.cuh"
+#endif
+
+namespace tenuon::ops {
+
 #if !defined(__CUDACC__) && !defined(__HIPCC__)
 
 /// Scalar C++20/CpuPool evaluation of 3D line-singularity monopole and dipole sums.
@@ -318,6 +326,9 @@ inline void laplace_line_singularity_eval_cuda(
     if (n_t <= 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_line_singularity(targets, n_t, sources, monopole, dipole, n_s, out, stream);
+#else
     constexpr int kTile = 128;
     const std::int64_t sm_count = tenuon::core::current_device_sm_count();
     if (static_cast<std::int64_t>(n_t) < 256 * sm_count) {
@@ -340,6 +351,7 @@ inline void laplace_line_singularity_eval_cuda(
         <<<grid, kTile, 0, stream.native_handle()>>>(
             targets, n_t, sources, monopole, dipole, n_s, out);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 #endif

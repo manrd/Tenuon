@@ -39,6 +39,20 @@ inline void avx512_cross3(
     cz = _mm512_fmsub_pd(ax, by, _mm512_mul_pd(ay, bx));
 }
 
+/// Cross product r1 x r2 as r0 x r1 or r0 x r2 with the shorter displacement (see segment_cross
+/// in biot_savart.cuh). size1 and size2 are |r1| and |r2|, or their squares.
+inline void avx512_segment_cross3(
+    __m512d r0x, __m512d r0y, __m512d r0z,
+    __m512d r1x, __m512d r1y, __m512d r1z, __m512d size1,
+    __m512d r2x, __m512d r2y, __m512d r2z, __m512d size2,
+    __m512d& cx, __m512d& cy, __m512d& cz) noexcept {
+    const __mmask8 first = _mm512_cmp_pd_mask(size1, size2, _CMP_LE_OQ);
+    const __m512d rx = _mm512_mask_blend_pd(first, r2x, r1x);
+    const __m512d ry = _mm512_mask_blend_pd(first, r2y, r1y);
+    const __m512d rz = _mm512_mask_blend_pd(first, r2z, r1z);
+    avx512_cross3(r0x, r0y, r0z, rx, ry, rz, cx, cy, cz);
+}
+
 inline __m512d avx512_load_rc2_vec(
     double rc2_j,
     tenuon::core::Index i_base,
@@ -99,7 +113,7 @@ inline void avx512_eval_segment_scully_from_r(
     const __m512d eps = _mm512_set1_pd(tenuon::core::Math<double>::eps_floor());
 
     __m512d cx, cy, cz;
-    avx512_cross3(r1x, r1y, r1z, r2x, r2y, r2z, cx, cy, cz);
+    avx512_segment_cross3(r0x, r0y, r0z, r1x, r1y, r1z, d1_raw, r2x, r2y, r2z, d2_raw, cx, cy, cz);
     const __m512d cr2 = avx512_dot3(cx, cy, cz, cx, cy, cz);
     const __m512d d1 = _mm512_add_pd(d1_raw, eps);
     const __m512d d2 = _mm512_add_pd(d2_raw, eps);
@@ -430,9 +444,8 @@ inline void avx512_seg_scully_compact_8(
     const __m512d r0z = _mm512_set1_pd(r0z_s);
     const __m512d r0_sq = _mm512_set1_pd(r0x_s * r0x_s + r0y_s * r0y_s + r0z_s * r0z_s);
 
-    const __m512d cx = _mm512_fmsub_pd(r1y, r2z, _mm512_mul_pd(r1z, r2y));
-    const __m512d cy = _mm512_fmsub_pd(r1z, r2x, _mm512_mul_pd(r1x, r2z));
-    const __m512d cz = _mm512_fmsub_pd(r1x, r2y, _mm512_mul_pd(r1y, r2x));
+    __m512d cx, cy, cz;
+    avx512_segment_cross3(r0x, r0y, r0z, r1x, r1y, r1z, n1, r2x, r2y, r2z, n2, cx, cy, cz);
 
     const __m512d d01 = avx512_dot3(r0x, r0y, r0z, r1x, r1y, r1z);
     const __m512d d02 = avx512_dot3(r0x, r0y, r0z, r2x, r2y, r2z);
@@ -583,6 +596,9 @@ void biot_savart_2d_proj_cpu_avx512(
     const double inv_2pi_s = 2.0 * tenuon::core::Math<double>::inv_4pi();
     const __m512d zero = _mm512_setzero_pd();
     const __m512d tiny = _mm512_set1_pd(tenuon::core::Math<double>::eps_floor());
+    const __m512d ux = _mm512_set1_pd(axis.x);
+    const __m512d uy = _mm512_set1_pd(axis.y);
+    const __m512d uz = _mm512_set1_pd(axis.z);
 
     const bool use_cross = target_core.use_cross_group &&
                            (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
@@ -599,18 +615,16 @@ void biot_savart_2d_proj_cpu_avx512(
         constexpr bool kCross = decltype(use_cross_tag)::value;
         for (tenuon::core::Index q = q0; q < q1; ++q) {
             const tenuon::core::Index i_base = q * 8;
-            alignas(64) double qx_a[8], qy_a[8], qz_a[8], anx_a[8], any_a[8], anz_a[8];
+            alignas(64) double qx_a[8], qy_a[8], qz_a[8], nx_a[8], ny_a[8], nz_a[8];
             alignas(64) std::int64_t tg_q[8];
             for (int l = 0; l < 8; ++l) {
                 const auto tgt = targets.load(i_base + l);
                 qx_a[l] = tgt.pos.x;
                 qy_a[l] = tgt.pos.y;
                 qz_a[l] = tgt.pos.z;
-                // Scalar triple product identity: dot(cross(axis, r), n) == dot(r, cross(n, axis)).
-                const tenuon::core::Vec3<double> an = tenuon::core::cross(tgt.normal, axis);
-                anx_a[l] = an.x;
-                any_a[l] = an.y;
-                anz_a[l] = an.z;
+                nx_a[l] = tgt.normal.x;
+                ny_a[l] = tgt.normal.y;
+                nz_a[l] = tgt.normal.z;
                 if constexpr (kCross) {
                     tg_q[l] = detail::load_group_id(
                         target_core.target_group, target_core.target_group_i64, i_base + l);
@@ -619,9 +633,16 @@ void biot_savart_2d_proj_cpu_avx512(
             const __m512d qx = _mm512_load_pd(qx_a);
             const __m512d qy = _mm512_load_pd(qy_a);
             const __m512d qz = _mm512_load_pd(qz_a);
-            const __m512d anx = _mm512_load_pd(anx_a);
-            const __m512d any = _mm512_load_pd(any_a);
-            const __m512d anz = _mm512_load_pd(anz_a);
+            const __m512d nx = _mm512_load_pd(nx_a);
+            const __m512d ny = _mm512_load_pd(ny_a);
+            const __m512d nz = _mm512_load_pd(nz_a);
+            // Scalar triple product identity: dot(cross(axis, r), n) == dot(r, cross(n, axis)).
+            // Keep this product in vector operations. For a loop that stores computed values into
+            // an array and a vector load of this array, MSVC 19.50 (/O2 /arch:AVX2) computes only
+            // the last value and copies it to all lanes.
+            const __m512d anx = _mm512_sub_pd(_mm512_mul_pd(ny, uz), _mm512_mul_pd(nz, uy));
+            const __m512d any = _mm512_sub_pd(_mm512_mul_pd(nz, ux), _mm512_mul_pd(nx, uz));
+            const __m512d anz = _mm512_sub_pd(_mm512_mul_pd(nx, uy), _mm512_mul_pd(ny, ux));
             const __m512i tg_v = kCross
                 ? _mm512_load_si512(reinterpret_cast<const __m512i*>(tg_q))
                 : _mm512_setzero_si512();

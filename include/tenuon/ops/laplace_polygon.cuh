@@ -1012,6 +1012,14 @@ TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_laplace_polygon_doubl
     return v_loop;
 }
 
+}  // namespace tenuon::ops
+
+#if TENUON_ROCM_ENABLED && TENUON_GPU_DEVICE_COMPILATION
+#include "tenuon/ops/laplace_polygon_rocm.cuh"
+#endif
+
+namespace tenuon::ops {
+
 /// Fused dual-matrix functor assembling (Phi_D, Phi_S) in FP64 with cast to OutReal (float or double).
 template <typename OutReal>
 struct LaplaceDualMatrixFunctor {
@@ -1103,6 +1111,16 @@ void laplace_polygon_matrices(
     const tenuon::core::Stream& stream,
     int num_threads = 0) {
     validate_far_field_ratio(far_field_ratio);
+#if TENUON_ROCM_ENABLED && TENUON_GPU_DEVICE_COMPILATION
+    if (backend == tenuon::core::Backend::Rocm) {
+        tenuon::core::require_gpu_stream(stream, "laplace_polygon_matrices");
+        if (targets.size > 0 && polys.size > 0) {
+            detail::launch_panel_matrices(
+                targets, polys, {far_field_ratio, 0.0, plane_limit, far_mode}, out_double, out_single, stream);
+        }
+        return;
+    }
+#endif
     LaplaceDualMatrixFunctor<OutReal> fn{plane_limit, far_field_ratio, far_mode};
     tenuon::interact::tiled_assemble_dual<BLOCK_SIZE, kPolygonTileSize, /*GuidedOmp=*/true>(
         targets, polys, out_double, out_single, fn, backend, stream, num_threads);
@@ -1122,6 +1140,16 @@ void laplace_polygon_eval(
     const tenuon::core::Stream& stream,
     int num_threads = 0) {
     validate_far_field_ratio(far_field_ratio);
+#if TENUON_ROCM_ENABLED && TENUON_GPU_DEVICE_COMPILATION
+    if (backend == tenuon::core::Backend::Rocm && polys.size > 0) {
+        tenuon::core::require_gpu_stream(stream, "laplace_polygon_eval");
+        if (targets.size > 0) {
+            detail::launch_panel_eval(
+                targets, polys, {far_field_ratio, reg_radius, plane_limit, far_mode}, out, stream);
+        }
+        return;
+    }
+#endif
     const bool want_grad = (out.grad != nullptr);
     LaplaceEvalReduceFunctor fn{reg_radius, plane_limit, far_field_ratio, far_mode, want_grad};
     tenuon::interact::tiled_reduce<BLOCK_SIZE, 1, kPolygonTileSize, /*GuidedOmp=*/true>(
@@ -2017,6 +2045,11 @@ inline void laplace_polygon_single_matvec_cuda(
     if (targets.size <= 0 || polys.size <= 0 || n_cols <= 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_panel_sum<detail::kPanelSingle, false, double>(
+        targets, {{polys.elems}, {1.0}, 1}, polys.size,
+        {far_field_ratio, 0.0, plane_limit, far_mode}, sigma, n_cols, {}, out, stream);
+#else
     constexpr int kBlock = 128;
     constexpr int kWarps = kBlock / 32;
     const int grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
@@ -2025,6 +2058,7 @@ inline void laplace_polygon_single_matvec_cuda(
             targets, polys, Polygon3DView<double>{}, 0.0, sigma, n_cols, plane_limit,
             far_field_ratio, far_mode, tenuon::core::MatrixView<double>{}, out);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 namespace detail {
@@ -2123,6 +2157,11 @@ inline void laplace_polygon_double_matvec_cuda(
     if (targets.size <= 0 || polys.size <= 0 || n_cols <= 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_panel_sum<detail::kPanelDouble, false, double>(
+        targets, {{polys.elems}, {1.0}, 1}, polys.size,
+        {far_field_ratio, 0.0, plane_limit, far_mode}, double_density, n_cols, {}, out, stream);
+#else
     constexpr int kBlock = 128;
     constexpr int kWarps = kBlock / 32;
     const int grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
@@ -2131,6 +2170,7 @@ inline void laplace_polygon_double_matvec_cuda(
             targets, polys, Polygon3DView<double>{}, 0.0, double_density, n_cols,
             plane_limit, far_field_ratio, far_mode, out);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 inline void laplace_polygon_pair_matvec_cuda(
@@ -2154,6 +2194,11 @@ inline void laplace_polygon_pair_matvec_cuda(
     if (targets.size <= 0 || polys_a.size <= 0 || !want_rhs) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_panel_sum<detail::kPanelDouble, false, double>(
+        targets, {{polys_a.elems, polys_b.elems}, {1.0, pair_scale}, has_b ? 2 : 1}, polys_a.size,
+        {far_field_ratio, 0.0, plane_limit, far_mode}, double_density, n_cols, {}, out, stream);
+#else
     constexpr int kBlock = 128;
     constexpr int kWarps = kBlock / 32;
     const int grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
@@ -2169,6 +2214,7 @@ inline void laplace_polygon_pair_matvec_cuda(
                 plane_limit, far_field_ratio, far_mode, out);
     }
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 namespace detail {
@@ -2420,6 +2466,23 @@ void laplace_polygon_pair_system_cuda(
         return;
     }
 
+#if TENUON_ROCM_ENABLED
+    const detail::PanelOptions opt{far_field_ratio, 0.0, plane_limit, far_mode};
+    const detail::PanelSets sets{
+        {polys_a.elems, polys_b.elems}, {1.0, pair_scale}, has_b ? 2 : 1};
+    if (want_double && want_rhs) {
+        detail::launch_panel_sum<detail::kPanelSingle, true>(
+            targets, sets, polys_a.size, opt, sigma, n_cols, out_double, out_rhs, stream);
+    } else if (want_rhs) {
+        detail::launch_panel_sum<detail::kPanelSingle, false, double>(
+            targets, sets, polys_a.size, opt, sigma, n_cols, {}, out_rhs, stream);
+    } else if (has_b) {
+        detail::launch_panel_sets(targets, sets, polys_a.size, opt, out_double, false, stream);
+    } else {
+        detail::launch_panel_matrix<detail::kPanelDouble>(
+            targets, polys_a, opt, detail::panel_matrix_out(out_double), stream);
+    }
+#else
     constexpr int kBlock = 128;
     constexpr int kWarps = kBlock / 32;
     const int grid = static_cast<int>((targets.size + kWarps - 1) / kWarps);
@@ -2459,6 +2522,7 @@ void laplace_polygon_pair_system_cuda(
         }
     }
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 namespace detail {
@@ -2657,6 +2721,20 @@ void laplace_polygon_double_sets_cuda(
     if (targets.size <= 0 || sets[0].size <= 0) {
         return;
     }
+#if TENUON_ROCM_ENABLED
+    // One launch adds up to PanelSets::kMax sets.
+    for (tenuon::core::Index s = 0; s < n_sets; s += detail::PanelSets::kMax) {
+        detail::PanelSets part{};
+        for (tenuon::core::Index k = s; k < n_sets && part.count < detail::PanelSets::kMax; ++k) {
+            part.elems[part.count] = sets[k].elems;
+            part.weight[part.count] = (weights != nullptr) ? weights[k] : 1.0;
+            ++part.count;
+        }
+        detail::launch_panel_sets(
+            targets, part, sets[0].size, {far_field_ratio, 0.0, plane_limit, far_mode}, out_double,
+            s > 0, stream);
+    }
+#else
     constexpr int kBlock = 128;
     constexpr int kTile = 16;
     const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
@@ -2673,6 +2751,7 @@ void laplace_polygon_double_sets_cuda(
         }
         TENUON_GPU_CHECK(cudaGetLastError());
     }
+#endif
 }
 
 /// Evaluate single-layer velocity tensor +grad(Phi_S) on CUDA (zero-spill tiled).
@@ -2693,12 +2772,18 @@ void laplace_polygon_velocity_single_cuda(
     if (out == nullptr) {
         throw std::invalid_argument("velocity_single output pointer must not be null.");
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_panel_matrix<detail::kPanelSingleGrad, OutReal>(
+        targets, polys, {far_field_ratio, 0.0, plane_limit, far_mode},
+        {nullptr, nullptr, out, polys.size, 1}, stream);
+#else
     constexpr int kBlock = 128;
     const std::int64_t total = static_cast<std::int64_t>(targets.size) * polys.size;
     detail::laplace_polygon_velocity_flat_kernel<OutReal, kBlock, false>
         <<<detail::flat_pair_grid(total, kBlock), kBlock, 0, stream.native_handle()>>>(
             targets, polys, plane_limit, 0.0, far_field_ratio, far_mode, out);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 
 /// Evaluate double-layer velocity tensor +grad(Phi_D) on CUDA (zero-spill tiled).
@@ -2719,12 +2804,18 @@ void laplace_polygon_velocity_double_cuda(
     if (out == nullptr) {
         throw std::invalid_argument("velocity_double output pointer must not be null.");
     }
+#if TENUON_ROCM_ENABLED
+    detail::launch_panel_matrix<detail::kPanelDoubleGrad, OutReal>(
+        targets, polys, {far_field_ratio, reg_radius, PlaneLimit::MinusNormal, far_mode},
+        {nullptr, nullptr, out, polys.size, 1}, stream);
+#else
     constexpr int kBlock = 128;
     const std::int64_t total = static_cast<std::int64_t>(targets.size) * polys.size;
     detail::laplace_polygon_velocity_flat_kernel<OutReal, kBlock, true>
         <<<detail::flat_pair_grid(total, kBlock), kBlock, 0, stream.native_handle()>>>(
             targets, polys, PlaneLimit::MinusNormal, reg_radius, far_field_ratio, far_mode, out);
     TENUON_GPU_CHECK(cudaGetLastError());
+#endif
 }
 #endif
 

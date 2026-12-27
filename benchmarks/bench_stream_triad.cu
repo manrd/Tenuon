@@ -4,14 +4,43 @@
 #include <cstddef>
 #include <iomanip>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #include "tenuon/core/config.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/stream.hpp"
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
 namespace {
+
+/// Print the device properties that scripts/rocm_roofline.py reads.
+void print_gpu_properties() {
+    int device = 0;
+    TENUON_CUDA_CHECK(cudaGetDevice(&device));
+    cudaDeviceProp prop{};
+    TENUON_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+    // CUDA 13 has the clock rates only as device attributes, not in the property structure.
+#if TENUON_ROCM_ENABLED
+    const std::string arch = prop.gcnArchName;
+    constexpr auto kClockRate = hipDeviceAttributeClockRate;
+    constexpr auto kMemoryClockRate = hipDeviceAttributeMemoryClockRate;
+#else
+    const std::string arch = "sm_" + std::to_string(prop.major) + std::to_string(prop.minor);
+    constexpr auto kClockRate = cudaDevAttrClockRate;
+    constexpr auto kMemoryClockRate = cudaDevAttrMemoryClockRate;
+#endif
+    int clock_khz = 0;
+    int memory_clock_khz = 0;
+    TENUON_CUDA_CHECK(cudaDeviceGetAttribute(&clock_khz, kClockRate, device));
+    TENUON_CUDA_CHECK(cudaDeviceGetAttribute(&memory_clock_khz, kMemoryClockRate, device));
+    std::cout << "[GPU properties] name=\"" << prop.name << "\" arch=" << arch
+              << " compute_units=" << prop.multiProcessorCount << " clock_khz=" << clock_khz
+              << " memory_clock_khz=" << memory_clock_khz
+              << " memory_bus_bits=" << prop.memoryBusWidth << " wave_size=" << prop.warpSize
+              << " l2_bytes=" << prop.l2CacheSize << " total_memory_bytes=" << prop.totalGlobalMem
+              << "\n";
+}
 
 template <typename Real>
 __global__ void stream_triad_kernel(
@@ -28,12 +57,12 @@ __global__ void stream_triad_kernel(
 }
 
 template <typename Real>
-void run_cuda_triad(std::size_t n, int iters, const char* label) {
+void run_gpu_triad(std::size_t n, int iters, tenuon::core::Backend backend, const char* label) {
     using namespace tenuon::core;
-    Stream stream(Backend::Cuda);
-    DeviceBuffer<Real> a(n, stream, Backend::Cuda);
-    DeviceBuffer<Real> b(n, stream, Backend::Cuda);
-    DeviceBuffer<Real> c(n, stream, Backend::Cuda);
+    Stream stream(backend);
+    DeviceBuffer<Real> a(n, stream, backend);
+    DeviceBuffer<Real> b(n, stream, backend);
+    DeviceBuffer<Real> c(n, stream, backend);
 
     std::vector<Real> h_b(n, Real(1.5));
     std::vector<Real> h_c(n, Real(2.5));
@@ -73,7 +102,7 @@ void run_cuda_triad(std::size_t n, int iters, const char* label) {
     const double gbps = (bytes / seconds) * 1.0e-9;
 
     std::cout << std::fixed << std::setprecision(2)
-              << "[CUDA STREAM Triad " << label << "] N=" << n
+              << "[" << label << "] N=" << n
               << " time=" << (seconds * 1.0e3) << " ms"
               << " bandwidth=" << gbps << " GB/s\n";
 }
@@ -132,10 +161,16 @@ int main() {
     run_cpu_triad<float>(kElements, kIters, "FP32");
     run_cpu_triad<double>(kElements, kIters, "FP64");
 
-#if TENUON_CUDA_ENABLED
-    if (tenuon::core::has_cuda_backend()) {
-        run_cuda_triad<float>(kElements, kIters, "FP32");
-        run_cuda_triad<double>(kElements, kIters, "FP64");
+#if TENUON_GPU_ENABLED
+    // The GPU backend of this build (CUDA or ROCm), when it detects a device.
+    const tenuon::core::Backend gpu = tenuon::core::resolve_backend(tenuon::core::Backend::Auto);
+    if (tenuon::core::is_gpu_backend(gpu)) {
+        const bool rocm = gpu == tenuon::core::Backend::Rocm;
+        print_gpu_properties();
+        run_gpu_triad<float>(
+            kElements, kIters, gpu, rocm ? "ROCm STREAM Triad FP32" : "CUDA STREAM Triad FP32");
+        run_gpu_triad<double>(
+            kElements, kIters, gpu, rocm ? "ROCm STREAM Triad FP64" : "CUDA STREAM Triad FP64");
     }
 #endif
     return 0;

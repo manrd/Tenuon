@@ -105,7 +105,10 @@ struct PyDenseLU {
         const auto layout = require_2d_contiguous_layout(rhs, "rhs");
         const auto rows = tenuon::core::checked_index(rhs.shape(0), "rhs.rows");
         const auto cols = tenuon::core::checked_index(rhs.shape(1), "rhs.cols");
-        if (layout != tenuon::core::Layout::ColMajor && !(cols <= 1 && (rows <= 1 || rhs.stride(0) == 1))) {
+        // One contiguous column or one contiguous row is ColMajor and RowMajor at the same time.
+        const bool one_column = cols <= 1 && (rows <= 1 || rhs.stride(0) == 1);
+        const bool one_row = rows == 1 && (cols <= 1 || rhs.stride(1) == 1);
+        if (layout != tenuon::core::Layout::ColMajor && !one_column && !one_row) {
             throw nb::value_error("DenseLU.solve requires a ColMajor (F-contiguous) rhs matrix");
         }
         const auto eff_layout = tenuon::core::Layout::ColMajor;
@@ -278,10 +281,14 @@ void bind_laplace(nb::module_& m) {
         m,
         "DenseLU",
         "GPU-resident dense LU factorization and multi-RHS solve via cuSOLVER or rocSOLVER.\n\n"
-        "When ``mixed_precision=True`` with ``dtype='float64'`` on cuSOLVER, matrices with\n"
-        "``N >= 256`` are factorized using a float32 copy without overwriting the input\n"
-        "matrix. The input matrix must stay unchanged until the last ``solve()`` call.\n"
-        "Matrices with ``N < 256`` use the direct float64 LU factorization.")
+        "When ``mixed_precision=True`` with ``dtype='float64'``, matrices with ``N >= 256``\n"
+        "(cuSOLVER) or ``N >= 128`` (ROCm) are factorized using a float32 copy without\n"
+        "overwriting the input matrix. The input matrix must stay unchanged until the last\n"
+        "``solve()`` call. Smaller matrices use the direct float64 LU factorization.\n\n"
+        "On ROCm, the refinement of the solution stops when the corrections are small and the\n"
+        "backward error is at most ``eps / 2`` or does not decrease any more. If it does not\n"
+        "converge in 10 iterations, the solver uses a float64 LU of the input matrix, and\n"
+        "``refinement_fallback`` is True.")
         .def(nb::init<const std::string&, bool>(), nb::arg("dtype") = "float64",
              nb::kw_only(), nb::arg("mixed_precision") = false)
         .def("factorize", &PyDenseLU::factorize,
@@ -289,6 +296,7 @@ void bind_laplace(nb::module_& m) {
              nb::arg("stream") = nullptr,
              nb::arg("check_singular") = true,
              nb::arg("sync_info") = true,
+             nb::keep_alive<1, 3>(),  // The buffers of the solver need their stream until the end.
              "Factorize a square ColMajor GPU matrix in place.\n\n"
              "Set ``check_singular=False`` to suppress exceptions on zero pivots and inspect\n"
              "``last_info`` / ``is_singular``. Set ``sync_info=False`` to skip host\n"
@@ -297,10 +305,12 @@ void bind_laplace(nb::module_& m) {
              nb::arg("rhs"),
              nb::arg("stream") = nullptr,
              nb::arg("trans") = false,
+             nb::keep_alive<1, 3>(),
              "Solve ``op(A) * X = B`` in place for a ColMajor GPU ``rhs`` array.\n\n"
              "Uses ``op(A) = A`` when ``trans=False`` and ``op(A) = A.T`` when ``trans=True``.")
         .def("sync_info", &PyDenseLU::sync_info,
              nb::arg("stream") = nullptr,
+             nb::keep_alive<1, 2>(),
              "Synchronize the factorization status code from device and return it.")
         .def_prop_ro("dtype", [](const PyDenseLU& d) { return d.dtype_name; })
         .def_prop_ro("size", [](const PyDenseLU& d) {

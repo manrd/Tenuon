@@ -1,11 +1,11 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Parity tests for the CUDA pair-parallel and source-split kernels.
+"""Parity tests for the pair-parallel and source-split kernels of the GPU backends.
 
-The CUDA backend gives one thread to one (target, source) pair for tensor and
-matrix outputs, and one warp to one target for reductions. These tests compare
-every such path with the CPU float64 reference, check that repeated calls are
-bitwise identical, and cover the edge cases of the column scatter and the
-stream-ordered memory pool.
+The GPU backends (CUDA and ROCm) give one thread to one (target, source) pair
+for tensor and matrix outputs, and one warp to one target for reductions. These
+tests compare every such path with the CPU float64 reference, check that
+repeated calls are bitwise identical, and cover the edge cases of the column
+scatter and the stream-ordered memory pool.
 """
 
 from __future__ import annotations
@@ -17,8 +17,9 @@ import tenuon
 from tenuon import ops
 
 torch = pytest.importorskip("torch")
-if not tenuon.cuda_compiled() or not torch.cuda.is_available():  # pragma: no cover - depends on the host
-    pytest.skip("CUDA backend or device is not available", allow_module_level=True)
+GPU_COMPILED = tenuon.cuda_compiled() or tenuon.rocm_compiled()
+if not GPU_COMPILED or not torch.cuda.is_available():  # pragma: no cover - depends on the host
+    pytest.skip("GPU backend (CUDA or ROCm) or device is not available", allow_module_level=True)
 
 TOL = {"float64": 1.0e-12, "float32": 1.0e-5}
 
@@ -224,7 +225,7 @@ def test_device_pool_reuse_after_free():
 def _lu_available() -> bool:
     import tenuon
 
-    if not tenuon.cusolver_compiled():
+    if not (tenuon.cusolver_compiled() or tenuon.rocsolver_compiled()):
         return False
     try:
         ops.DenseLU("float64").factorize(torch.eye(4, dtype=torch.float64, device="cuda").t().contiguous().t())
@@ -233,7 +234,7 @@ def _lu_available() -> bool:
         return False
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 @pytest.mark.parametrize("n", [256, 300, 700])
 def test_dense_lu_mixed_precision_accuracy(n):
     rng = np.random.default_rng(n)
@@ -256,7 +257,7 @@ def test_dense_lu_mixed_precision_accuracy(n):
     assert 1 <= lu.last_refinement_iterations <= 10
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_mixed_precision_fallback_on_hard_matrix():
     """A matrix with a condition number near 1e12 defeats float32 refinement.
 
@@ -282,7 +283,7 @@ def test_dense_lu_mixed_precision_fallback_on_hard_matrix():
     assert res <= 1.0e-14
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_mixed_precision_small_matrix_uses_float64():
     n = 40
     rng = np.random.default_rng(3)
@@ -298,7 +299,7 @@ def test_dense_lu_mixed_precision_small_matrix_uses_float64():
     assert np.max(np.abs(bg.cpu().numpy() - x_ref)) / np.max(np.abs(x_ref)) <= 1.0e-13
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_default_mode_unchanged():
     lu = ops.DenseLU("float64")
     assert not lu.mixed_precision
@@ -314,7 +315,7 @@ def test_dense_lu_default_mode_unchanged():
     assert not lu.is_singular
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_dense_lu_transpose_solve_direct(dtype):
     n = 64
@@ -335,7 +336,7 @@ def test_dense_lu_transpose_solve_direct(dtype):
     assert np.max(np.abs(x - x_ref)) / np.max(np.abs(x_ref)) <= tol
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_transpose_solve_mixed_precision():
     n = 300
     rng = np.random.default_rng(19)
@@ -354,7 +355,7 @@ def test_dense_lu_transpose_solve_mixed_precision():
     assert 1 <= lu.last_refinement_iterations <= 10
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 def test_dense_lu_non_throwing_and_async_info():
     n = 32
     rng = np.random.default_rng(23)
@@ -387,7 +388,7 @@ def test_dense_lu_non_throwing_and_async_info():
     assert lu_bad2.is_singular
 
 
-@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER build")
+@pytest.mark.skipif(not _lu_available(), reason="DenseLU needs the cuSOLVER or rocSOLVER build")
 @pytest.mark.parametrize("trans", [False, True])
 def test_dense_lu_batch_solve(trans):
     batch, n, nrhs = 8, 64, 3
@@ -669,11 +670,6 @@ def test_line_singularity_split_parity(dtype, nt, ns):
 @pytest.mark.parametrize("m,n_cols", [(1, 1), (33, 3), (200, 8)])
 @pytest.mark.parametrize("ff_order", ["quadrupole", "monopole"])
 def test_laplace_double_pair_matvec_and_selective_matrices_cuda(m, n_cols, ff_order):
-    import tenuon
-
-    if not tenuon.cuda_compiled():
-        pytest.skip("CUDA backend is not compiled")
-
     corners, targets = _polygons(m, 51 + m)
     corners_b = corners.copy()
     corners_b[:, :, 0] += 2.2
@@ -777,6 +773,30 @@ def test_biot_savart_batch_operators_cuda_parity(dtype, ray_per_source):
         _gpu(strength, tdt), _gpu(axes, tdt), rc2=_gpu(rc2, tdt),
     )
     assert _rel(got_2d, ref_2d) <= TOL[dtype]
+
+
+@pytest.mark.parametrize(
+    "n_s, n_cols", [(1, 1), (31, 1), (33, 2), (700, 5), (700, 1024), (2100, 1500), (900, 9001)]
+)
+@pytest.mark.parametrize("order", ["random", "sorted", "reversed"])
+def test_scatter_adds_the_sources_of_a_column_in_ascending_order(n_s, n_cols, order):
+    """The scattered matrix is, bit by bit, the ascending sum of the entries of each source."""
+    n_t = 7
+    c = _polyline_case(n_t, n_s, 3, 500 + n_s)
+    rng = np.random.default_rng(n_s + n_cols)
+    # Some indices are not valid. These sources have no column.
+    col = rng.integers(-1, n_cols + 1, size=n_s).astype(np.int32)
+    if order != "random":
+        col = np.sort(col)[:: 1 if order == "sorted" else -1].copy()
+    args = (_gpu(c["targets"]), _gpu(c["normals"]), _gpu(c["vertices"]))
+    kw = {"ray_dir": _gpu(c["ray_dir"]), "scale": _gpu(c["strength"]), "rc2": _gpu(c["rc2"])}
+    each = ops.biot_savart_open_polyline_matrix(*args, **kw).cpu().numpy()
+    got = ops.biot_savart_open_polyline_matrix(*args, col_index=_gpu(col), n_cols=n_cols, **kw)
+    ref = np.zeros((n_t, n_cols))
+    for j in range(n_s):
+        if 0 <= col[j] < n_cols:
+            ref[:, col[j]] += each[:, j]
+    assert np.array_equal(got.cpu().numpy(), ref)
 
 
 def test_mixed_f64_f32_and_closed_loop_normal_eval_and_tensor_scatter_cuda():

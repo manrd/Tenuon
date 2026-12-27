@@ -75,7 +75,8 @@ private:
 };
 
 /// Stream-ordered temporary scratch memory pool.
-/// Uses cudaMallocAsync/hipMallocAsync on GPU and 128-byte-aligned allocation on CPU.
+/// Uses the GPU allocator of gpu_pool.hpp (Tenuon pool or cudaMallocAsync/hipMallocAsync)
+/// on GPU and 128-byte-aligned allocation on CPU.
 class ScratchArena {
 public:
     explicit ScratchArena(Backend backend = Backend::Auto) noexcept

@@ -8,7 +8,8 @@ import sys
 import numpy as np
 
 from tenuon import _tenuon as _tenuon_ext
-from tenuon._tenuon import DenseLU, Polygon3DGeom
+from tenuon._tenuon import DenseLU as _ExtensionDenseLU
+from tenuon._tenuon import Polygon3DGeom
 
 
 def _torch_on_default_stream(torch, device_index: int) -> bool:
@@ -53,10 +54,10 @@ def _dlpack_fast_call(fn):
         to_capsule = getattr(dlpack_mod, "to_dlpack", None) if dlpack_mod is not None else None
         if to_capsule is None:
             return fn(*args, **kwargs)
-        args = tuple(
+        args = [
             to_capsule(v) if (type(v) is tensor_type and v.is_cuda and not v.requires_grad) else v
             for v in args
-        )
+        ]
         if kwargs:
             kwargs = {
                 k: (to_capsule(v) if (type(v) is tensor_type and v.is_cuda and not v.requires_grad) else v)
@@ -67,6 +68,15 @@ def _dlpack_fast_call(fn):
     call.__name__ = getattr(fn, "__name__", "call")
     call.__doc__ = getattr(fn, "__doc__", None)
     return call
+
+
+class DenseLU(_ExtensionDenseLU):
+    """GPU-resident dense LU factorization and solve with the DLPack fast path."""
+
+    __doc__ = _ExtensionDenseLU.__doc__
+
+    factorize = _dlpack_fast_call(_ExtensionDenseLU.factorize)
+    solve = _dlpack_fast_call(_ExtensionDenseLU.solve)
 
 
 class _ExtensionProxy:
@@ -193,6 +203,8 @@ def _alloc_like(ref, shape: tuple[int, ...], *, order: str = "C", dtype=None):
         if dtype is None:
             return np.empty(shape, dtype=ref.dtype, order=order)
         return np.empty(shape, dtype=np.dtype(_resolve_dtype_name(dtype)), order=order)
+    if dtype is None and order == "C" and hasattr(ref, "new_empty"):
+        return ref.new_empty(shape)
     if isinstance(ref, np.ndarray):
         np_dt = ref.dtype if dtype is None else np.dtype(_resolve_dtype_name(dtype))
         return np.empty(shape, dtype=np_dt, order=order)
@@ -217,6 +229,18 @@ def _alloc_like(ref, shape: tuple[int, ...], *, order: str = "C", dtype=None):
         return cp.empty(shape, dtype=cp_dt, order=order)
     np_dt = np.asarray(ref).dtype if dtype is None else np.dtype(_resolve_dtype_name(dtype))
     return np.empty(shape, dtype=np_dt, order=order)
+
+
+def _alloc_group(ref, shapes: tuple[tuple[int, ...], ...]) -> list:
+    """Allocate one uninitialized array for each shape, like :func:`_alloc_like`.
+
+    An operator with many outputs saves the repeated type checks. They cost some
+    microseconds, because the processor caches are cold after a wait for the GPU.
+    """
+    if type(ref) is not np.ndarray and hasattr(ref, "new_empty"):
+        new_empty = ref.new_empty
+        return [new_empty(shape) for shape in shapes]
+    return [_alloc_like(ref, shape) for shape in shapes]
 
 
 def _coerce_num_threads(num_threads: int | None) -> int:
@@ -2746,22 +2770,14 @@ def biot_savart_open_polyline_vjp(
     """
     nt = int(targets.shape[0])
     ns = int(seg_a.shape[0])
-    g_targets = _alloc_like(targets, (nt, 3))
-    g_vec = _alloc_like(targets, (nt, 3))
-    g_target_rc2 = _alloc_like(targets, (nt,))
-    g_seg_a = _alloc_like(targets, (ns, 3))
-    g_seg_b = _alloc_like(targets, (ns, 3))
-    g_end_a = _alloc_like(targets, (ns, 3))
-    g_end_b = _alloc_like(targets, (ns, 3))
-    g_ray_dir = _alloc_like(targets, (ns, 3))
-    g_src_rc2 = _alloc_like(targets, (ns,))
-    g_weight = _alloc_like(targets, (ns,))
     has_nodes = node_a is not None and node_b is not None
     has_chain = chain_end_a is not None and chain_end_b is not None
-    g_node_a = _alloc_like(targets, (ns, 3)) if has_nodes else None
-    g_node_b = _alloc_like(targets, (ns, 3)) if has_nodes else None
-    g_chain_end_a = _alloc_like(targets, (ns, 3)) if has_chain else None
-    g_chain_end_b = _alloc_like(targets, (ns, 3)) if has_chain else None
+    t3, s3 = (nt, 3), (ns, 3)
+    (
+        g_targets, g_vec, g_target_rc2, g_seg_a, g_seg_b, g_end_a, g_end_b, g_ray_dir, g_src_rc2, g_weight,
+    ) = _alloc_group(targets, (t3, t3, (nt,), s3, s3, s3, s3, s3, (ns,), (ns,)))
+    g_node_a, g_node_b = _alloc_group(targets, (s3, s3)) if has_nodes else (None, None)
+    g_chain_end_a, g_chain_end_b = _alloc_group(targets, (s3, s3)) if has_chain else (None, None)
 
     _tenuon.biot_savart_open_polyline_vjp_into(
         targets,
@@ -2877,13 +2893,8 @@ def biot_savart_2d_proj_vjp(
     """
     nt = int(targets.shape[0])
     ns = int(sources.shape[0])
-    g_targets = _alloc_like(targets, (nt, 3))
-    g_normals = _alloc_like(targets, (nt, 3))
-    g_target_rc2 = _alloc_like(targets, (nt,))
-    g_sources = _alloc_like(targets, (ns, 3))
-    g_weight = _alloc_like(targets, (ns,))
-    g_src_rc2 = _alloc_like(targets, (ns,))
-    g_axis = _alloc_like(targets, (3,))
+    g_targets, g_normals, g_target_rc2, g_sources, g_weight, g_src_rc2, g_axis = _alloc_group(
+        targets, ((nt, 3), (nt, 3), (nt,), (ns, 3), (ns,), (ns,), (3,)))
     rc2_arr, rc2_scalar = _split_rc2(rc2)
     ax = (float(axis[0]), float(axis[1]), float(axis[2]))
     _tenuon.biot_savart_2d_proj_vjp_into(

@@ -162,6 +162,35 @@ def test_dense_lu_available_or_clean_stub():
             lu.factorize(mat)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype_name", ["float64", "float32"])
+@pytest.mark.parametrize("nrhs", [1, 3])
+def test_dense_lu_gpu_solve(dtype_name, nrhs):
+    # Regression: an (n, 1) F-contiguous rhs is also C-contiguous. DenseLU.solve rejected it.
+    if not (tenuon.cusolver_compiled() or tenuon.rocsolver_compiled()):
+        pytest.skip("Neither cuSOLVER nor rocSOLVER is compiled")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("No PyTorch GPU device available")
+    rng = np.random.default_rng(77 + nrhs)
+    n = 193
+    dt = np.float64 if dtype_name == "float64" else np.float32
+    a = (rng.standard_normal((n, n)) / np.sqrt(n) + 4.0 * np.eye(n)).astype(dt)
+    b = rng.standard_normal((n, nrhs)).astype(dt)
+    # F-contiguous GPU tensors: transpose of a C-contiguous tensor.
+    a_g = torch.as_tensor(np.ascontiguousarray(a.T), device="cuda").T
+    b_g = torch.as_tensor(np.ascontiguousarray(b.T), device="cuda").T
+    lu = ops.DenseLU(dtype_name)
+    lu.factorize(a_g)
+    assert lu.is_factorized
+    lu.solve(b_g)
+    torch.cuda.synchronize()
+    x = b_g.cpu().numpy().astype(np.float64)
+    x_ref = np.linalg.solve(a.astype(np.float64), b.astype(np.float64))
+    tol = 1e-12 if dtype_name == "float64" else 1e-5
+    assert np.max(np.abs(x - x_ref)) <= tol * max(1.0, float(np.max(np.abs(x_ref))))
+
+
 def test_laplace_polygon_static_reference_fixture():
     fixture_path = (
         pathlib.Path(__file__).resolve().parent / "fixtures" / "laplace_polygon_reference.npz"
@@ -283,13 +312,14 @@ def test_operator_parity_with_ventorum_panel3d():
     assert np.allclose(tenuon_grad, ref_grad, rtol=1e-12, atol=1e-13)
 
 
-@pytest.mark.cuda
-def test_laplace_cuda_parity_torch():
-    if "cuda" not in tenuon.available_backends():
-        pytest.skip("CUDA backend not enabled in this build")
+@pytest.mark.gpu
+def test_laplace_gpu_parity_torch():
+    # PyTorch exposes both CUDA and ROCm devices as "cuda".
+    if not ({"cuda", "rocm"} & set(tenuon.available_backends())):
+        pytest.skip("No GPU backend (CUDA or ROCm) enabled in this build")
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
-        pytest.skip("No CUDA GPU available")
+        pytest.skip("No PyTorch GPU device available")
 
     corners_np = _build_unit_icosphere_triangles(subdivisions=1)
     corners_b_np = corners_np.copy()

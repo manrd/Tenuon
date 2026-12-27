@@ -46,10 +46,17 @@
     #define TENUON_RESTRICT __restrict__
 #endif
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+// TENUON_UNROLL unrolls the next loop completely. TENUON_NO_UNROLL keeps the next loop:
+// use it when the values of all iterations do not fit in the registers.
+#if defined(__HIP_DEVICE_COMPILE__)
     #define TENUON_UNROLL _Pragma("unroll")
+    #define TENUON_NO_UNROLL _Pragma("nounroll")
+#elif defined(__CUDA_ARCH__)
+    #define TENUON_UNROLL _Pragma("unroll")
+    #define TENUON_NO_UNROLL _Pragma("unroll 1")
 #else
     #define TENUON_UNROLL
+    #define TENUON_NO_UNROLL
 #endif
 
 #if TENUON_ROCM_ENABLED

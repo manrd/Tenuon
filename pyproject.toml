@@ -64,6 +64,7 @@ testpaths = ["tests/python"]
 addopts = "-p no:cacheprovider"
 markers = [
     "cuda: tests requiring a CUDA-enabled build and NVIDIA GPU",
+    "gpu: tests requiring a GPU build (CUDA or ROCm) and a GPU device",
 ]
 
 [tool.ruff]

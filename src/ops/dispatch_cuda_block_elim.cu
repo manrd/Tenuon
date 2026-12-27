@@ -1,9 +1,13 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #include "tenuon/ops/dispatch.hpp"
 
+#include "gpu_preload.hpp"
+
 namespace tenuon::ops {
 
 #if TENUON_GPU_ENABLED
+
+TENUON_DEFINE_GPU_PRELOAD(block_elim)
 
 template <typename Real>
 void launch_block3_schur_reduce_cuda(

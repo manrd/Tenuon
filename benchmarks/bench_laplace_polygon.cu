@@ -54,7 +54,7 @@ void bench_laplace(
     if (backend == Backend::Cpu) {
         precompute_polygons_3d_from_corners_cpu<double>(d_corners.data(), n, d_elems.data());
     } else {
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
         precompute_polygons_3d_from_corners_cuda<double>(d_corners.data(), n, d_elems.data(), st);
 #endif
     }
@@ -94,9 +94,12 @@ void bench_laplace(
 int main() {
     bench_laplace<double>(1024, 3, tenuon::core::Backend::Cpu, "CPU FP64->FP64");
     bench_laplace<float>(1024, 3, tenuon::core::Backend::Cpu, "CPU FP64->FP32");
-    if (tenuon::core::has_cuda_backend()) {
-        bench_laplace<double>(8192, 3, tenuon::core::Backend::Cuda, "CUDA FP64->FP64");
-        bench_laplace<float>(16384, 3, tenuon::core::Backend::Cuda, "CUDA FP64->FP32");
+    // The GPU backend of this build (CUDA or ROCm), when it detects a device.
+    const tenuon::core::Backend gpu = tenuon::core::resolve_backend(tenuon::core::Backend::Auto);
+    if (tenuon::core::is_gpu_backend(gpu)) {
+        const bool rocm = gpu == tenuon::core::Backend::Rocm;
+        bench_laplace<double>(8192, 3, gpu, rocm ? "ROCm FP64->FP64" : "CUDA FP64->FP64");
+        bench_laplace<float>(16384, 3, gpu, rocm ? "ROCm FP64->FP32" : "CUDA FP64->FP32");
     }
     return 0;
 }

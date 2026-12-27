@@ -66,4 +66,13 @@ concept DualAssembleFunctor = FloatingReal<Real> && requires(
     { f.entries(t, s, out_a, out_b) };
 };
 
+/// Hook of tiled_reduce() and tiled_assemble() on ROCm. A functor can have its own kernel for some
+/// operands. An overload for the type of the functor, in the namespace of the functor, launches
+/// this kernel and returns true. Only the launch functions of GPU translation units call the hook,
+/// so tiled_reduce() and tiled_assemble() are equal in all translation units.
+template <typename Functor, typename... Operands>
+[[nodiscard]] constexpr bool launch_own_kernel(const Functor&, const Operands&...) noexcept {
+    return false;
+}
+
 }  // namespace tenuon::interact

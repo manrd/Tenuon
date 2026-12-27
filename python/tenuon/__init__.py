@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import os
 import re
+import sys
 from pathlib import Path
 
 _DLL_DIR_HANDLES: list[object] = []
@@ -32,6 +33,12 @@ def _add_dll_dir(path: Path, seen: set[str]) -> None:
     _DLL_DIR_HANDLES.append(os.add_dll_directory(resolved))
 
 
+def _add_cuda_dll_dirs(root: Path, seen: set[str]) -> None:
+    """Register the DLL folders of a CUDA Toolkit. CUDA 13 has its DLL files in bin/x64."""
+    _add_dll_dir(root / "bin", seen)
+    _add_dll_dir(root / "bin" / "x64", seen)
+
+
 def _register_windows_cuda_dll_dirs() -> None:
     """Register candidate CUDA and cuSOLVER DLL directories on Windows."""
     if os.name != "nt" or not hasattr(os, "add_dll_directory"):
@@ -39,7 +46,7 @@ def _register_windows_cuda_dll_dirs() -> None:
     seen: set[str] = set()
     cuda_path = os.environ.get("CUDA_PATH")
     if cuda_path:
-        _add_dll_dir(Path(cuda_path) / "bin", seen)
+        _add_cuda_dll_dirs(Path(cuda_path), seen)
 
     prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
     toolkit_root = Path(prog_files) / "NVIDIA GPU Computing Toolkit" / "CUDA"
@@ -50,7 +57,7 @@ def _register_windows_cuda_dll_dirs() -> None:
             reverse=True,
         )
         for cand in candidates:
-            _add_dll_dir(cand / "bin", seen)
+            _add_cuda_dll_dirs(cand, seen)
 
     for pkg_name in (
         "nvidia.cuda_runtime",
@@ -68,7 +75,31 @@ def _register_windows_cuda_dll_dirs() -> None:
             _add_dll_dir(Path(loc) / "bin", seen)
 
 
+def _register_windows_rocm_dll_dirs() -> None:
+    """Register candidate HIP and ROCm DLL directories on Windows.
+
+    The directories come from TENUON_DLL_DIRS (separated by os.pathsep), from HIP_PATH and
+    ROCM_PATH (their bin folders), and from the bin folders of the AMD ROCm Python packages
+    (_rocm_sdk_*) in sys.path.
+    """
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    seen = {os.path.normcase(d) for d in _SEARCHED_CUDA_DLL_DIRS}
+    for entry in os.environ.get("TENUON_DLL_DIRS", "").split(os.pathsep):
+        if entry:
+            _add_dll_dir(Path(entry), seen)
+    for var in ("HIP_PATH", "ROCM_PATH"):
+        root = os.environ.get(var)
+        if root:
+            _add_dll_dir(Path(root) / "bin", seen)
+    for entry in sys.path:
+        if entry and os.path.isdir(entry):
+            for package in sorted(Path(entry).glob("_rocm_sdk*")):
+                _add_dll_dir(package / "bin", seen)
+
+
 _register_windows_cuda_dll_dirs()
+_register_windows_rocm_dll_dirs()
 
 try:
     from tenuon import _tenuon, ops
@@ -77,9 +108,10 @@ except ImportError as exc:
         searched = ", ".join(_SEARCHED_CUDA_DLL_DIRS) if _SEARCHED_CUDA_DLL_DIRS else "<none>"
         raise ImportError(
             f"Failed to load Tenuon native extension ({exc}). "
-            "CUDA/cuSOLVER runtime DLLs may be missing. "
+            "CUDA/cuSOLVER or HIP/ROCm runtime DLLs may be missing. "
             f"Searched DLL directories: {searched}. "
-            "Set CUDA_PATH to your CUDA Toolkit root directory and retry."
+            "Set CUDA_PATH to your CUDA Toolkit root directory (CUDA build), or HIP_PATH to "
+            "your HIP SDK root directory (ROCm build), and retry."
         ) from exc
     raise
 from tenuon._tenuon import (  # noqa: E402
@@ -94,6 +126,8 @@ from tenuon._tenuon import (  # noqa: E402
     cusolver_compiled,
     get_force_parallel,
     get_num_threads,
+    gpu_allocator,
+    gpu_pool_stats,
     rocm_compiled,
     rocsolver_compiled,
     set_force_parallel,
@@ -101,6 +135,22 @@ from tenuon._tenuon import (  # noqa: E402
 )
 
 atexit.register(_tenuon._shutdown_cpu_pool)
+
+
+def _preload_gpu_code() -> None:
+    """Load the ROCm kernels at import, so the first operator calls do not pay for it.
+
+    The HIP runtime loads a code object at the first launch of one of its kernels. Set
+    TENUON_GPU_PRELOAD=0 to keep that behavior. CUDA builds are not changed.
+    """
+    if os.environ.get("TENUON_GPU_PRELOAD", "1") == "0" or "rocm" not in available_backends():
+        return
+    # A failed preload only moves the cost to the first operator call.
+    with contextlib.suppress(Exception):
+        _tenuon._gpu_preload()
+
+
+_preload_gpu_code()
 
 __version__ = "0.8.0.dev0"
 
@@ -212,6 +262,8 @@ __all__ = [
     "force_parallel",
     "get_force_parallel",
     "get_num_threads",
+    "gpu_allocator",
+    "gpu_pool_stats",
     "num_threads",
     "rocm_compiled",
     "rocsolver_compiled",

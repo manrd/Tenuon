@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "tenuon/core/config.hpp"
@@ -154,6 +155,36 @@ inline int current_device_sm_count() noexcept {
         cache[dev].store(count, std::memory_order_relaxed);
     }
     return count;
+}
+#endif
+
+#if TENUON_ROCM_ENABLED && !TENUON_CUDA_ENABLED
+/// Return true when the current GPU device belongs to the RDNA families (gfx10, gfx11,
+/// gfx12). Their float64 unit is slow, so launchers select kernels with integer arithmetic.
+/// The first query of each device reads the device properties. Later queries read a cache.
+inline bool current_device_is_rdna() noexcept {
+    constexpr int kMaxDevices = 64;
+    static std::atomic<int> cache[kMaxDevices] = {};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+        return false;
+    }
+    if (dev < kMaxDevices) {
+        const int cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached != 0) {
+            return cached == 2;
+        }
+    }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+        return false;
+    }
+    const std::string_view name(prop.gcnArchName);
+    const bool rdna = name.starts_with("gfx10") || name.starts_with("gfx11") || name.starts_with("gfx12");
+    if (dev < kMaxDevices) {
+        cache[dev].store(rdna ? 2 : 1, std::memory_order_relaxed);
+    }
+    return rdna;
 }
 #endif
 

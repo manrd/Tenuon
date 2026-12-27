@@ -1,12 +1,15 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <vector>
 
 #include "tenuon/core/config.hpp"
+#include "gpu_test_backend.hpp"
 #include "tenuon/core/device_buffer.hpp"
 #include "tenuon/core/math_types.hpp"
 #include "tenuon/core/stream.hpp"
@@ -16,6 +19,7 @@
 #include "tenuon/ops/biot_savart_loop_avx2.hpp"
 #include "tenuon/ops/biot_savart_vjp.cuh"
 #include "tenuon/ops/biot_savart_vjp_avx2.hpp"
+#include "tenuon/ops/biot_savart_vjp_forms.hpp"
 #include "tenuon/ops/dispatch.hpp"
 
 #define TENUON_TEST_CHECK(cond)                                                 \
@@ -233,14 +237,14 @@ void test_reduce_and_matrix_parity() {
     const double tol = std::is_same_v<Real, float> ? 1e-5 : 1e-12;
     TENUON_TEST_CHECK(rel_l2 < tol);
 
-    if (has_cuda_backend()) {
-        Stream gpu_st(Backend::Cuda);
-        DeviceBuffer<Real> d_targets(kNt * 3, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_a(kNs * 3, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_b(kNs * 3, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_gamma(kNs, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_rc(kNs, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_out(kNt * 3, gpu_st, Backend::Cuda);
+    if (tenuon::test::has_gpu()) {
+        Stream gpu_st(tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_targets(kNt * 3, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_a(kNs * 3, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_b(kNs * 3, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_gamma(kNs, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_rc(kNs, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_out(kNt * 3, gpu_st, tenuon::test::gpu_backend());
 
         d_targets.copy_from_host(h_targets.data(), h_targets.size(), gpu_st);
         d_a.copy_from_host(h_a.data(), h_a.size(), gpu_st);
@@ -253,7 +257,7 @@ void test_reduce_and_matrix_parity() {
             {d_a.data(), d_b.data(), d_gamma.data(), d_rc.data(), Real(0), kNs},
             {d_out.data(), kNt},
             Regularization::FiniteScully,
-            Backend::Cuda,
+            tenuon::test::gpu_backend(),
             gpu_st);
 
         std::vector<Real> out_gpu(kNt * 3, Real(0));
@@ -472,26 +476,46 @@ void test_2d_proj_and_open_polyline() {
             for (std::size_t k = 0; k < avx_tens.size(); ++k) {
                 TENUON_TEST_CHECK(std::abs(avx_tens[k] - tens[k]) < 1e-13 * (1.0 + std::abs(tens[k])));
             }
+
+            // The 2D sum also without source groups, and with an axis that is not a coordinate axis.
+            // The dispatch function runs the AVX-512 form on CPUs that have it.
+            const OrientedTargetView<double> oriented{targets.data(), normals.data(), kNt};
+            std::vector<double> ref_2d(kNt, 0.0), launched_2d(kNt, 0.0);
+            for (const Vec3<double>& u : {Vec3<double>{1.0, 0.0, 0.0}, Vec3<double>{0.36, -0.48, 0.8}}) {
+                for (const bool groups : {true, false}) {
+                    const TargetCoreView<double> core = groups
+                        ? TargetCoreView<double>{target_group.data(), target_rc2.data(), true}
+                        : TargetCoreView<double>{};
+                    biot_savart_2d_proj_cpu<double>(oriented, l2d, u, core, ref_2d.data(), 1);
+                    tenuon::ops::detail::biot_savart_2d_proj_cpu_avx2(oriented, l2d, u, core, avx_2d.data(), 1);
+                    launch_biot_savart_2d_proj_cpu<double>(oriented, l2d, u, core, launched_2d.data(), 1);
+                    for (Index i = 0; i < kNt; ++i) {
+                        const double limit = 1e-13 * (1.0 + std::abs(ref_2d[i]));
+                        TENUON_TEST_CHECK(std::abs(avx_2d[i] - ref_2d[i]) < limit);
+                        TENUON_TEST_CHECK(std::abs(launched_2d[i] - ref_2d[i]) < limit);
+                    }
+                }
+            }
         }
     }
 
-    if (has_cuda_backend()) {
-        Stream gpu_st(Backend::Cuda);
-        DeviceBuffer<Real> d_t(targets.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_n(normals.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_s2d(sources2d.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_g(strength.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_rc2(rc2_src.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_trc2(target_rc2.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<std::int32_t> d_sg(src_group.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<std::int32_t> d_tg(target_group.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<std::int32_t> d_col(col_index.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_verts(verts.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_rdir(ray_dir.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_out2d(kNt, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_oute(kNt * 3, gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_outm(mat_col.size(), gpu_st, Backend::Cuda);
-        DeviceBuffer<Real> d_outt(tens.size(), gpu_st, Backend::Cuda);
+    if (tenuon::test::has_gpu()) {
+        Stream gpu_st(tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_t(targets.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_n(normals.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_s2d(sources2d.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_g(strength.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_rc2(rc2_src.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_trc2(target_rc2.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<std::int32_t> d_sg(src_group.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<std::int32_t> d_tg(target_group.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<std::int32_t> d_col(col_index.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_verts(verts.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_rdir(ray_dir.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_out2d(kNt, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_oute(kNt * 3, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_outm(mat_col.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<Real> d_outt(tens.size(), gpu_st, tenuon::test::gpu_backend());
 
         d_t.copy_from_host(targets.data(), targets.size(), gpu_st);
         d_n.copy_from_host(normals.data(), normals.size(), gpu_st);
@@ -505,7 +529,7 @@ void test_2d_proj_and_open_polyline() {
         d_verts.copy_from_host(verts.data(), verts.size(), gpu_st);
         d_rdir.copy_from_host(ray_dir.data(), ray_dir.size(), gpu_st);
 
-#if TENUON_CUDA_ENABLED
+#if TENUON_GPU_ENABLED
         const TargetCoreView<Real> d_tc{d_tg.data(), d_trc2.data(), true};
         biot_savart_2d_proj_cuda<Real>(
             {d_t.data(), d_n.data(), kNt},
@@ -1182,6 +1206,99 @@ void test_vjp_determinism_and_fd() {
     }
 }
 
+/// The compact forms of a path leg and of a ray against the reference forms.
+template <typename Real>
+void test_vjp_compact_forms() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+    namespace forms = tenuon::ops::detail;
+    using V3 = Vec3<Real>;
+    constexpr bool kDouble = sizeof(Real) == sizeof(double);
+    const Real floor = kDouble ? Real(1e-300) : Real(1e-30);
+    const Real tol = kDouble ? Real(1e-12) : Real(2e-4);
+    const Real scale = Math<Real>::inv_4pi();
+    const auto length = [](const V3& v) { return std::sqrt(dot(v, v)); };
+    const auto node = [](const V3& r) { return forms::make_path_node(r, forms::fused_dot(r, r)); };
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<Real> pos(Real(-2), Real(2));
+    std::normal_distribution<Real> normal;
+    const auto point = [&] { return V3{pos(rng), pos(rng), pos(rng)}; };
+    const auto vector = [&] { return V3{normal(rng), normal(rng), normal(rng)}; };
+    int obtuse = 0, outside = 0;
+    for (int k = 0; k < 20000; ++k) {
+        const V3 p = point(), a = point(), u = vector();
+        // Long legs, short legs, and pairs without a core radius.
+        const V3 b = (k % 2 == 0) ? point() : a + vector() * Real(0.3);
+        const Real rc2 = (k % 5 == 0) ? Real(0) : Real(0.02);
+        const auto na = node(p - a);
+        const auto nb = node(p - b);
+        const V3 leg = b - a;
+        const Real t = dot(p - a, p - b);
+        obtuse += (t < Real(0)) ? 1 : 0;
+        outside += (na.d < t || nb.d < t) ? 1 : 0;
+
+        V3 rp = V3::zero(), ra = V3::zero(), rb = V3::zero();
+        Real rc = Real(0);
+        const V3 rv = eval_seg_scully_vjp(p, a, b, rc2, floor, u, rp, ra, rb, rc);
+        auto ga = forms::NodeAdjoint<Real>::zero();
+        auto gb = forms::NodeAdjoint<Real>::zero();
+        auto sums = forms::PairSums<Real>::zero();
+        Real along = Real(0);
+        forms::add_segment_vjp(na, nb, forms::fused_dot(leg, leg), {rc2, rc2 + rc2}, true, u * scale, ga, gb,
+                                sums, along);
+        const V3 da = ga.value(na), db = gb.value(nb);
+        const Real size = std::max(std::max(length(rp), length(ra)), length(rb));
+        TENUON_TEST_CHECK(length(sums.v * scale - rv) <= tol * length(rv));
+        TENUON_TEST_CHECK(length(da + db - rp) <= tol * size);
+        TENUON_TEST_CHECK(length(V3::zero() - da - leg * along - ra) <= tol * size);
+        TENUON_TEST_CHECK(length(leg * along - db - rb) <= tol * size);
+        TENUON_TEST_CHECK(std::abs(sums.core - rc) <= Real(100) * tol * std::abs(rc));
+
+        // A leg that is not active adds nothing.
+        auto off = forms::PairSums<Real>::zero();
+        auto g0 = forms::NodeAdjoint<Real>::zero();
+        auto g1 = forms::NodeAdjoint<Real>::zero();
+        Real none = Real(0);
+        forms::add_segment_vjp(na, nb, forms::fused_dot(leg, leg), {rc2, rc2 + rc2}, false, u, g0, g1, off, none);
+        TENUON_TEST_CHECK(length(off.v) == Real(0) && length(g0.value(na)) == Real(0));
+        TENUON_TEST_CHECK(length(g1.value(nb)) == Real(0) && off.core == Real(0) && none == Real(0));
+
+        // Ray with both signs.
+        const V3 q = vector();
+        const V3 dir = q * (Real(1) / length(q));
+        V3 sp = V3::zero(), sa = V3::zero(), sd = V3::zero();
+        Real sc = Real(0);
+        const V3 sv = eval_ray_scully_vjp(p, a, dir, rc2, floor, u, sp, sa, sd, sc);
+        const Real ray_size = std::max(length(sp), length(sd));
+        for (const Real sign : {Real(1), Real(-1)}) {
+            auto gr = forms::NodeAdjoint<Real>::zero();
+            auto ray = forms::PairSums<Real>::zero();
+            V3 gd = V3::zero();
+            if (sign > Real(0)) {
+                forms::add_ray_vjp<false>(na, dir, {rc2, rc2 + rc2}, true, u * scale, gr, gd, ray);
+            } else {
+                forms::add_ray_vjp<true>(na, dir, {rc2, rc2 + rc2}, true, u * scale, gr, gd, ray);
+            }
+            TENUON_TEST_CHECK(length(ray.v * (sign * scale) - sv) <= tol * length(sv));
+            TENUON_TEST_CHECK(length(gr.value(na) * sign - sp) <= tol * ray_size);
+            TENUON_TEST_CHECK(length(gd * sign - sd) <= tol * ray_size);
+            TENUON_TEST_CHECK(std::abs(ray.core * sign - sc) <= Real(100) * tol * std::abs(sc));
+        }
+    }
+    TENUON_TEST_CHECK(obtuse > 500 && outside > 5000);
+
+    // Range of the compact forms.
+    const Real big = std::ldexp(Real(1), kDouble ? 200 : 30);
+    const Real inf = std::numeric_limits<Real>::infinity();
+    for (const Real v : {Real(1), Real(0.02), Real(1) / big, big * Real(0.5)}) {
+        TENUON_TEST_CHECK(forms::vjp_in_range(v) == 1U);
+    }
+    for (const Real v : {Real(0), Real(-1), big, Real(0.25) / big, inf, -inf, std::numeric_limits<Real>::quiet_NaN(),
+                         std::numeric_limits<Real>::denorm_min()}) {
+        TENUON_TEST_CHECK(forms::vjp_in_range(v) == 0U);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1195,6 +1312,8 @@ int main() {
     test_closed_loop_and_polyline_diff<double>();
     test_vjp_determinism_and_fd<float>();
     test_vjp_determinism_and_fd<double>();
+    test_vjp_compact_forms<float>();
+    test_vjp_compact_forms<double>();
     std::cout << "test_biot_savart: passed\n";
     return 0;
 }

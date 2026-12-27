@@ -19,6 +19,22 @@ namespace {
 
 #if TENUON_HAVE_AVX2_DISPATCH
 
+/// Cross product r1 x r2 as r0 x r1 or r0 x r2 with the shorter displacement (see segment_cross
+/// in biot_savart.cuh). size1 and size2 are |r1| and |r2|, or their squares.
+inline void avx2_segment_cross3(
+    __m256d r0x, __m256d r0y, __m256d r0z,
+    __m256d r1x, __m256d r1y, __m256d r1z, __m256d size1,
+    __m256d r2x, __m256d r2y, __m256d r2z, __m256d size2,
+    __m256d& cx, __m256d& cy, __m256d& cz) noexcept {
+    const __m256d first = _mm256_cmp_pd(size1, size2, _CMP_LE_OQ);
+    const __m256d rx = _mm256_blendv_pd(r2x, r1x, first);
+    const __m256d ry = _mm256_blendv_pd(r2y, r1y, first);
+    const __m256d rz = _mm256_blendv_pd(r2z, r1z, first);
+    cx = _mm256_fmsub_pd(r0y, rz, _mm256_mul_pd(r0z, ry));
+    cy = _mm256_fmsub_pd(r0z, rx, _mm256_mul_pd(r0x, rz));
+    cz = _mm256_fmsub_pd(r0x, ry, _mm256_mul_pd(r0y, rx));
+}
+
 /// 4-wide AVX2+FMA3 FiniteScully segment kernel with precomputed corner displacements and norms.
 inline void avx2_seg_scully_4(
     __m256d r1x, __m256d r1y, __m256d r1z,
@@ -38,9 +54,8 @@ inline void avx2_seg_scully_4(
     const __m256d r0z = _mm256_set1_pd(r0z_s);
     const __m256d r0_sq = _mm256_set1_pd(r0x_s * r0x_s + r0y_s * r0y_s + r0z_s * r0z_s);
 
-    const __m256d cx = _mm256_fmsub_pd(r1y, r2z, _mm256_mul_pd(r1z, r2y));
-    const __m256d cy = _mm256_fmsub_pd(r1z, r2x, _mm256_mul_pd(r1x, r2z));
-    const __m256d cz = _mm256_fmsub_pd(r1x, r2y, _mm256_mul_pd(r1y, r2x));
+    __m256d cx, cy, cz;
+    avx2_segment_cross3(r0x, r0y, r0z, r1x, r1y, r1z, n1, r2x, r2y, r2z, n2, cx, cy, cz);
 
     const __m256d d01 = _mm256_fmadd_pd(r0z, r1z, _mm256_fmadd_pd(r0y, r1y, _mm256_mul_pd(r0x, r1x)));
     const __m256d d02 = _mm256_fmadd_pd(r0z, r2z, _mm256_fmadd_pd(r0y, r2y, _mm256_mul_pd(r0x, r2x)));
