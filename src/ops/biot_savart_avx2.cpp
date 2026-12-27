@@ -581,6 +581,9 @@ void biot_savart_2d_proj_cpu_avx2(
     const double inv_2pi_s = 2.0 * tenuon::core::Math<double>::inv_4pi();
     const __m256d zero = _mm256_setzero_pd();
     const __m256d tiny = _mm256_set1_pd(tenuon::core::Math<double>::eps_floor());
+    const __m256d ux = _mm256_set1_pd(axis.x);
+    const __m256d uy = _mm256_set1_pd(axis.y);
+    const __m256d uz = _mm256_set1_pd(axis.z);
 
     const bool use_cross = target_core.use_cross_group &&
                            (target_core.target_group != nullptr || target_core.target_group_i64 != nullptr) &&
@@ -597,18 +600,16 @@ void biot_savart_2d_proj_cpu_avx2(
         constexpr bool kCross = decltype(use_cross_tag)::value;
         for (tenuon::core::Index q = q0; q < q1; ++q) {
             const tenuon::core::Index i_base = q * 4;
-            alignas(32) double qx_a[4], qy_a[4], qz_a[4], anx_a[4], any_a[4], anz_a[4];
+            alignas(32) double qx_a[4], qy_a[4], qz_a[4], nx_a[4], ny_a[4], nz_a[4];
             alignas(32) std::int64_t tg_q[4];
             for (int l = 0; l < 4; ++l) {
                 const auto tgt = targets.load(i_base + l);
                 qx_a[l] = tgt.pos.x;
                 qy_a[l] = tgt.pos.y;
                 qz_a[l] = tgt.pos.z;
-                // Scalar triple product identity: dot(cross(axis, r), n) == dot(r, cross(n, axis)).
-                const tenuon::core::Vec3<double> an = tenuon::core::cross(tgt.normal, axis);
-                anx_a[l] = an.x;
-                any_a[l] = an.y;
-                anz_a[l] = an.z;
+                nx_a[l] = tgt.normal.x;
+                ny_a[l] = tgt.normal.y;
+                nz_a[l] = tgt.normal.z;
                 if constexpr (kCross) {
                     tg_q[l] = detail::load_group_id(
                         target_core.target_group, target_core.target_group_i64, i_base + l);
@@ -617,9 +618,16 @@ void biot_savart_2d_proj_cpu_avx2(
             const __m256d qx = _mm256_load_pd(qx_a);
             const __m256d qy = _mm256_load_pd(qy_a);
             const __m256d qz = _mm256_load_pd(qz_a);
-            const __m256d anx = _mm256_load_pd(anx_a);
-            const __m256d any = _mm256_load_pd(any_a);
-            const __m256d anz = _mm256_load_pd(anz_a);
+            const __m256d nx = _mm256_load_pd(nx_a);
+            const __m256d ny = _mm256_load_pd(ny_a);
+            const __m256d nz = _mm256_load_pd(nz_a);
+            // Scalar triple product identity: dot(cross(axis, r), n) == dot(r, cross(n, axis)).
+            // Keep this product in vector operations. For a loop that stores computed values into
+            // an array and a vector load of this array, MSVC 19.50 (/O2 /arch:AVX2) computes only
+            // the last value and copies it to all lanes.
+            const __m256d anx = _mm256_sub_pd(_mm256_mul_pd(ny, uz), _mm256_mul_pd(nz, uy));
+            const __m256d any = _mm256_sub_pd(_mm256_mul_pd(nz, ux), _mm256_mul_pd(nx, uz));
+            const __m256d anz = _mm256_sub_pd(_mm256_mul_pd(nx, uy), _mm256_mul_pd(ny, ux));
             const __m256i tg_v = kCross ? _mm256_load_si256(reinterpret_cast<const __m256i*>(tg_q)) : _mm256_setzero_si256();
             const __m256d trc2_v = kCross ? _mm256_loadu_pd(target_core.target_rc2 + i_base) : zero;
             __m256d acc = zero;

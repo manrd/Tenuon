@@ -476,6 +476,26 @@ void test_2d_proj_and_open_polyline() {
             for (std::size_t k = 0; k < avx_tens.size(); ++k) {
                 TENUON_TEST_CHECK(std::abs(avx_tens[k] - tens[k]) < 1e-13 * (1.0 + std::abs(tens[k])));
             }
+
+            // The 2D sum also without source groups, and with an axis that is not a coordinate axis.
+            // The dispatch function runs the AVX-512 form on CPUs that have it.
+            const OrientedTargetView<double> oriented{targets.data(), normals.data(), kNt};
+            std::vector<double> ref_2d(kNt, 0.0), launched_2d(kNt, 0.0);
+            for (const Vec3<double>& u : {Vec3<double>{1.0, 0.0, 0.0}, Vec3<double>{0.36, -0.48, 0.8}}) {
+                for (const bool groups : {true, false}) {
+                    const TargetCoreView<double> core = groups
+                        ? TargetCoreView<double>{target_group.data(), target_rc2.data(), true}
+                        : TargetCoreView<double>{};
+                    biot_savart_2d_proj_cpu<double>(oriented, l2d, u, core, ref_2d.data(), 1);
+                    tenuon::ops::detail::biot_savart_2d_proj_cpu_avx2(oriented, l2d, u, core, avx_2d.data(), 1);
+                    launch_biot_savart_2d_proj_cpu<double>(oriented, l2d, u, core, launched_2d.data(), 1);
+                    for (Index i = 0; i < kNt; ++i) {
+                        const double limit = 1e-13 * (1.0 + std::abs(ref_2d[i]));
+                        TENUON_TEST_CHECK(std::abs(avx_2d[i] - ref_2d[i]) < limit);
+                        TENUON_TEST_CHECK(std::abs(launched_2d[i] - ref_2d[i]) < limit);
+                    }
+                }
+            }
         }
     }
 
