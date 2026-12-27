@@ -752,7 +752,17 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
     using M = tenuon::core::Math<Real>;
     using Vec3T = tenuon::core::Vec3<Real>;
 
-    const Vec3T c = segment_cross(r0, r1, d1_raw, r2, d2_raw);
+    // The cutoff test at the vertices comes before the products, and the products use n1 and n2
+    // but not d1_raw and d2_raw. Thus fewer values are alive at the same time. With a different
+    // sequence, nvcc 12.6 spills registers in kernels that call this function.
+    if constexpr (Reg == Regularization::Cutoff) {
+        const Real tol = M::sqrt(rc2);
+        if (n1 <= tol || n2 <= tol) {
+            return Vec3T::zero();
+        }
+    }
+
+    const Vec3T c = segment_cross(r0, r1, n1, r2, n2);
     const Real cr2 = tenuon::core::dot(c, c);
 
     if constexpr (Reg == Regularization::FiniteScully) {
@@ -808,8 +818,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
         const Real eps = M::eps_floor();
         const Real dt = tenuon::core::dot(r1, r2);
         const Real nn = n1 * n2;
-        const Real tol = M::sqrt(rc2);
-        if (n1 <= tol || n2 <= tol || (dt < Real(0) && cr2 <= rc2 * r0_sq)) {
+        if (dt < Real(0) && cr2 <= rc2 * r0_sq) {
             return Vec3T::zero();
         }
         const Real den = (dt >= Real(0)) ? (nn + dt) : (cr2 / M::max(nn - dt, eps));
