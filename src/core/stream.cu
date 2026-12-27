@@ -116,8 +116,7 @@ void Stream::synchronize() const {
 void Stream::release() noexcept {
     if (owned_ && is_gpu_backend(backend_) && handle_ != nullptr) {
 #if TENUON_GPU_ENABLED
-        detail::gpu_pool_remove_stream(handle_);
-        (void)cudaStreamDestroy(handle_);
+        detail::gpu_destroy_stream(handle_);
 #endif
     }
     handle_ = nullptr;

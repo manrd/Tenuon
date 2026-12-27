@@ -61,33 +61,42 @@ __global__ void chain_fill_kernel(ChainView out, int iters) {
     }
 }
 
-// Regression test: a kernel, then an event record of the library (a scratch release or
-// gpu_record_event), then a copy to pageable host memory on the same stream. The copy
-// must return the kernel results. HIP on native Windows returned old device data here
-// (see gpu_record_event in gpu_pool.cu).
-void test_event_record_keeps_results_visible() {
+// Regression test: a kernel, then a command of the library (a scratch release, an event record,
+// or a query of the pool for another stream), then a copy to pageable host memory on the same
+// stream. The copy must return the kernel results. HIP on native Windows returned old device
+// data after an event record (see gpu_record_event in gpu_pool.cu).
+void test_library_commands_keep_results_visible() {
     using namespace tenuon::core;
     const Backend gpu = tenuon::test::gpu_backend();
     Stream st(gpu);
+    const Stream other(gpu);
     constexpr long long kN = 288;
     constexpr int kIters = 200000;
     const std::vector<double> sentinel(static_cast<std::size_t>(kN), -7.0);
     DeviceBuffer<double> out(static_cast<std::size_t>(kN), st, gpu);
     cudaEvent_t ev = nullptr;
     TENUON_TEST_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess);
-    for (int variant = 0; variant < 2; ++variant) {
+    for (int variant = 0; variant < 6; ++variant) {
         out.copy_from_host(sentinel.data(), sentinel.size(), st);
         st.synchronize();
         chain_fill_kernel<<<static_cast<unsigned int>((kN + 127) / 128), 128, 0, st.native_handle()>>>(
             ChainView{out.data(), kN}, kIters);
         TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
-        if (variant == 0) {
-            // Scratch freed on the stream: the pool records its release event here.
+        if (variant % 3 == 0) {
+            // Scratch memory that is freed on the busy stream.
             ScratchArena arena(gpu);
             auto tmp = arena.allocate<double>(64U, st);
             TENUON_TEST_CHECK(tmp.data() != nullptr);
-        } else {
+        } else if (variant % 3 == 1) {
             TENUON_TEST_CHECK(detail::gpu_record_event(ev, st.native_handle()) == cudaSuccess);
+        } else {
+            // The pool looks for an idle block for another stream. It finds the block of the
+            // busy stream and asks the runtime for the state of this stream.
+            constexpr std::size_t kBytes = std::size_t{5} << 20U;
+            detail::gpu_free(detail::gpu_allocate(kBytes, st.native_handle()), st.native_handle());
+            void* block = detail::gpu_allocate(kBytes, other.native_handle());
+            TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+            detail::gpu_free(block, other.native_handle());
         }
         std::vector<double> first(static_cast<std::size_t>(kN), -1.0);
         out.copy_to_host(first.data(), first.size(), st);
@@ -102,6 +111,32 @@ void test_event_record_keeps_results_visible() {
     }
     TENUON_TEST_CHECK(cudaEventDestroy(ev) == cudaSuccess);
 }
+
+#if TENUON_ROCM_ENABLED
+// Regression test: each free recorded an event. Under WSL2 one event record adds 20 to 35 us
+// to the next wait. So a free must not put a command on the stream.
+void test_free_adds_no_command() {
+    using namespace tenuon::core;
+    const Backend gpu = tenuon::test::gpu_backend();
+    const Stream stream(gpu);
+    const ScratchArena arena(gpu);
+    {
+        auto tmp = arena.allocate<float>(1000U, stream);
+        write_value_kernel<<<1, 1, 0, stream.native_handle()>>>(1, reinterpret_cast<int*>(tmp.data()));
+        TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+    }
+    stream.synchronize();
+    for (int it = 0; it < 50; ++it) {
+        {
+            auto first = arena.allocate<float>(1000U, stream);
+            auto second = arena.allocate<double>(3000U, stream);
+            TENUON_TEST_CHECK(first.data() != nullptr && second.data() != nullptr);
+        }
+        // A stream without new commands is still idle.
+        TENUON_TEST_CHECK(hipStreamQuery(stream.native_handle()) == hipSuccess);
+    }
+}
+#endif
 
 void test_pool_reuse_and_stream_order() {
     using namespace tenuon::core;
@@ -127,12 +162,25 @@ void test_pool_reuse_and_stream_order() {
     detail::gpu_free(b, s1.native_handle());
     void* c = detail::gpu_allocate(4096U, s2.native_handle());
     TENUON_TEST_CHECK(c != b);
+    // The query of the busy block leaves no error for the next launch check.
+    TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
     s1.synchronize();
     void* d = detail::gpu_allocate(4096U, s2.native_handle());
     TENUON_TEST_CHECK(d == b);
     detail::gpu_free(c, s2.native_handle());
     detail::gpu_free(d, s2.native_handle());
     s2.synchronize();
+
+    // A stream gets its own block before an idle block of another stream.
+    void* own = detail::gpu_allocate(4096U, s1.native_handle());
+    void* idle = detail::gpu_allocate(4096U, s2.native_handle());
+    detail::gpu_free(idle, s2.native_handle());
+    detail::gpu_free(own, s1.native_handle());
+    s1.synchronize();
+    s2.synchronize();
+    void* again = detail::gpu_allocate(4096U, s1.native_handle());
+    TENUON_TEST_CHECK(again == own);
+    detail::gpu_free(again, s1.native_handle());
 
     // 3. DeviceBuffer reserve/resize in a steady loop keeps its pointer (no reallocation).
     DeviceBuffer<double> buf(gpu);
@@ -206,6 +254,16 @@ int read_int(const void* ptr, const tenuon::core::Stream& stream) {
     return value;
 }
 
+// Wait for all work of the device. This includes the work of streams that do not exist any more:
+// CUDA does not wait for it when a stream is destroyed.
+void wait_for_device() {
+#if TENUON_ROCM_ENABLED
+    TENUON_TEST_CHECK(hipDeviceSynchronize() == hipSuccess);
+#else
+    TENUON_TEST_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+#endif
+}
+
 // Use one block on a stream that ends, then allocate the same size on `next`. The stream is a
 // Tenuon stream, or an external stream that its owner destroys.
 void use_block_after_stream_end(bool external, bool wait, const tenuon::core::Stream& next) {
@@ -213,7 +271,7 @@ void use_block_after_stream_end(bool external, bool wait, const tenuon::core::St
     constexpr std::size_t kBytes = std::size_t{3} << 20U;
     constexpr int kIters = 1000000;
     const Backend gpu = tenuon::test::gpu_backend();
-    next.synchronize();
+    wait_for_device();
     gpu_pool_trim();
     const std::size_t idle_bytes = gpu_pool_stats().cached_bytes;
     void* first = nullptr;
@@ -271,8 +329,13 @@ void test_blocks_of_ended_streams() {
         for (const bool external : {false, true}) {
             use_block_after_stream_end(external, /*wait=*/true, next);
         }
-        // An external stream must be idle at its end, so only a Tenuon stream is tested here.
+        // An owner must wait for an external stream before the destroy. Without this wait only
+        // HIP is safe, because hipStreamDestroy waits for the work of the stream (measured with
+        // ROCm 7.2.1 and 7.13).
         use_block_after_stream_end(/*external=*/false, /*wait=*/false, next);
+#if TENUON_ROCM_ENABLED
+        use_block_after_stream_end(/*external=*/true, /*wait=*/false, next);
+#endif
     }
 
 #if TENUON_ROCM_ENABLED
@@ -392,8 +455,11 @@ void test_threads_with_own_streams() {
 int main() {
 #if TENUON_GPU_DEVICE_COMPILATION
     if (tenuon::test::has_gpu()) {
-        test_event_record_keeps_results_visible();
+        test_library_commands_keep_results_visible();
         if (tenuon::core::gpu_allocator() == tenuon::core::GpuAllocator::Pool) {
+#if TENUON_ROCM_ENABLED
+            test_free_adds_no_command();
+#endif
             test_pool_reuse_and_stream_order();
             test_free_without_stream_waits();
             test_blocks_of_ended_streams();

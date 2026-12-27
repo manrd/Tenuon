@@ -73,18 +73,20 @@ Do not put a ROCm branch into a function template that a CPU translation unit al
 
 `DeviceBuffer` and the work memory of the operators use the allocator that `TENUON_GPU_ALLOCATOR` selects at run time:
 
-- `pool` (default on ROCm): a Tenuon stream-ordered caching pool on top of `hipMalloc`. The same stream can reuse a freed block at once. Another stream can reuse it only after the work that was queued before the free is complete.
+- `pool` (default on ROCm): a Tenuon stream-ordered caching pool on top of `hipMalloc`. The same stream can reuse a freed block at once. Another stream can reuse it only when the stream that freed it is idle or does not exist any more.
 - `async` (default on CUDA): the allocator of the runtime (`hipMallocAsync` or `cudaMallocAsync`).
 
 With ROCm 7.2 under WSL2, one `hipMallocAsync`, `hipFreeAsync` and synchronization of the stream costs about 6 ms. So the pool is the default for ROCm. `tenuon.gpu_allocator()` and `tenuon.gpu_pool_stats()` report the allocator and the counters of the pool.
 
+A free puts no command on the stream. The usual method, an event record at each free, is slow under WSL2: each event record is a separate submission to the GPU and adds 0.02 to 0.035 ms to the next wait (ROCm 7.2.1). If your code records events between small kernels, it has the same cost.
+
 ### Streams that end
 
-A freed block stays in the pool when its stream ends. The next stream that uses the block first waits on the GPU for the work of the ended stream. The pool has these rules for a stream that Tenuon did not create, for example a PyTorch stream in the argument `stream=`:
+A freed block stays in the pool when its stream ends. A Tenuon stream waits for its work before it ends, so other streams can then use the block at once. The pool has these rules for a stream that Tenuon did not create, for example a PyTorch stream in the argument `stream=`:
 
-- Wait for the work of the stream before you destroy it. The runtime can give the handle of a destroyed stream to a new stream.
+- Wait for the work of the stream before you destroy it. After the end of the stream, the pool gives its blocks to other streams without a wait. The runtime can also give the handle of a destroyed stream to a new stream.
 - While the stream exists, only this stream can use the blocks that it freed. The C++ function `tenuon::core::gpu_pool_trim()` gives them back to the driver.
-- `hipStreamPerThread` is one handle, but it names a different stream in each thread. The next user of a block from this handle always waits on the GPU.
+- `hipStreamPerThread` is one handle, but it names a different stream in each thread. So a free on this handle records an event, and the next user of the block waits for it on the GPU.
 
 The reason for these rules is a fault of the HIP runtime (measured with ROCm 7.2.1 on Linux and ROCm 7.13 on Windows). `hipEventQuery` and `hipEventSynchronize` read the stream object of the event, also after `hipStreamDestroy`. They can then stop the process or never return. `hipEventRecord` with a destroyed stream has the same fault. `hipStreamWaitEvent` on a stream that exists and `hipEventDestroy` are safe. If your code keeps events for longer than their streams, use only these two functions for them.
 
