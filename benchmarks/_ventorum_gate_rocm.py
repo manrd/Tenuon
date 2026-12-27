@@ -1122,7 +1122,8 @@ def core_loads(seconds: float) -> dict[int, float]:
     cores = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else range(os.cpu_count() or 1)
     start = str(time.time() + 0.3)
     loops = [subprocess.Popen([sys.executable, "-I", "-S", "-c", _LOOP, str(core), start, str(seconds)],
-                              stdout=subprocess.PIPE, text=True) for core in cores]
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+             for core in cores]
     return {core: float(loop.communicate(timeout=60.0)[0]) for core, loop in zip(cores, loops, strict=True)}
 
 
