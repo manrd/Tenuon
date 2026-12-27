@@ -11,12 +11,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+import tenuon
 from tenuon import ops
 
 LIMIT = 1e-12
 
 
 def _torch_gpu():
+    if not ({"cuda", "rocm"} & set(tenuon.available_backends())):
+        pytest.skip("No GPU backend (CUDA or ROCm) enabled in this build")
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("torch has no GPU device")
