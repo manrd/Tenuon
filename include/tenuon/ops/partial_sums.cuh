@@ -48,10 +48,11 @@ __global__ void add_parts_kernel(const Real* parts, std::size_t n_values, tenuon
     }
 }
 
-/// Equal slices of the rows of a pair sum.
+/// Equal slices of the rows of a pair sum, and the expected time (see balanced_slices).
 struct RowSlices {
     std::int64_t size;
     std::int64_t count;
+    double time = 0.0;
 };
 
 /// Slices that end first when n_units compute units share the n_tiles * count equal blocks.
@@ -62,17 +63,15 @@ struct RowSlices {
 [[nodiscard]] inline RowSlices balanced_slices(
     std::int64_t rows, std::int64_t n_tiles, std::int64_t n_units, double setup, double finish, double join = 0.0) noexcept {
     const std::int64_t most = std::clamp<std::int64_t>(8 * n_units / n_tiles, 1, std::min<std::int64_t>(rows, 65535));
-    RowSlices best{rows, 1};
-    double best_time = 0.0;
+    RowSlices best{rows, 1, 0.0};
     for (std::int64_t n = 1; n <= most; ++n) {
         const std::int64_t size = (rows + n - 1) / n;
         const std::int64_t count = (rows + size - 1) / size;
         const std::int64_t rounds = (n_tiles * count + n_units - 1) / n_units;
         const double time = static_cast<double>(rounds) * (static_cast<double>(size) + setup) +
                             static_cast<double>(count) * finish + (count > 1 ? join : 0.0);
-        if (n == 1 || time < best_time) {
-            best = {size, count};
-            best_time = time;
+        if (n == 1 || time < best.time) {
+            best = {size, count, time};
         }
     }
     return best;

@@ -5,7 +5,7 @@
 //
 // The kernel keeps the data flow of vjp_tiled_kernel in biot_savart_vjp.cuh: one lane per
 // source, a loop over a slice of the targets, and partial sums for each block that
-// vjp_target_finish_kernel and vjp_source_finish_kernel add in a fixed order. Four changes
+// vjp_target_finish_kernel and vjp_source_finish_kernel add in a fixed order. Five changes
 // reduce its time:
 //   - The compact forms of biot_savart_vjp_forms.hpp share the node data of a path.
 //   - The gradient sums of a source and the node data of a pair never leave the block.
@@ -14,6 +14,9 @@
 //     additions and not forty.
 //   - The lanes of a wave exchange the sums of a leg chain. A chain that leaves the wave
 //     costs one more evaluation of the legs for each group of 32 sources behind the wave.
+//   - In a small float64 problem the four waves of a block have the same 32 sources and
+//     different targets. With 128 sources for each block, most waves of the last block would
+//     have no source.
 //
 // A leg with a coincident node, or with a distance or a core radius outside the range of the
 // compact forms, uses eval_seg_scully_vjp or eval_ray_scully_vjp in a second pass over the
@@ -36,9 +39,11 @@ namespace tenuon::ops::detail {
 /// Optional parts of a path: none, the leg nodes, or the leg nodes and the leg chains.
 enum class PathKind { Plain, Nodes, Chain };
 
-/// Sources of a block (one per thread), and targets between two barriers of the kernel.
+/// Threads of a block: one wave on each SIMD unit of a workgroup processor.
 inline constexpr int kVjpBlock = 128;
-inline constexpr int kVjpGroup = 16;
+/// Sources of a block of a small problem. The four waves then have the same sources and
+/// different targets.
+inline constexpr int kVjpSmallTile = 32;
 
 /// Value of the partner lane, whose number differs in the bits of MASK (1, 2, 4 or 8).
 template <unsigned int MASK, typename Real>
@@ -473,34 +478,43 @@ __device__ TENUON_FORCEINLINE Real chain_sum(Real v, std::uint32_t links) noexce
     return v;
 }
 
-/// Single-pass VJP: block (sx, ty) evaluates every pair of source tile sx (one source per
-/// thread) and target slice ty. The layout of the partial sums is the layout of
-/// vjp_tiled_kernel.
-template <typename Real, PathKind KIND>
-__global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] TiledVjpArgs<Real> by_value) {
+/// Single-pass VJP: every pair of source tile sx (TILE sources, one for each thread) and target
+/// slice ty. With TILE = 128 a block evaluates one slice. With TILE = 32 each wave of the block
+/// evaluates its own slice, so a small number of sources also fills the four SIMD units of a
+/// workgroup processor. The layout of the partial sums is the layout of vjp_tiled_kernel.
+template <typename Real, PathKind KIND, int TILE>
+__global__ void __launch_bounds__(kVjpBlock) vjp_compact_kernel([[maybe_unused]] TiledVjpArgs<Real> by_value) {
 #if TENUON_FIXED_POINT_F64
     using tenuon::core::Index;
     using V3 = tenuon::core::Vec3<Real>;
     using Cell = VjpCells<KIND>;
     using Leg = VjpLegs;
     using Source = VjpSource<Real, KIND>;
-    constexpr int kBlock = kVjpBlock;
     constexpr int kSlots = 29;
+    // Slices of a block, targets between two barriers, and partial sums of a target (two for
+    // each wave).
+    constexpr int kSlices = kVjpBlock / TILE;
+    constexpr int kGroup = TILE / 8;
+    constexpr int kParts = TILE / 16;
     constexpr bool kNodes = KIND != PathKind::Plain;
     constexpr bool kChain = KIND == PathKind::Chain;
     const TiledVjpArgs<Real>& args = tenuon::core::kernel_argument_block(by_value);
-    __shared__ Real sh_sum[kVjpGroup][8][8];
-    __shared__ Real sh_acc[Cell::COUNT][kBlock];
-    __shared__ Real sh_real[Source::kReals][kBlock];
-    __shared__ std::int64_t sh_id[Source::kIds][kBlock];
+    __shared__ Real sh_sum[kSlices][kGroup][kParts][8];
+    __shared__ Real sh_acc[Cell::COUNT][kVjpBlock];
+    __shared__ Real sh_real[Source::kReals][kVjpBlock];
+    __shared__ std::int64_t sh_id[Source::kIds][kVjpBlock];
     const int thread = static_cast<int>(threadIdx.x);
     const int lane = thread & 31;
-    const int wave = fixed::first_lane(thread >> 5);
+    const int wave_of_block = fixed::first_lane(thread >> 5);
+    // The wave in its tile, the slice in the block, and the source in the tile.
+    const int wave = (kSlices == 1) ? wave_of_block : 0;
+    const int share = (kSlices == 1) ? 0 : wave_of_block;
+    const int column = thread % TILE;
     const Index sx = static_cast<Index>(blockIdx.x);
-    const Index ty = static_cast<Index>(blockIdx.y);
+    const Index ty = static_cast<Index>(blockIdx.y) * kSlices + share;
     const Index ns = args.sources.size;
     const Index nt = args.targets.size;
-    const Index j = sx * kBlock + thread;
+    const Index j = sx * TILE + column;
     const bool valid = j < ns;
 
     Source src;
@@ -518,7 +532,7 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
     if constexpr (kChain) {
         const MaskedPolylineView<Real>& s = tenuon::core::reload_kernel_argument(args.sources);
         links.mask = __builtin_amdgcn_ballot_w32(valid && j + 1 < ns && s.load_chain_next(j));
-        const Index first = sx * kBlock + wave * 32;
+        const Index first = sx * TILE + wave * 32;
         // A wave behind the last source has no chain. Its first index must not be read.
         if (first < ns) {
             #pragma unroll 1
@@ -537,11 +551,13 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
         links.behind = fixed::first_lane(links.behind);
     }
 
+    // The waves of a block can have different numbers of targets, but they make the same number
+    // of steps, because each step has barriers. A slice behind the last target has no targets.
     const Index i0 = ty * args.slice;
     const Index i1 = (i0 + args.slice < nt) ? (i0 + args.slice) : nt;
     #pragma unroll 1
-    for (Index g0 = i0; g0 < i1; g0 += kVjpGroup) {
-        const int count = (i1 - g0 < kVjpGroup) ? static_cast<int>(i1 - g0) : kVjpGroup;
+    for (Index g0 = i0; g0 < ((kSlices == 1) ? i1 : i0 + args.slice); g0 += kGroup) {
+        const int count = (i1 - g0 < kGroup) ? static_cast<int>(i1 - g0) : kGroup;
         // One target. REFERENCE = false evaluates the pairs with the compact forms.
         // REFERENCE = true adds the legs that the compact forms cannot evaluate. The result is
         // true when a lane of the wave has such a leg.
@@ -559,7 +575,7 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
                 for (int k0 = 0; k0 < links.before; k0 += 32) {
                     Real c = Real(0);
                     if (k0 + lane < links.before) {
-                        const Index k = sx * kBlock + wave * 32 - 1 - k0 - lane;
+                        const Index k = sx * TILE + wave * 32 - 1 - k0 - lane;
                         c = ((now.sources.weight != nullptr) ? now.sources.weight[k] : Real(1)) *
                             ((t.adj_row != nullptr) ? t.adj_row[now.sources.load_col(k)] : Real(1));
                     }
@@ -597,7 +613,7 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
                     for (int k0 = 0; k0 < links.behind; k0 += 32) {
                         V3 leg = V3::zero();
                         if (k0 + lane < links.behind) {
-                            leg = vjp_side_legs_fwd(t, now.sources, sx * kBlock + wave * 32 + 32 + k0 + lane,
+                            leg = vjp_side_legs_fwd(t, now.sources, sx * TILE + wave * 32 + 32 + k0 + lane,
                                                     vjp_floor<Real>());
                         }
                         tail.x += static_cast<Real>(fixed::wave_sum(static_cast<double>(leg.x)));
@@ -617,7 +633,7 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
                 {pair.g_pos.x, pair.g_pos.y, pair.g_pos.z, g_vec.x, g_vec.y, g_vec.z,
                  other ? pair.core : Real(0), Real(0)});
             if ((lane & 8) == 0) {
-                Real& cell = sh_sum[q][2 * wave + (lane >> 4)][lane & 7];
+                Real& cell = sh_sum[share][q][2 * wave + (lane >> 4)][lane & 7];
                 cell = REFERENCE ? cell + part : part;
             }
             return __builtin_amdgcn_ballot_w32(off != 0U) != 0U;
@@ -635,19 +651,19 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
                 }
             }
         }
-        // Each thread adds the eight parts of one component of one target. The volatile
-        // statement keeps the address computation in the loop. Before the loop, it would use a
-        // vector register while the pairs need all of them.
+        // Each thread adds the parts of one component of one target. The volatile statement
+        // keeps the address computation in the loop. Before the loop, it would use a vector
+        // register while the pairs need all of them.
         __syncthreads();
-        int cell = thread;
+        int cell = column;
         __asm__ volatile("" : "+v"(cell));
         const int q = cell >> 3;
         const int c = cell & 7;
         if (q < count && c < 7) {
-            Real total = sh_sum[q][0][c];
+            Real total = sh_sum[share][q][0][c];
             #pragma unroll 1
-            for (int h = 1; h < 8; ++h) {
-                total += sh_sum[q][h][c];
+            for (int h = 1; h < kParts; ++h) {
+                total += sh_sum[share][q][h][c];
             }
             if (c >= 3 && c < 6) {
                 total *= tenuon::core::Math<Real>::inv_4pi();
@@ -682,13 +698,27 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
             }
         }
         sh_acc[Cell::WEIGHT][thread] *= tenuon::core::Math<Real>::inv_4pi();
+    }
+    if constexpr (kSlices > 1) {
+        __syncthreads();
+    }
+    if (valid) {
+        // Add the sums of the slices of the block. Each wave writes a part of the components.
         constexpr int kUsed = kChain ? 29 : (kNodes ? 23 : 17);
-        const Index row = fixed::late_value(sx) * kBlock + thread;
-        Real* dst = args.src_part + (static_cast<std::size_t>(ty) * static_cast<std::size_t>(ns) +
+        const Index row = fixed::late_value(sx) * TILE + column;
+        Real* dst = args.src_part + (static_cast<std::size_t>(blockIdx.y) * static_cast<std::size_t>(ns) +
                                      static_cast<std::size_t>(row)) * kSlots;
         #pragma unroll 1
-        for (int c = 0; c < kSlots; ++c) {
-            dst[c] = (c < kUsed) ? sh_acc[(c < kUsed) ? c : 0][thread] : Real(0);
+        for (int c = share; c < kSlots; c += kSlices) {
+            Real total = Real(0);
+            if (c < kUsed) {
+                total = sh_acc[c][column];
+                #pragma unroll 1
+                for (int k = 1; k < kSlices; ++k) {
+                    total += sh_acc[c][k * TILE + column];
+                }
+            }
+            dst[c] = total;
         }
     }
 #endif
@@ -754,6 +784,18 @@ __global__ void vjp_finish_kernel([[maybe_unused]] VjpFinishArgs<Real> by_value)
 #endif
 }
 
+/// Launch of vjp_compact_kernel for the parts of the path that the sources have.
+template <typename Real, int TILE>
+void launch_vjp_pairs(const TiledVjpArgs<Real>& args, const dim3& grid, tenuon::core::Stream::NativeHandle cs) {
+    if (args.sources.has_chain()) {
+        vjp_compact_kernel<Real, PathKind::Chain, TILE><<<grid, kVjpBlock, 0, cs>>>(args);
+    } else if (args.sources.has_nodes()) {
+        vjp_compact_kernel<Real, PathKind::Nodes, TILE><<<grid, kVjpBlock, 0, cs>>>(args);
+    } else {
+        vjp_compact_kernel<Real, PathKind::Plain, TILE><<<grid, kVjpBlock, 0, cs>>>(args);
+    }
+}
+
 /// Launch of the path gradient on an RDNA GPU.
 template <typename Real>
 void launch_vjp_compact(
@@ -767,27 +809,43 @@ void launch_vjp_compact(
     const auto cs = stream.native_handle();
     const tenuon::core::Index nt = targets.size;
     const tenuon::core::Index ns = sources.size;
-    const std::int64_t n_tiles = (static_cast<std::int64_t>(ns) + kVjpBlock - 1) / kVjpBlock;
     constexpr bool kDouble = sizeof(Real) == sizeof(double);
-    const RowSlices slices = balanced_slices(nt, n_tiles, tenuon::core::current_device_sm_count(),
-                                             kDouble ? 0.5 : 8.0, kDouble ? 0.02 : 0.2);
+    const auto split = [&](std::int64_t tile) {
+        const std::int64_t per_block = kVjpBlock / tile;
+        return balanced_slices((nt + per_block - 1) / per_block, (ns + tile - 1) / tile,
+                               tenuon::core::current_device_sm_count(), kDouble ? 0.5 : 8.0, kDouble ? 0.02 : 0.2);
+    };
+    RowSlices slices = split(kVjpBlock);
+    std::int64_t tile = kVjpBlock;
+    // The last tile of a small problem has few sources, so most waves of its blocks have no
+    // work. Tiles of one wave avoid this. They need four times the memory for the partial sums
+    // of the targets, so there is a limit (4 MiB). A float32 kernel gains nothing: the latency
+    // of its instructions, and not their number, gives its time for a small problem.
+    if constexpr (kDouble) {
+        const RowSlices small = split(kVjpSmallTile);
+        const std::int64_t values = (ns + kVjpSmallTile - 1) / kVjpSmallTile * nt * 7;
+        if (small.time < 0.95 * slices.time && values <= (std::int64_t{4} << 20) / 8) {
+            slices = small;
+            tile = kVjpSmallTile;
+        }
+    }
+    const std::int64_t n_tiles = (ns + tile - 1) / tile;
     tenuon::core::ScratchArena arena(stream.backend());
     auto tgt_part = arena.allocate<Real>(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(nt) * 7U, stream);
     auto src_part = arena.allocate<Real>(static_cast<std::size_t>(slices.count) * static_cast<std::size_t>(ns) * 29U, stream);
     const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(slices.count));
     const TiledVjpArgs<Real> args{targets, sources, adj_matrix, n_cols, has_adj_matrix,
                                   static_cast<tenuon::core::Index>(slices.size), tgt_part.data(), src_part.data()};
-    const bool nodes = sources.has_nodes();
-    const bool chain = sources.has_chain();
-    if (chain) {
-        vjp_compact_kernel<Real, PathKind::Chain><<<grid, kVjpBlock, 0, cs>>>(args);
-    } else if (nodes) {
-        vjp_compact_kernel<Real, PathKind::Nodes><<<grid, kVjpBlock, 0, cs>>>(args);
-    } else {
-        vjp_compact_kernel<Real, PathKind::Plain><<<grid, kVjpBlock, 0, cs>>>(args);
+    if constexpr (kDouble) {
+        if (tile == kVjpSmallTile) {
+            launch_vjp_pairs<Real, kVjpSmallTile>(args, grid, cs);
+        }
+    }
+    if (tile == kVjpBlock) {
+        launch_vjp_pairs<Real, kVjpBlock>(args, grid, cs);
     }
     TENUON_GPU_CHECK(cudaGetLastError());
-    const std::uint32_t columns = chain ? 29U : (nodes ? 23U : 17U);
+    const std::uint32_t columns = sources.has_chain() ? 29U : (sources.has_nodes() ? 23U : 17U);
     const VjpFinishArgs<Real> finish{
         nt, ns, static_cast<tenuon::core::Index>(n_tiles), static_cast<tenuon::core::Index>(slices.count), columns,
         tgt_part.data(), src_part.data(),

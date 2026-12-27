@@ -4,6 +4,11 @@
 The GPU kernels give one thread to one source and split the sources into blocks and
 waves (warps) of 32 lanes. These tests use enough sources for several blocks and chain
 runs of different lengths, so the boundaries of waves and blocks meet chains.
+
+The ROCm float64 kernels have two forms. A block takes 128 sources, or its four waves take the
+same 32 sources and different targets. The launch selects the second form for a small problem
+when the last block of 128 sources is not full. So the tests of special cases use a multiple of
+128 sources and another number.
 """
 
 import numpy as np
@@ -108,10 +113,11 @@ def test_gpu_vjp_matches_cpu_and_is_deterministic(chained):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("nt,ns", [(1, 1), (3, 33), (17, 129), (33, 160), (16, 257), (300, 40)])
+@pytest.mark.parametrize(
+    "nt,ns", [(1, 1), (3, 33), (17, 129), (33, 160), (64, 64), (30, 130), (16, 257), (300, 40), (1001, 7), (130, 33)])
 @pytest.mark.parametrize("chained", [False, True])
 def test_gpu_vjp_partly_filled_blocks(nt, ns, chained):
-    """Blocks and waves with no source or with few sources, and short target groups."""
+    """Blocks and waves with no source or with few sources, and waves with few or no targets."""
     _check(_case(nt=nt, ns=ns, chained=chained, seed=nt + ns))
 
 
@@ -153,35 +159,38 @@ def test_gpu_2d_proj_vjp_without_targets_or_sources(nt, ns):
 
 
 @pytest.mark.gpu
-def test_gpu_vjp_long_chains():
+@pytest.mark.parametrize("ns", [640, 700])
+def test_gpu_vjp_long_chains(ns):
     """Leg chains that cross waves of 32 lanes and blocks of 128 sources."""
-    d = _case(nt=40, ns=700, chained=True, seed=3)
+    d = _case(nt=40, ns=ns, chained=True, seed=3)
     d["chain_next"][:] = 1
-    d["chain_next"][[0, 95, 96, 420, 699]] = 0
+    d["chain_next"][[0, 95, 96, 420, ns - 1]] = 0
     _check(d, tol=2e-12)
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("ns", [256, 300])
 @pytest.mark.parametrize("chained", [False, True])
-def test_gpu_vjp_target_on_a_node(chained):
+def test_gpu_vjp_target_on_a_node(chained, ns):
     """Targets at the nodes of a path. The kernels switch to other forms for such legs."""
-    d = _case(nt=64, ns=300, chained=chained, seed=21)
+    d = _case(nt=64, ns=ns, chained=chained, seed=21)
     names = ["seg_a", "seg_b", "end_a", "end_b"]
     names += ["node_a", "node_b", "chain_end_a", "chain_end_b"] if chained else []
     for i, name in enumerate(names):
-        for m, j in enumerate((5 + i, 40 + i, 130 + i, 299 - i)):
+        for m, j in enumerate((5 + i, 40 + i, 130 + i, ns - 1 - i)):
             d["targets"][4 * i + m] = d[name][j]
     _check(d)
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("ns", [256, 270])
 @pytest.mark.parametrize("chained", [False, True])
-def test_gpu_vjp_legs_without_length(chained):
+def test_gpu_vjp_legs_without_length(chained, ns):
     """A leg between coincident nodes has no velocity and no gradient.
 
     The masks switch these legs off in the CPU call. The GPU call has no masks.
     """
-    d = _case(nt=50, ns=270, chained=chained, seed=22)
+    d = _case(nt=50, ns=ns, chained=chained, seed=22)
     masks = ["src_id", "edge_a", "edge_b"] + (["edge_ka", "edge_kb"] if chained else [])
     for k in masks:
         d[k][:] = 1
@@ -209,9 +218,10 @@ def test_gpu_vjp_legs_without_length(chained):
 @pytest.mark.gpu
 @pytest.mark.parametrize("chained", [False, True])
 @pytest.mark.parametrize("scale", [1.0, 2.0**-130, 2.0**110])
-def test_gpu_vjp_without_core_and_with_extreme_scales(chained, scale):
+@pytest.mark.parametrize("ns", [200, 256])
+def test_gpu_vjp_without_core_and_with_extreme_scales(chained, scale, ns):
     """No core radius, and lengths with squares outside the range of the compact forms."""
-    d = _case(nt=48, ns=200, chained=chained, seed=23)
+    d = _case(nt=48, ns=ns, chained=chained, seed=23)
     for k in ("targets", "seg_a", "seg_b", "end_a", "end_b", "node_a", "node_b", "chain_end_a", "chain_end_b"):
         if k in d:
             d[k] = d[k] * scale
