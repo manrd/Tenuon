@@ -247,7 +247,7 @@ void test_solve_sizes(const char* name) {
     constexpr int kInner = tenuon::ops::detail::kLuInnerRows<Real>;
     std::vector<int> sizes{1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 47, 63, 64, 65, 100, 127, 129, 160,
                            193, 255, 256, 257, 272, 289, 511, 513, 640, 959, kInner - 1, kInner, kInner + 1};
-    if (kMax > kInner) {
+    if constexpr (kMax > kInner) {
         sizes.insert(sizes.end(), {kInner + 129, kMax - 1, kMax, kMax + 1});
     }
     const int rhs_counts[4] = {1, 3, 6, 40};
@@ -472,7 +472,12 @@ void test_deferred_status() {
         moved = std::move(lu);
         TENUON_TEST_CHECK(moved.is_factorized());
         TENUON_TEST_CHECK(!lu.is_factorized());
+#if TENUON_ROCM_DEVICE_COMPILATION
         (void)check_solve<Real>(lu, 17, 1, 0, Kind::Random, blocking);  // reuse the source object
+#else
+        // On CUDA, the move takes the cuSOLVER handle, and the source object gets no new one.
+        (void)check_solve<Real>(moved, 17, 1, 0, Kind::Random, blocking);
+#endif
     }
 }
 
@@ -698,27 +703,34 @@ void test_stub() {
 
 int main() {
     std::cout << "test_dense_lu (GPU backend: " << tenuon::test::gpu_label() << ")\n";
-    test_stub();
+    try {
+        test_stub();
 #if TENUON_TEST_HAS_SOLVER
-    if (tenuon::test::has_gpu()) {
+        if (tenuon::test::has_gpu()) {
 #if TENUON_ROCM_DEVICE_COMPILATION
-        test_factors<double>("float64 factors");
-        test_factors<float>("float32 factors");
+            test_factors<double>("float64 factors");
+            test_factors<float>("float32 factors");
+            // cuSOLVER gives NaN for a subnormal pivot, so this test is for the ROCm kernels only.
+            test_pivot_range<double>("float64 pivots near the range limits");
+            test_pivot_range<float>("float32 pivots near the range limits");
 #endif
-        test_solve_sizes<double>("float64 solve");
-        test_solve_sizes<float>("float32 solve");
-        test_batch<double>("float64 batches");
-        test_batch<float>("float32 batches");
-        test_pivot_range<double>("float64 pivots near the range limits");
-        test_pivot_range<float>("float32 pivots near the range limits");
-        test_singular<double>();
-        test_singular<float>();
-        test_deferred_status<double>();
-        test_deferred_status<float>();
-        test_mixed_precision();
-        test_arguments();
+            test_solve_sizes<double>("float64 solve");
+            test_solve_sizes<float>("float32 solve");
+            test_batch<double>("float64 batches");
+            test_batch<float>("float32 batches");
+            test_singular<double>();
+            test_singular<float>();
+            test_deferred_status<double>();
+            test_deferred_status<float>();
+            test_mixed_precision();
+            test_arguments();
+        }
+#endif
+    } catch (const std::exception& e) {
+        // Windows prints no text for an exception that leaves main().
+        std::cerr << "test_dense_lu: exception: " << e.what() << "\n";
+        return 1;
     }
-#endif
     std::cout << "test_dense_lu passed\n";
     return 0;
 }
