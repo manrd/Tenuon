@@ -1701,7 +1701,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    tenuon_stream = tenuon.Stream(active_backend) if active_backend in ("cuda", "rocm") else None
+    # Use a blocking stream so default-stream torch.cuda.Event brackets wait for Tenuon kernels.
+    tenuon_stream = (
+        tenuon.Stream(active_backend, blocking=True) if active_backend in ("cuda", "rocm") else None
+    )
     rounds = 1 if args.smoke else max(1, int(args.rounds))
     warmup = 1 if args.smoke else max(0, int(args.warmup))
 
