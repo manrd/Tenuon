@@ -635,10 +635,14 @@ __global__ void __launch_bounds__(128) vjp_compact_kernel([[maybe_unused]] Tiled
                 }
             }
         }
-        // Each thread adds the eight parts of one component of one target.
+        // Each thread adds the eight parts of one component of one target. The volatile
+        // statement keeps the address computation in the loop. Before the loop, it would use a
+        // vector register while the pairs need all of them.
         __syncthreads();
-        const int q = thread >> 3;
-        const int c = thread & 7;
+        int cell = thread;
+        __asm__ volatile("" : "+v"(cell));
+        const int q = cell >> 3;
+        const int c = cell & 7;
         if (q < count && c < 7) {
             Real total = sh_sum[q][0][c];
             #pragma unroll 1
