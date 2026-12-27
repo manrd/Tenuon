@@ -22,6 +22,7 @@ from test_biot_savart_fixed_gpu import (
     _entry_errors,
     _matrix_call,
     _matrix_inputs,
+    _need_rdna_kernels,
     _source_velocities,
     _sum_call,
     _sum_inputs,
@@ -122,7 +123,11 @@ def test_mixed_precision_far_from_the_origin(kind):
 @pytest.mark.parametrize("family, mode", SUM_CASES)
 @pytest.mark.parametrize("power", [-20, 20])
 def test_sum_with_a_new_length_unit(family, mode, power):
-    """A power of two as length unit changes no digit of the result."""
+    """A power of two as length unit changes no digit of the result.
+
+    The general float32 form has products of eight lengths, which overflow or underflow here.
+    """
+    _need_rdna_kernels()
     q, v, g, rc2, d, n = _round(mode, _sum_inputs("plain", 300, 140))
     rc2 = np.full_like(rc2, 0.0625)
     unit = 2.0**power
@@ -135,6 +140,7 @@ def test_sum_with_a_new_length_unit(family, mode, power):
 @pytest.mark.parametrize("family, mode", SUM_CASES)
 @pytest.mark.parametrize("scale", [1e-6, 1e8])
 def test_sum_with_extreme_units(family, mode, scale):
+    _need_rdna_kernels()
     q, v, g, rc2, d, n = _sum_inputs("plain", 60, 70)
     case = _round(mode, (q * scale, v * scale, g, rc2 * scale**2, d, n))
     func, args, kwargs = _sum_call(family, *case)

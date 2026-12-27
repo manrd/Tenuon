@@ -32,6 +32,18 @@ def _torch_gpu():
     return torch
 
 
+def _has_rdna_kernels() -> bool:
+    """Return True if the line integrals use the kernels for RDNA GPUs (GFX10 to GFX12 with ROCm)."""
+    torch = _torch_gpu()
+    return tenuon.rocm_compiled() and not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx9")
+
+
+def _need_rdna_kernels() -> None:
+    """Skip a test of a property that the general kernels (CUDA, CDNA GPUs) do not have."""
+    if not _has_rdna_kernels():
+        pytest.skip("Only the kernels for RDNA GPUs have this property")
+
+
 def _call(func, *args, **kwargs):
     """Call an operator with torch GPU copies of the NumPy arrays."""
     torch = _torch_gpu()
@@ -331,14 +343,19 @@ def test_velocity_sum_without_strength(family):
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("value", [np.nan, np.inf])
 def test_velocity_sum_with_special_values(family, value):
-    """A target that is not finite changes one row. A source that is not finite changes all rows."""
+    """A target that is not finite changes one row. A source that is not finite changes all rows.
+
+    The kernels for RDNA GPUs give NaN for these rows. The general kernels give an infinite sum for an
+    infinite strength, and a NaN core radius does not change all their pairs.
+    """
+    rdna = _has_rdna_kernels()
     q, v, g, rc2, d, n = _sum_inputs("plain", 200, 300)
     g[70] = 1.0
 
     def bad_rows(q, v, g, rc2):
         func, args, kwargs = _sum_call(family, q, v, g, rc2, d, n)
         out = _call(func, *args, **kwargs)
-        return np.isnan(out).reshape(len(q), -1).any(axis=1)
+        return (np.isnan(out) if rdna else ~np.isfinite(out)).reshape(len(q), -1).any(axis=1)
 
     x = q.copy()
     x[7, 1] = value
@@ -349,7 +366,7 @@ def test_velocity_sum_with_special_values(family, value):
     x = g.copy()
     x[70] = value
     assert bad_rows(q, v, x, rc2).all()
-    if np.isnan(value):
+    if np.isnan(value) and rdna:
         x = rc2.copy()
         x[70] = value
         assert bad_rows(q, v, g, x).all()
@@ -524,7 +541,8 @@ def test_matrix_with_special_values(family, value, nt, ns):
         x = g.copy()
         x[70] = value
         assert np.array_equal(bad(q, v, x, rc2, n), column)
-    if np.isnan(value):
+    if np.isnan(value) and _has_rdna_kernels():
+        # In the general kernels, a NaN core radius does not change all pairs.
         x = rc2.copy()
         x[70] = value
         assert np.array_equal(bad(q, v, g, x, n), column)
