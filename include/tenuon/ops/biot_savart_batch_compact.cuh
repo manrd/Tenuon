@@ -384,6 +384,14 @@ __global__ void __launch_bounds__(kLanes) batch_path_entries_compact_kernel(
             const std::size_t row = static_cast<std::size_t>(fixed::min_i(base + t * distance, nt - 1));
             x[t] = constant_row(args.targets.ptr, row);
             normal[t] = PROJECTED ? constant_row(args.normals, row) * tenuon::core::Math<float>::inv_4pi() : Vec3f::zero();
+            if constexpr (WIDE && PROJECTED) {
+#if defined(__GFX12__)
+                // Keep the target normals in vector registers so gfx1201 stays within its SGPR limit.
+                asm("" : "+v"(normal[t].x));
+                asm("" : "+v"(normal[t].y));
+                asm("" : "+v"(normal[t].z));
+#endif
+            }
         }
         // Entries of the source j in the case k.
         const auto entries = [&](const PathGeometry<TARGETS>& g, Index j, float rc2, Index k, Entry (&e)[TARGETS]) {
