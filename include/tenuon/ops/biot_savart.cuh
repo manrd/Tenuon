@@ -3339,6 +3339,7 @@ inline void build_open_polyline_column_lists_cuda(
 
 }  // namespace tenuon::ops
 
+#include "tenuon/ops/biot_savart_compact_projected.cuh"
 #include "tenuon/ops/biot_savart_fixed.cuh"
 
 namespace tenuon::ops {
@@ -3362,6 +3363,13 @@ void biot_savart_2d_proj_cuda(
             fixed::biot_savart_2d_proj_fixed_rocm(targets, sources, axis, target_core, out, stream);
             return;
         }
+    } else if (sources.size > 0 && tenuon::core::current_device_is_rdna()) {
+        if (acc_mode == AccumulateMode::Float64) {
+            compact::projected_sum_compact_rocm<1>(targets, sources, axis, target_core, out, stream);
+        } else {
+            compact::projected_sum_compact_rocm(targets, sources, axis, target_core, out, stream);
+        }
+        return;
     }
 #endif
     constexpr int kBlock = 128;
@@ -3410,7 +3418,8 @@ void biot_savart_2d_proj_cuda(
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
-inline void biot_savart_2d_proj_mixed_f64_f32_cuda(
+template <typename = void>
+void biot_savart_2d_proj_mixed_f64_f32_cuda(
     OrientedTargetView<double> targets,
     Line2DSourceView<double> sources,
     tenuon::core::Vec3<double> axis,
@@ -3421,6 +3430,12 @@ inline void biot_savart_2d_proj_mixed_f64_f32_cuda(
     if (targets.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (sources.size > 0 && tenuon::core::current_device_is_rdna()) {
+        compact::projected_sum_compact_rocm(targets, sources, axis, target_core, out, stream);
+        return;
+    }
+#endif
     constexpr int kBlock = 128;
     constexpr int kTile = 64;
     if (static_cast<std::int64_t>(targets.size) <
