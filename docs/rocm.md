@@ -46,13 +46,25 @@ HIP code compiles with `-ffp-contract=off`, the same policy as the CPU SIMD sour
 
 RDNA GPUs run a float64 instruction at 1/16 to 1/32 of the float32 rate. A 32-bit integer multiply-add with a 64-bit sum is about eight times faster than a float64 instruction. Some float64 kernels therefore use 64-bit fixed-point numbers with a common exponent for each vector. The headers `fixed_point.hpp`, `biot_savart_fixed.hpp`, `biot_savart_fixed_pair.hpp`, `biot_savart_fixed_matrix.cuh`, `laplace_fixed_math.hpp` and `laplace_polygon_fixed.hpp` give the methods and the error bounds. The results have float64 accuracy, and the tests compare them with values of a higher precision.
 
-These kernels run only on RDNA GPUs (gfx10, gfx11 and gfx12). CDNA GPUs have a fast float64 unit and use the float64 kernels. Pairs outside the range of the fixed-point forms go to the float64 reference functions. Infinite and NaN operands do this too.
+These kernels run only on RDNA GPUs (gfx10, gfx11 and gfx12). CDNA GPUs have a fast float64 unit and use the float64 kernels. Pairs outside the range of the fixed-point forms go to the float64 reference functions. An infinite or NaN operand gives NaN. In this case the other backends are different: they give an infinite sum for an infinite strength, and no term for an infinite core radius.
 
 The float64 velocity sums and matrices compute a record of each source once and use it for up to eight targets. A target next to a node or next to the line of a source needs more digits than this form has. The kernel evaluates such a pair with the form for single pairs. When most pairs need that form, for example for segments that are much longer than the distance of the targets, a kernel uses only the form for single pairs. The sum is then about two times slower, with the same accuracy.
 
 The matrices use these kernels from about 512 pairs of a target and a source for each SIMD unit. A smaller matrix uses the kernels with one thread for each entry, because their code starts faster. A large matrix adds all parts of an entry in one integer sum and rounds the entry once. With `col_index`, this sum has all sources of the column, in ascending order. The result is deterministic, but its last bits can be different from a float64 sum of the entries of the single sources.
 
-### Backend branches in shared headers
+## Float32 line integrals and 2D sums
+
+On RDNA GPUs, the float32 operators for segments, rays, polylines, closed loops and the projected 2D sum have their own kernels. Operators with float64 inputs and float32 results use the same kernels. The headers `biot_savart_compact_pair.hpp`, `biot_savart_compact_sums.cuh`, `biot_savart_compact_matrix.cuh` and `biot_savart_compact_projected.cuh` give the formulas and the error estimates.
+
+- **Pairs.** No formula loses digits by cancellation. A pair uses the general form of the CPU backend if the reciprocal of its denominator is not a normal float32 number. This occurs for a target on a source, for a value that is not finite, and for extreme length units. With `regularization="cutoff"`, a target next to the cutoff distance does this too, so all backends make the same decision.
+- **Sums.** A kernel adds 16 terms in float32 and then adds this part to a sum with an error term. With `accumulate="float64"`, each term goes to the sum with the error term. The rounding error of the sum thus does not grow with the number of sources.
+- **Float64 inputs.** The kernel divides each coordinate into two float32 numbers with at least 48 bits together. The difference of two large coordinates that are near to each other is thus accurate in float32.
+
+These kernels do not use float64 instructions for a normal pair. If float32 accuracy is sufficient, they are the fast path on RDNA GPUs. With large coordinates, give float64 inputs and `out_dtype="float32"`.
+
+Small matrices (less than about 512 pairs of a target and a source for each SIMD unit) and CDNA GPUs use the general kernels.
+
+## Backend branches in shared headers
 
 Do not put a ROCm branch into a function template that a CPU translation unit also instantiates. The program then has two different copies of one function. The linker keeps one of them, and this can be the copy without the branch. Put the branch into a function that only GPU translation units use, for example a function with the suffix `_cuda`. For `tiled_reduce()` and `tiled_assemble()`, add an overload of `launch_own_kernel()` (see `interact/concepts.hpp`).
 
@@ -64,6 +76,16 @@ Do not put a ROCm branch into a function template that a CPU translation unit al
 - `async` (default on CUDA): the allocator of the runtime (`hipMallocAsync` or `cudaMallocAsync`).
 
 With ROCm 7.2 under WSL2, one `hipMallocAsync`, `hipFreeAsync` and synchronization of the stream costs about 6 ms. So the pool is the default for ROCm. `tenuon.gpu_allocator()` and `tenuon.gpu_pool_stats()` report the allocator and the counters of the pool.
+
+### Streams that end
+
+A freed block stays in the pool when its stream ends. The next stream that uses the block first waits on the GPU for the work of the ended stream. The pool has these rules for a stream that Tenuon did not create, for example a PyTorch stream in the argument `stream=`:
+
+- Wait for the work of the stream before you destroy it. The runtime can give the handle of a destroyed stream to a new stream.
+- While the stream exists, only this stream can use the blocks that it freed. The C++ function `tenuon::core::gpu_pool_trim()` gives them back to the driver.
+- `hipStreamPerThread` is one handle, but it names a different stream in each thread. The next user of a block from this handle always waits on the GPU.
+
+The reason for these rules is a fault of the HIP runtime (measured with ROCm 7.2.1 on Linux and ROCm 7.13 on Windows). `hipEventQuery` and `hipEventSynchronize` read the stream object of the event, also after `hipStreamDestroy`. They can then stop the process or never return. `hipEventRecord` with a destroyed stream has the same fault. `hipStreamWaitEvent` on a stream that exists and `hipEventDestroy` are safe. If your code keeps events for longer than their streams, use only these two functions for them.
 
 ## First call
 
@@ -89,13 +111,19 @@ The result depends on the compiler release and on the GPU target. Run the audit 
 
 ## Streams
 
-Every operator accepts `stream=`. Without this argument, the operator uses the default stream of the calling thread, as PyTorch does. An operator with work memory gives the memory back on its stream, so it does not wait for the GPU.
+Every operator accepts `stream=` with a `tenuon.Stream`, a PyTorch stream or a CuPy stream. `DenseLU` accepts only a `tenuon.Stream`.
+
+Without this argument, an operator uses a stream that Tenuon creates for the calling thread. The runtime keeps this stream in order with its default stream, and PyTorch uses the default stream. So an operator can use the results of earlier PyTorch operations, and later PyTorch operations can use its results. A stream from `torch.cuda.Stream()` does not have this order. Wait for its work before you use or free its tensors on the default stream.
+
+An operator returns when its kernels are in the queue of the stream. It does not wait for the GPU, because it gives its work memory back on the stream. Only `DenseLU` waits: for the status of the factorization (not with `sync_info=False`), and for the stop test of the refinement with mixed precision. To measure the time of an operator, wait for the stream.
+
+For the shortest calls, give the result array in `out=`. Without it, each call makes a new tensor.
 
 ## WSL2
 
 ROCm under WSL2 uses the `librocdxg` runtime library. Set `HSA_ENABLE_DXG_DETECTION=1` for ROCm releases before 7.13. The profiler (`rocprofv3`) and the debugger agent do not run under WSL2, so hardware counters are not available there. ROCm under WSL2 supports RDNA 3 and newer GPUs only. For older GPUs, use a native Windows build.
 
-A small operator call takes 0.08 to 0.10 ms under WSL2, because the start of a kernel and the wait for its end go through the host driver. The kernel itself often needs less than 0.01 ms of this time.
+A small operator call takes 0.08 to 0.10 ms under WSL2, because the start of a kernel and the wait for its end go through the host driver. The kernel itself often needs less than 0.01 ms of this time. Each launch wakes a thread of `librocdxg`, and this thread gives the work to the driver of the host. Every GPU library has this cost: the addition of two small PyTorch tensors and the wait for its end take 0.08 ms on the same computer. On native Windows (ROCm 7.13, Radeon RX 6500 XT), the same addition takes 0.045 ms.
 
 ## Native Windows
 

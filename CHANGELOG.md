@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- AMD ROCm/HIP backend that builds with the ROCm Clang on Linux, WSL2 and native Windows. The tests ran on an RDNA 3 GPU (gfx1101) and on an RDNA 2 GPU (gfx1034). The build, the run rules and the limits are in `docs/rocm.md`.
+- Float64 kernels in fixed-point arithmetic for RDNA GPUs: sums, matrices, tensors and batches of segments, rays, polylines and closed loops, the projected 2D sum, and the potentials of planar polygons. These GPUs run a float64 instruction at 1/16 to 1/32 of the float32 rate.
+- Float32 kernels for RDNA GPUs for the same line integrals and the projected 2D sum. Their sums have an error term. The operators with `accumulate="float64"` and with float64 inputs and float32 results also use them.
+- RDNA kernels for the gradients of polylines and of the projected 2D sum, for 2D straight segments, line singularities, block elimination, column lists and large float32 matrix copies.
+- `DenseLU` and `dense_lu_batch_solve` on ROCm: blocked kernels for systems with up to 4096 rows in float32 and up to 1024 rows in float64, transposed and batched systems, and `mixed_precision=True` with a float64 refinement. Larger systems use rocSOLVER.
+- GPU memory pool with stream order. `TENUON_GPU_ALLOCATOR` selects `pool` (default on ROCm) or `async` (default on CUDA). `tenuon.gpu_allocator()` and `tenuon.gpu_pool_stats()` report the state.
+- Load of the GPU code and of the first work memory at import on ROCm. `TENUON_GPU_PRELOAD=0` switches it off.
+- Search for the DLL files of the ROCm packages on Windows, with additional folders from `TENUON_DLL_DIRS`.
+- `scripts/hip_isa_mix.py` (instruction count of a kernel by class) and `scripts/rocm_roofline.py` (kernel rates against the peak rates of the device).
+
+### Changed
+
+- The segment forms of all backends use the cross product of the segment vector and the shorter displacement. The largest error of a single entry far from a short segment falls from 6.6e-9 to 1.5e-15 in float64, and from more than 1 to 6.4e-7 in float32. The gradient operators keep the earlier form.
+- The linear 2D segment operators of all backends use a series beyond four segment lengths. Before, the relative error there was up to 4e-4 in float64 and above 1e-2 in float32.
+- `tenuon.ops.DenseLU` is a Python subclass of the extension class. It keeps its streams alive and accepts a right-hand side with one row.
+- `scripts/check_hip_spills.py` reads the resource remarks of ROCm 7. It fails for scratch memory, a dynamic stack, spilled registers, incomplete records and a log without kernels.
+- `benchmarks/bench_ventorum_gate.py --backend rocm` measures each row in a new process, with cold, warm and steady times under equal conditions for all competitors.
+
+### Fixed
+
+- The GPU forms of `biot_savart_open_polyline_vjp` and `biot_savart_2d_proj_vjp` write zero gradients when there is no target or no source (CUDA and ROCm).
+- The GPU matrices of 2D segments use 64-bit output offsets, so a matrix can have more than 2^31 entries.
+- The float64 CPU form of `biot_savart_2d_proj` gave wrong values for three of four targets in Windows builds with MSVC 19.50 (Visual Studio 2026) and `/O2`, if the call had no source groups. This compiler gives wrong code for a loop that fills an array with computed values before a vector load. The AVX2 and AVX-512 forms now use vector operations for these values.
+- The AVX2 forms of the 2D segment velocities read an element of an empty array for the last one to three segments. Optimized builds removed this read, but builds without optimization stopped there.
+- On Windows, the Python package finds the DLL files of CUDA 13 (`bin/x64`), and `bench_stream_triad` compiles with CUDA 13.
+
 ## [0.7.0] - 2026-12-20
 
 ### Added
