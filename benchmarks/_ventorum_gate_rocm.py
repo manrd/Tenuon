@@ -14,6 +14,7 @@ Each finished row is a JSON file in the folder ``<matrix>.rows``. A run with
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import math
@@ -26,7 +27,7 @@ import sys
 import textwrap
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1111,10 +1112,10 @@ print(lost / (last - first))
 """
 
 
-def other_cores(seconds: float = 0.3) -> float:
-    """Return the number of CPU cores that other programs use now.
+def core_loads(seconds: float) -> dict[int, float]:
+    """Return the load of other programs on each CPU core of this process (0 to 1).
 
-    A busy loop runs on each core, and the time that the loops lose is the time of the other
+    A busy loop runs on each core, and the time that a loop loses is the time of the other
     programs. This includes the programs outside a virtual machine. The process list and the load
     average of the virtual machine do not show them.
     """
@@ -1122,7 +1123,50 @@ def other_cores(seconds: float = 0.3) -> float:
     start = str(time.time() + 0.3)
     loops = [subprocess.Popen([sys.executable, "-I", "-S", "-c", _LOOP, str(core), start, str(seconds)],
                               stdout=subprocess.PIPE, text=True) for core in cores]
-    return sum(float(loop.communicate(timeout=60.0)[0]) for loop in loops)
+    return {core: float(loop.communicate(timeout=60.0)[0]) for core, loop in zip(cores, loops, strict=True)}
+
+
+def other_cores(seconds: float = 0.3) -> float:
+    """Return the number of CPU cores that other programs use now."""
+    return sum(core_loads(seconds).values())
+
+
+def plan_cores(gpu_lock: str | None = None) -> dict[str, Any]:
+    """Choose the CPU cores of a run.
+
+    A kernel that uses all cores waits for its slowest thread. When another program keeps one core
+    busy, a short kernel is many times slower than on a quiet machine. So the run leaves as many
+    cores free as other programs use.
+
+    Returns
+    -------
+    dict
+        ``used``: the cores of the run. ``all``: the number of cores without this limit.
+        ``load``: the measured load of other programs, in cores.
+    """
+    turns = Turns(gpu_lock, 0.0)
+    turns.hold()
+    try:
+        loads = core_loads(2.0)
+    finally:
+        turns.release()
+    load = sum(loads.values())
+    busy = max(0, math.ceil(load - QUIET_CORES)) if hasattr(os, "sched_setaffinity") else 0
+    return {"used": sorted(sorted(loads, key=loads.get)[:max(1, len(loads) - busy)]), "all": len(loads), "load": load}
+
+
+@contextlib.contextmanager
+def limited_cores(cores: list[int] | None) -> Iterator[None]:
+    """Let this process and its new child processes use only the CPU cores *cores* (None: no limit)."""
+    if cores is None or not hasattr(os, "sched_setaffinity"):
+        yield
+        return
+    before = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, cores)
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, before)
 
 
 class Turns:
@@ -1321,6 +1365,13 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
         late = (f" In this run a small kernel call needed {idle['busy_ms']:.2f} ms directly after other calls and"
                 f" {idle['pause_ms']:.2f} ms after a pause of {IDLE_S * 1e3:.0f} ms.")
     load, state = record.get("load", []), ""
+    plan, use, quiet = record.get("cores"), "", "So the machine was quiet."
+    if plan and len(plan["used"]) < plan["all"]:
+        use = (f" In this run other programs used {plan['load']:.1f} CPU cores at the start, so all processes of the run"
+               f" use {len(plan['used'])} of the {plan['all']} cores.")
+        quiet = "So the cores of the run were quiet."
+    elif plan:
+        use = f" This run uses all {plan['all']} cores."
     known = [x for x in load if x < math.inf]
     busy = len(load) - sum(x <= QUIET_CORES for x in known)
     if known:
@@ -1329,7 +1380,7 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
         state += (f" In {busy} of {len(load)} rows the load was larger or not measured. On a quiet machine the CPU"
                   " competitors of these rows can be faster.")
     elif known:
-        state += " So the machine was quiet."
+        state += " " + quiet
     return _bullets([
         "Two fresh processes measure each row. One holds the CPU competitors and the other one holds the device"
         " competitors. The cold time is the first call of a competitor in its process. The warm time is the second"
@@ -1356,8 +1407,9 @@ def method_lines(config: dict[str, Any], record: dict[str, Any]) -> list[str]:
         f"The CPU kernels of the consumer use {count['consumer']} threads ({choice}). The Tenuon CPU backend uses"
         f" {count['tenuon_cpu']} threads (its default).",
         "A kernel that uses all cores waits for its slowest thread, so one other busy program can make a short CPU"
-        " kernel many times slower. During the run the script regularly measures the load of other programs with one"
-        f" busy loop on each core. The limit for a quiet machine is {QUIET_CORES} CPU cores." + state,
+        " kernel many times slower. So a run leaves the cores free that other programs use at its start." + use +
+        " During the run the script regularly measures the load of other programs with one busy loop on each core of"
+        f" the run. The limit for a quiet machine is {QUIET_CORES} CPU cores." + state,
         "All competitors of a float32 row and the float64 reference use the same rounded input values.",
         "The time of Tenuon for a polygon operator includes the panel geometry. The PyTorch competitor gets the"
         " prepared geometry.",
@@ -1426,7 +1478,15 @@ def run(args: argparse.Namespace, gate: Any) -> int:
         "gpu_lock": args.gpu_lock, "turn_s": args.turn_s, "commit": args.commit, "prime_only": args.prime_only,
         "consumer_threads": args.consumer_threads,
     }
-    _write(folder / "config.json", {**cfg, "todo": todo})
+    start, config = bool(todo) or not (folder / "environment.json").exists(), folder / "config.json"
+    # All parts of a run use the same number of cores.
+    cores = json.loads(config.read_text(encoding="utf-8")).get("cores") if args.resume and config.exists() else None
+    if start and cores is None and not args.prime_only:
+        cores = plan_cores(args.gpu_lock)
+        if len(cores["used"]) < cores["all"]:
+            print(f"other programs use {cores['load']:.1f} CPU cores, so this run uses {len(cores['used'])} of the"
+                  f" {cores['all']} cores", flush=True)
+    _write(config, {**cfg, "cores": cores, "todo": todo})
     env = {k: v for k, v in os.environ.items() if k != "TENUON_GPU_PRELOAD"}
     # The caches of Numba and Python stay outside the snapshot, which is read-only.
     env.setdefault("NUMBA_CACHE_DIR", str(cache / "numba"))
@@ -1435,9 +1495,9 @@ def run(args: argparse.Namespace, gate: Any) -> int:
     here = Path(__file__).resolve()
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(here.parent), env.get("PYTHONPATH", "")) if p)
     code = 0
-    if todo or not (folder / "environment.json").exists():
-        code = subprocess.run([sys.executable, str(here), "--config", str(folder / "config.json")], env=env,
-                              check=False).returncode
+    if start:
+        with limited_cores(cores and cores["used"]):
+            code = subprocess.run([sys.executable, str(here), "--config", str(config)], env=env, check=False).returncode
     if args.prime_only:
         return code
     records = _collect(folder, rows)
@@ -1455,6 +1515,7 @@ def run(args: argparse.Namespace, gate: Any) -> int:
         "row_notes": [f"`{r['operator']}` n={r['size']} {r['dtype']}: {n}" for r in records for n in r["notes"]],
         "missing": len(rows) - len(records), "seconds": sum(r["seconds"] for r in records),
     }
+    base["cores"] = cores
     base["load"] = [r.get("other_cores", math.inf) for r in records]
     payload["method"] = method_lines(payload["config"], base)
     payload["coverage"] = note_lines(payload)

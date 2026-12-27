@@ -412,6 +412,50 @@ def test_the_load_of_other_programs_is_measured():
             other.kill()
 
 
+@pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="this platform cannot bind a process to a core")
+@pytest.mark.parametrize(("loads", "used"), [
+    ([0.01, 0.02, 0.03, 0.04], [0, 1, 2, 3]),
+    ([0.01, 0.97, 0.03, 0.04], [0, 2, 3]),
+    ([0.30, 0.25, 0.26, 0.24], [1, 2, 3]),
+    ([0.90, 0.10, 0.80, 0.20], [1, 3]),
+    ([0.99, 0.97, 0.98, 0.99], [1]),
+])
+def test_a_run_leaves_the_cores_of_other_programs_free(loads, used, monkeypatch):
+    monkeypatch.setattr(rocm, "core_loads", lambda _seconds: dict(enumerate(loads)))
+    plan = rocm.plan_cores()
+    assert plan == {"used": used, "all": 4, "load": pytest.approx(sum(loads))}
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="this platform cannot bind a process to a core")
+def test_all_parts_of_a_run_use_the_same_cores(tmp_path, monkeypatch):
+    before, seen = os.sched_getaffinity(0), []
+    core = min(before)
+    plans = [{"used": [core], "all": 99, "load": 98.0}, {"used": sorted(before), "all": 99, "load": 0.0}]
+    monkeypatch.setattr(rocm, "plan_cores", lambda _lock: plans.pop(0))
+    monkeypatch.setattr(rocm.subprocess, "run", lambda *_a, **_k: (
+        seen.append(os.sched_getaffinity(0)), SimpleNamespace(returncode=rocm.EXIT_PARTIAL))[1])
+    _finished_run(tmp_path / "matrix.json.rows", [_record()])
+    options = ["--backend", "rocm", "--out", str(tmp_path / "matrix.json"), "--out-md", str(tmp_path / "report.md"),
+               "--only", "=biot_savart_2d_proj", "--max-size", "64"]
+    for part in ([], ["--resume"], ["--resume"], []):
+        rocm.run(gate._parse_args(options + part), gate)
+        assert os.sched_getaffinity(0) == before
+    assert seen == [{core}, {core}, {core}, before]
+
+
+@pytest.mark.parametrize(("used", "text"), [
+    ([0, 1, 2, 3], "This run uses all 4 cores. During the run"),
+    ([0, 1, 3], "In this run other programs used 1.0 CPU cores at the start, so all processes of the run use 3 of the 4"
+                " cores. During the run"),
+])
+def test_the_report_tells_how_many_cores_the_run_uses(used, text):
+    record = {"load": [0.02], "cores": {"used": used, "all": 4, "load": 1.02}}
+    lines = " ".join(" ".join(rocm.method_lines({"rounds": 15, "warmup": 3}, record)).split())
+    assert text in lines
+    assert ("So the machine was quiet." in lines) == (len(used) == 4)
+    assert ("So the cores of the run were quiet." in lines) == (len(used) == 3)
+
+
 @pytest.mark.parametrize(("load", "text", "absent"), [
     ([0.02, 0.114], "largest load of this run was 0.11 CPU cores. So the machine was quiet.", "can be faster"),
     ([0.02, 1.02], "largest load of this run was 1.02 CPU cores. In 1 of 2 rows the load was larger", "was quiet"),
