@@ -77,7 +77,10 @@ def _rel_err(got, ref) -> float:
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 @pytest.mark.parametrize("kind", ["chain", "ladder", "random"])
-@pytest.mark.parametrize("batch,n", [(1, 1), (3, 2), (17, 13), (5, 31), (5, 32), (3, 127), (3, 128), (2, 150)])
+@pytest.mark.parametrize(
+    "batch,n",
+    [(1, 1), (3, 2), (17, 13), (5, 31), (5, 32), (4, 33), (3, 64), (3, 65), (3, 97), (3, 127), (3, 128), (2, 150)],
+)
 def test_block3_reduce_gpu_matches_cpu(dtype, kind, batch, n):
     """All outputs of the reduction and of the recovery match the CPU reference."""
     torch = _torch_gpu()
@@ -96,7 +99,7 @@ def test_block3_reduce_gpu_matches_cpu(dtype, kind, batch, n):
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-@pytest.mark.parametrize("kind,batch,n", [("chain", 40, 9), ("ladder", 4, 64), ("random", 3, 140)])
+@pytest.mark.parametrize("kind,batch,n", [("chain", 40, 9), ("random", 6, 32), ("ladder", 4, 64), ("random", 3, 140)])
 def test_block3_rhs_replay_gpu_gives_the_same_bits(dtype, kind, batch, n):
     """The replay for a new right-hand side equals a fresh reduction bit for bit."""
     torch = _torch_gpu()
