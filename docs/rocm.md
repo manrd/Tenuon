@@ -54,10 +54,11 @@ The matrices use these kernels from about 512 pairs of a target and a source for
 
 ## Float32 line integrals and 2D sums
 
-On RDNA GPUs, the float32 operators for segments, rays, polylines, closed loops and the projected 2D sum have their own kernels. Operators with float64 inputs and float32 results use the same kernels. The headers `biot_savart_compact_pair.hpp`, `biot_savart_compact_sums.cuh`, `biot_savart_compact_matrix.cuh` and `biot_savart_compact_projected.cuh` give the formulas and the error estimates.
+On RDNA GPUs, the float32 operators for segments, rays, polylines, closed loops and the projected 2D sum have their own kernels, also for batches. Operators with float64 inputs and float32 results use the same kernels. The headers `biot_savart_compact_pair.hpp`, `biot_savart_compact_sums.cuh`, `biot_savart_compact_matrix.cuh`, `biot_savart_compact_projected.cuh` and `biot_savart_batch_compact.cuh` give the formulas and the error estimates.
 
 - **Pairs.** No formula loses digits by cancellation. A pair uses the general form of the CPU backend if the reciprocal of its denominator is not a normal float32 number. This occurs for a target on a source, for a value that is not finite, and for extreme length units. With `regularization="cutoff"`, a target next to the cutoff distance does this too, so all backends make the same decision.
 - **Sums.** A kernel adds 16 terms in float32 and then adds this part to a sum with an error term. With `accumulate="float64"`, each term goes to the sum with the error term. The rounding error of the sum thus does not grow with the number of sources.
+- **Batches.** All cases of a batch have the same targets and the same sources. A kernel evaluates up to eight cases together. It computes the parts that do not depend on the case, for example the legs of a path, once for these cases.
 - **Float64 inputs.** The kernel divides each coordinate into two float32 numbers with at least 48 bits together. The difference of two large coordinates that are near to each other is thus accurate in float32.
 
 These kernels do not use float64 instructions for a normal pair. If float32 accuracy is sufficient, they are the fast path on RDNA GPUs. With large coordinates, give float64 inputs and `out_dtype="float32"`.

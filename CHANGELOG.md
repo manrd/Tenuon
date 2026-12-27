@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - AMD ROCm/HIP backend that builds with the ROCm Clang on Linux, WSL2 and native Windows. The tests ran on an RDNA 3 GPU (gfx1101) and on an RDNA 2 GPU (gfx1034). The build, the run rules and the limits are in `docs/rocm.md`.
 - Float64 kernels in fixed-point arithmetic for RDNA GPUs: sums, matrices, tensors and batches of segments, rays, polylines and closed loops, the projected 2D sum, and the potentials of planar polygons. These GPUs run a float64 instruction at 1/16 to 1/32 of the float32 rate.
-- Float32 kernels for RDNA GPUs for the same line integrals and the projected 2D sum. Their sums have an error term. The operators with `accumulate="float64"` and with float64 inputs and float32 results also use them.
+- Float32 kernels for RDNA GPUs for the same line integrals and batches and for the projected 2D sum. Their sums have an error term. The operators with `accumulate="float64"` and with float64 inputs and float32 results also use them.
 - RDNA kernels for the gradients of polylines and of the projected 2D sum, for 2D straight segments, line singularities, block elimination, column lists and large float32 matrix copies.
 - `DenseLU` and `dense_lu_batch_solve` on ROCm: blocked kernels for systems with up to 4096 rows in float32 and up to 1024 rows in float64, transposed and batched systems, and `mixed_precision=True` with a float64 refinement. Larger systems use rocSOLVER.
 - GPU memory pool with stream order. `TENUON_GPU_ALLOCATOR` selects `pool` (default on ROCm) or `async` (default on CUDA). `tenuon.gpu_allocator()` and `tenuon.gpu_pool_stats()` report the state.

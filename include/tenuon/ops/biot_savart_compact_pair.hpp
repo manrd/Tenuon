@@ -19,6 +19,9 @@
 // Ray from a node along the unit direction d. With r = x_p - x_a, n = |r|, a = d . r and
 // b = n + |a|, the velocity is k d x r with
 //   a >= 0:  k = b / (n (|d x r|^2 + r_c^2)),    a < 0:  k = n / (b (n^2 + r_c^2)).
+// Rays from the same node along several directions share the parts without d. With y = 1 / n and
+// u = 1 + |a| y, their form is
+//   a >= 0:  k = u / (|d x r|^2 + r_c^2),    a < 0:  k = 1 / (u (n^2 + r_c^2)).
 // Every sum has terms of one sign, except o + d for a target next to the middle of the segment,
 // where e is large. No form loses digits by cancellation.
 //
@@ -146,15 +149,20 @@ struct Point<double> {
     return {::fmaf(a.y, b.z, m.z * b.y), ::fmaf(a.z, b.x, m.x * b.z), ::fmaf(a.x, b.y, m.y * b.x)};
 }
 
+/// True when v is a positive normal number.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool is_positive_normal(float v) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr int kPositiveNormal = 1 << 8;
+    return __builtin_amdgcn_classf(v, kPositiveNormal);
+#else
+    return v >= std::numeric_limits<float>::min() && v <= std::numeric_limits<float>::max();
+#endif
+}
+
 /// Quotient a / b. The flag rare is true when 1 / b is not a positive normal number.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE float quotient(float a, float b, bool& rare) noexcept {
     const float y = fixed::reciprocal_estimate(b);
-#if defined(__HIP_DEVICE_COMPILE__)
-    constexpr int kPositiveNormal = 1 << 8;
-    rare = !__builtin_amdgcn_classf(y, kPositiveNormal);
-#else
-    rare = !(y >= std::numeric_limits<float>::min() && y <= std::numeric_limits<float>::max());
-#endif
+    rare = !is_positive_normal(y);
     const float q = a * y;
     return ::fmaf(::fmaf(-q, b, a), y, q);
 }
@@ -320,6 +328,38 @@ template <typename Extra>
     return add_core(c, f, cutoff.extra);
 }
 
+/// Displacement r from a node to the target, d = |r|^2, and an estimate y of 1 / |r|.
+struct NodeDistance {
+    Vec3f r;
+    float d, y;
+};
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE NodeDistance node_distance(const Vec3f& r) noexcept {
+    const float d = dot(r, r);
+    return {r, d, fixed::rsqrt_estimate(d)};
+}
+
+/// Velocity of a segment, from the distances of its two nodes.
+template <typename Real, typename Extra>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Term segment_term(
+    const NodeDistance& a, const NodeDistance& b, const SegmentRecord<Real>& s, const Extra& extra) noexcept {
+    const bool first = a.d <= b.d;
+    const Vec3f r = {first ? a.r.x : b.r.x, first ? a.r.y : b.r.y, first ? a.r.z : b.r.z};
+    const float t = dot(s.s, r);
+    const float o = first ? -t : t;
+    const float g = ::fmaf(o, s.size, first ? a.d : b.d);
+    const float e = ::fmaf(a.d * a.y, b.d * b.y, ::fabsf(g));
+    const float q = ::fmaxf(o, 0.0f);
+    Term v;
+    v.c = cross(s.s, s.m, r);
+    const float z = ::fmaf(v.c.z, v.c.z, ::fmaf(v.c.y, v.c.y, ::fmaf(v.c.x, v.c.x, q * q)));
+    const bool acute = g >= 0.0f;
+    const float whole = (first ? a.d : b.d) * s.ss;
+    finish_term<Extra>(v, s.w, (a.y + b.y) * (acute ? z : e), acute ? e : s.size2, z,
+                       add_core(s.core, s.ss, extra), acute ? whole : z, whole);
+    return v;
+}
+
 template <typename Real, typename Extra>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Term segment_term(
     const Point<Real>& p, const SegmentRecord<Real>& s, const Extra& extra) noexcept {
@@ -329,21 +369,7 @@ template <typename Real, typename Extra>
     const float db = dot(rb, rb);
     const float ya = fixed::rsqrt_estimate(da);
     const float yb = fixed::rsqrt_estimate(db);
-    const bool first = da <= db;
-    const Vec3f r = {first ? ra.x : rb.x, first ? ra.y : rb.y, first ? ra.z : rb.z};
-    const float t = dot(s.s, r);
-    const float o = first ? -t : t;
-    const float g = ::fmaf(o, s.size, first ? da : db);
-    const float e = ::fmaf(da * ya, db * yb, ::fabsf(g));
-    const float q = ::fmaxf(o, 0.0f);
-    Term v;
-    v.c = cross(s.s, s.m, r);
-    const float z = ::fmaf(v.c.z, v.c.z, ::fmaf(v.c.y, v.c.y, ::fmaf(v.c.x, v.c.x, q * q)));
-    const bool acute = g >= 0.0f;
-    const float whole = (first ? da : db) * s.ss;
-    finish_term<Extra>(v, s.w, (ya + yb) * (acute ? z : e), acute ? e : s.size2, z,
-                       add_core(s.core, s.ss, extra), acute ? whole : z, whole);
-    return v;
+    return segment_term(NodeDistance{ra, da, ya}, NodeDistance{rb, db, yb}, s, extra);
 }
 
 template <typename Real, typename Extra>
@@ -360,6 +386,35 @@ template <typename Real, typename Extra>
     const bool behind = a < 0.0f;
     const float z = behind ? d : cc;
     finish_term<Extra>(v, s.w, behind ? n : b, behind ? b : n, z, add_core(s.core, 1.0f, extra), z, d);
+    return v;
+}
+
+/// Data of a node that all rays from this node share: r, an estimate y of 1 / |r|, and
+/// |r|^2 + r_c^2.
+struct RayEnd {
+    Vec3f r;
+    float y, whole;
+};
+
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE RayEnd ray_end(const NodeDistance& node, float rc2) noexcept {
+    return {node.r, node.y, node.d + rc2};
+}
+
+/// Velocity of the ray with strength 1 from the node e along the unit direction s. For a target on
+/// the node, u is not a number and the divisor can be a normal number. The flag rare thus depends
+/// on the quotient, which is a positive normal number for all other pairs.
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Term ray_term(const RayEnd& e, const Vec3f& s, float rc2) noexcept {
+    const Vec3f& r = e.r;
+    const float a = dot(s, r);
+    const float u = ::fmaf(::fabsf(a), e.y, 1.0f);
+    Term v;
+    v.c = {::fmaf(s.y, r.z, -(s.z * r.y)), ::fmaf(s.z, r.x, -(s.x * r.z)), ::fmaf(s.x, r.y, -(s.y * r.x))};
+    const float z = ::fmaf(v.c.z, v.c.z, ::fmaf(v.c.y, v.c.y, ::fmaf(v.c.x, v.c.x, rc2)));
+    const bool behind = a < 0.0f;
+    bool extreme;
+    const float k = quotient(behind ? 1.0f : u, behind ? u * e.whole : z, extreme);
+    v.rare = !is_positive_normal(k);
+    v.f = v.rare ? 0.0f : k;
     return v;
 }
 

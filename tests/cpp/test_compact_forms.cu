@@ -77,6 +77,20 @@ struct PairForm {
     }
 };
 
+/// Form for several rays from one node. It has no source record, so the strength comes last.
+struct SharedRayForm {
+    TENUON_HD static Result run(const Case& c) {
+        const auto round = [](const Vec& x) {
+            return Vecf{static_cast<float>(x.x), static_cast<float>(x.y), static_cast<float>(x.z)};
+        };
+        const float rc2 = c.rc2 + c.extra;
+        const cp::NodeDistance node = cp::node_distance(round(c.target) - round(c.a));
+        const cp::Term v = cp::ray_term(cp::ray_end(node, rc2), round(c.b), rc2);
+        const float f = v.f * c.strength;
+        return {{v.c.x * f, v.c.y * f, v.c.z * f}, v.rare};
+    }
+};
+
 /// Float64 velocity, and its size without the cancellation in the cross product.
 struct Reference {
     Vec velocity;
@@ -193,12 +207,13 @@ void check_cases(const char* where, const Group& g, const std::vector<Case>& cas
     TENUON_TEST_CHECK(worst < 1.2e-6);
 }
 
-/// Pairs that the caller must evaluate with the general forms.
-std::vector<Case> make_rare_cases() {
+/// Pairs that the caller must evaluate with the general forms. far is a distance at which the
+/// divisor of the form is out of range.
+std::vector<Case> make_rare_cases(const std::vector<bool>& kinds, double far) {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
     std::vector<Case> cases;
-    for (const bool ray : {false, true}) {
+    for (const bool ray : kinds) {
         const Case c = {{0.3, 0.2, 0.1}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, 1.0f, 0.01f, 0.0f, ray};
         const auto add = [&](auto change) {
             Case x = c;
@@ -206,8 +221,9 @@ std::vector<Case> make_rare_cases() {
             cases.push_back(x);
         };
         add([](Case& x) { x.target = x.a; });
+        add([](Case& x) { x.target = x.a; x.rc2 = 0.0f; });
         add([](Case& x) { x.target = {0.0, 0.0, 0.5}; x.rc2 = 0.0f; });
-        add([](Case& x) { x.target = {1.0e14, 0.0, 0.0}; });
+        add([=](Case& x) { x.target = {far, 0.0, 0.0}; });
         for (const double v : {nan, inf}) {
             add([=](Case& x) { x.target.y = v; });
             add([=](Case& x) { x.a.z = v; });
@@ -294,15 +310,16 @@ std::vector<Result> evaluate_on_host(const std::vector<Case>& cases) {
     return got;
 }
 
-template <typename Real>
-void test_pairs(const char* host, [[maybe_unused]] const char* gpu) {
-    using Form = PairForm<Real>;
+/// Accuracy of a form for segments (kinds has false) and rays (kinds has true).
+template <typename Form>
+void test_pairs(const char* host, [[maybe_unused]] const char* gpu, bool float_inputs,
+                const std::vector<bool>& kinds, double far) {
     const auto all_rare = [](const std::vector<Result>& got) {
         return std::all_of(got.begin(), got.end(), [](const Result& r) { return r.rare; });
     };
     for (const Group& g : kGroups) {
-        for (const bool ray : {false, true}) {
-            const std::vector<Case> cases = make_cases(g, ray, std::is_same_v<Real, float>);
+        for (const bool ray : kinds) {
+            const std::vector<Case> cases = make_cases(g, ray, float_inputs);
             check_cases(host, g, cases, evaluate_on_host<Form>(cases));
 #if TENUON_GPU_DEVICE_COMPILATION
             if (tenuon::test::has_gpu()) {
@@ -311,7 +328,7 @@ void test_pairs(const char* host, [[maybe_unused]] const char* gpu) {
 #endif
         }
     }
-    const std::vector<Case> rare = make_rare_cases();
+    const std::vector<Case> rare = make_rare_cases(kinds, far);
     TENUON_TEST_CHECK(all_rare(evaluate_on_host<Form>(rare)));
 #if TENUON_GPU_DEVICE_COMPILATION
     if (tenuon::test::has_gpu()) {
@@ -325,8 +342,10 @@ void test_pairs(const char* host, [[maybe_unused]] const char* gpu) {
 int main() {
     test_parts_of_numbers();
     test_sum_with_errors();
-    test_pairs<float>("host, float32", "GPU, float32");
-    test_pairs<double>("host, float64 coordinates", "GPU, float64 coordinates");
+    test_pairs<PairForm<float>>("host, float32", "GPU, float32", true, {false, true}, 1.0e14);
+    test_pairs<PairForm<double>>("host, float64 coordinates", "GPU, float64 coordinates", false, {false, true},
+                                 1.0e14);
+    test_pairs<SharedRayForm>("host, shared node", "GPU, shared node", true, {true}, 1.0e20);
     std::cout << "test_compact_forms: passed\n";
     return 0;
 }

@@ -584,6 +584,7 @@ __global__ void biot_savart_2d_proj_batch_kernel(
 
 }  // namespace tenuon::ops
 
+#include "tenuon/ops/biot_savart_batch_compact.cuh"
 #include "tenuon/ops/biot_savart_batch_rocm.cuh"
 
 namespace tenuon::ops {
@@ -614,14 +615,23 @@ void biot_savart_open_polyline_eval_batch_cuda(
         throw std::invalid_argument("ray_dir must be provided when include_rays is true");
     }
 #if TENUON_ROCM_DEVICE_COMPILATION
-    if constexpr (std::is_same_v<Real, double>) {
-        if (reg == Regularization::FiniteScully && sources.size > 0 && tenuon::core::current_device_is_rdna()) {
+    if (reg == Regularization::FiniteScully && sources.size > 0 && tenuon::core::current_device_is_rdna()) {
+        if constexpr (std::is_same_v<Real, double>) {
             detail::launch_batch_path_sums<Real>(
                 {targets, nullptr, sources, ray_dir, strength, out, n_batch, 0, ray_dir_per_source, include_segments,
                  include_rays},
                 stream);
-            return;
+        } else {
+            const compact::BatchPathArguments args = {
+                targets, nullptr, sources, ray_dir, strength, out, nullptr, n_batch, 0, ray_dir_per_source,
+                include_segments, include_rays};
+            if (acc_mode == AccumulateMode::Float64) {
+                compact::batch_path_sum_compact_rocm<1>(args, stream);
+            } else {
+                compact::batch_path_sum_compact_rocm<>(args, stream);
+            }
         }
+        return;
     }
 #endif
     constexpr int kBlock = 128;
@@ -686,14 +696,19 @@ void biot_savart_open_polyline_matrix_batch_cuda(
         throw std::invalid_argument("ray_dir must be provided when include_rays is true");
     }
 #if TENUON_ROCM_DEVICE_COMPILATION
-    if constexpr (std::is_same_v<Real, double>) {
-        if (!scatter && reg == Regularization::FiniteScully && tenuon::core::current_device_is_rdna()) {
+    if (!scatter && reg == Regularization::FiniteScully && tenuon::core::current_device_is_rdna()) {
+        if constexpr (std::is_same_v<Real, double>) {
             detail::launch_batch_path_entries<Real>(
                 {{targets.targets, targets.size}, targets.normals, sources, ray_dir, nullptr, out, n_batch, 0,
                  ray_dir_per_source, include_segments, include_rays},
                 stream);
-            return;
+        } else {
+            compact::batch_path_entries_compact_rocm<>(
+                {{targets.targets, targets.size}, targets.normals, sources, ray_dir, nullptr, out, nullptr, n_batch, 0,
+                 ray_dir_per_source, include_segments, include_rays},
+                stream);
         }
+        return;
     }
 #endif
     constexpr int kBlock = 128;
@@ -784,14 +799,19 @@ void biot_savart_open_polyline_tensor_batch_cuda(
         throw std::invalid_argument("ray_dir must be provided when include_rays is true");
     }
 #if TENUON_ROCM_DEVICE_COMPILATION
-    if constexpr (std::is_same_v<Real, double>) {
-        if (reg == Regularization::FiniteScully && tenuon::core::current_device_is_rdna()) {
+    if (reg == Regularization::FiniteScully && tenuon::core::current_device_is_rdna()) {
+        if constexpr (std::is_same_v<Real, double>) {
             detail::launch_batch_path_entries<Real>(
                 {targets, nullptr, sources, ray_dir, nullptr, out, n_batch, 0, ray_dir_per_source, include_segments,
                  include_rays},
                 stream);
-            return;
+        } else {
+            compact::batch_path_entries_compact_rocm<>(
+                {targets, nullptr, sources, ray_dir, nullptr, out, nullptr, n_batch, 0, ray_dir_per_source,
+                 include_segments, include_rays},
+                stream);
         }
+        return;
     }
 #endif
     constexpr int kBlock = 128;
@@ -837,11 +857,14 @@ void biot_savart_2d_proj_batch_cuda(
         return;
     }
 #if TENUON_ROCM_DEVICE_COMPILATION
-    if constexpr (std::is_same_v<Real, double>) {
-        if (sources.size > 0 && tenuon::core::current_device_is_rdna()) {
+    if (sources.size > 0 && tenuon::core::current_device_is_rdna()) {
+        if constexpr (std::is_same_v<Real, double>) {
             detail::launch_batch_line_sums<Real>({targets, sources, strength_batch, axis_batch, out, n_batch, 0}, stream);
-            return;
+        } else {
+            compact::batch_line_sum_compact_rocm<>(
+                {targets, sources, strength_batch, axis_batch, out, nullptr, n_batch, 0}, stream);
         }
+        return;
     }
 #endif
     constexpr int kBlock = 128;
