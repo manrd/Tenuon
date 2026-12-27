@@ -176,7 +176,7 @@ struct ClosedLoopColumns {
     template <typename Function>
     __device__ static TENUON_FORCEINLINE void for_each_part(
         const Sources& s, tenuon::core::Index first, int lane, const Function& f) noexcept {
-        const bool valid = first + lane < s.size;
+        const bool valid = in_range(first + lane, s.size);
         const tenuon::core::Index j = valid ? first + lane : s.size - 1;
         const SourceScalars scalars = {to_float(s.load_weight(j)), to_float(s.load_rc2(0, j)), valid};
         #pragma unroll 1

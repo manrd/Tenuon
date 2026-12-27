@@ -208,6 +208,11 @@ __device__ TENUON_FORCEINLINE SourceScalars load_scalars(
     return {strength != nullptr ? to_float(strength[j]) : 1.0f, radius != nullptr ? r * r : to_float(rc2), valid};
 }
 
+/// True for a row number from zero to size - 1.
+TENUON_HD TENUON_FORCEINLINE constexpr bool in_range(Index i, Index size) noexcept {
+    return static_cast<U32>(i) < static_cast<U32>(size);
+}
+
 /// Independent segments.
 template <typename Real>
 struct SegmentForm : SegmentSteps<Real> {
@@ -217,7 +222,7 @@ struct SegmentForm : SegmentSteps<Real> {
     TENUON_HD static TENUON_FORCEINLINE Index count(const Sources& s) noexcept { return s.size; }
 
     __device__ static TENUON_FORCEINLINE Group load(const Sources& s, Index first, int lane) noexcept {
-        const bool valid = first + lane < s.size;
+        const bool valid = in_range(first + lane, s.size);
         const Index j = valid ? first + lane : s.size - 1;
         return {load_row(s.seg_a, j), load_row(s.seg_b, j),
                 load_scalars(s.strength, s.reg_radius, s.scalar_rc_sq, j, valid), 0};
@@ -233,7 +238,7 @@ struct RayForm : RaySteps<Real> {
     TENUON_HD static TENUON_FORCEINLINE Index count(const Sources& s) noexcept { return s.size; }
 
     __device__ static TENUON_FORCEINLINE Group load(const Sources& s, Index first, int lane) noexcept {
-        const bool valid = first + lane < s.size;
+        const bool valid = in_range(first + lane, s.size);
         const Index j = valid ? first + lane : s.size - 1;
         return {load_row(s.origin, j), to_float(load_row(s.direction, j)),
                 load_scalars(s.strength, s.reg_radius, s.scalar_rc_sq, j, valid), 0};

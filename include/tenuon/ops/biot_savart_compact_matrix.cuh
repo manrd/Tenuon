@@ -12,10 +12,14 @@
 //
 // A rare part uses the forms in biot_savart.cuh. The order of all sums is fixed, so the results are
 // repeatable.
+//
+// The memory limits the time of a large output with little arithmetic. A unit of work of such an
+// output has 64 columns, see line_stores.cuh.
 
 #include "tenuon/core/kernel_args.hpp"
 #include "tenuon/ops/biot_savart_compact_sums.cuh"
 #include "tenuon/ops/biot_savart_fixed_matrix.cuh"
+#include "tenuon/ops/line_stores.cuh"
 
 #if TENUON_ROCM_DEVICE_COMPILATION
 
@@ -50,7 +54,7 @@ struct PolylineColumns {
     __device__ static TENUON_FORCEINLINE void for_each_part(
         const Sources& s, Index first, int lane, const Function& f) noexcept {
         const Index column = first + lane;
-        const bool inside = column < s.cols;
+        const bool inside = in_range(column, s.cols);
         if constexpr (LISTS) {
             const Index c = inside ? column : 0;
             const I32 begin = s.col_ptr[c];
@@ -111,8 +115,12 @@ template <typename Real>
 struct MatrixOutput : SourceCores {
     static constexpr int kMostTargets = std::is_same_v<Real, double> ? 6 : 8;
 
+    /// Number of float32 values of an entry.
+    static constexpr int kValues = 1;
+
     using Scalar = Real;
     using Row = NormalRow;
+    using Entry = float;
 
     OrientedTargetView<Real> targets;
     tenuon::core::MatrixView<float> out;
@@ -124,23 +132,28 @@ struct MatrixOutput : SourceCores {
         return {to_float(targets.load(i).normal) * tenuon::core::Math<float>::inv_4pi()};
     }
 
-    /// Number of float32 values between two columns.
+    /// Number of float32 values between two columns, and between two rows.
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Index step() const noexcept {
         return out.layout == tenuon::core::Layout::RowMajor ? 1 : out.ld;
     }
-
-    [[nodiscard]] __device__ TENUON_FORCEINLINE float* entry(Index i, Index c) const noexcept { return &out.at(i, c); }
-
-    __device__ static TENUON_FORCEINLINE void store(float* e, const Row& r, const Vec3f& v) noexcept {
-        *e = dot(v, r.n);
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::int64_t row_step() const noexcept {
+        return out.layout == tenuon::core::Layout::RowMajor ? out.ld : 1;
     }
+
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE float* entry(Index i, Index c) const noexcept { return &out.at(i, c); }
+
+    __device__ static TENUON_FORCEINLINE Entry value(const Row& r, const Vec3f& v) noexcept { return dot(v, r.n); }
+    __device__ static TENUON_FORCEINLINE void store(float* e, const Entry& v) noexcept { *e = v; }
 };
 
 /// Entries of a tensor: the three velocity components of a column.
 template <typename Real>
 struct TensorOutput : SourceCores {
+    static constexpr int kValues = 3;
+
     using Scalar = Real;
     using Row = TensorRow;
+    using Entry = Vec3f;
 
     tenuon::core::ConstVec3AoS<Real> targets;
     float* TENUON_RESTRICT out;
@@ -150,52 +163,81 @@ struct TensorOutput : SourceCores {
     [[nodiscard]] __device__ TENUON_FORCEINLINE Vec3<Real> target(Index i) const noexcept { return targets.load(i); }
     [[nodiscard]] __device__ TENUON_FORCEINLINE Row row(Index) const noexcept { return {}; }
     [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Index step() const noexcept { return 3; }
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE std::int64_t row_step() const noexcept {
+        return 3 * static_cast<std::int64_t>(cols);
+    }
 
-    [[nodiscard]] __device__ TENUON_FORCEINLINE float* entry(Index i, Index c) const noexcept {
+    [[nodiscard]] TENUON_HD TENUON_FORCEINLINE float* entry(Index i, Index c) const noexcept {
         return out + (static_cast<std::size_t>(i) * static_cast<std::size_t>(cols) + static_cast<std::size_t>(c)) * 3U;
     }
 
-    __device__ static TENUON_FORCEINLINE void store(float* e, const Row&, const Vec3f& v) noexcept {
-        const Vec3f u = v * tenuon::core::Math<float>::inv_4pi();
-        e[0] = u.x;
-        e[1] = u.y;
-        e[2] = u.z;
+    __device__ static TENUON_FORCEINLINE Entry value(const Row&, const Vec3f& v) noexcept {
+        return v * tenuon::core::Math<float>::inv_4pi();
+    }
+    __device__ static TENUON_FORCEINLINE void store(float* e, const Entry& v) noexcept {
+        e[0] = v.x;
+        e[1] = v.y;
+        e[2] = v.z;
     }
 };
 
-/// Arguments of the kernel. A unit of work is one group of targets and one group of 32 columns. A
-/// wave takes units that are next to each other, and the group of columns runs fastest.
+/// Arguments of the kernel. A unit of work is one group of targets and one group of columns. A wave
+/// takes units that are next to each other, and the group of columns runs fastest.
 template <typename Columns, typename Output>
 struct MatrixArguments {
     Output output;
     typename Columns::Sources sources;
     I32 units;
     I32 per_wave;
+    /// Groups of columns.
+    I32 col_groups;
+    /// Distance of the rows of a group of targets, and the number of groups for each first row. A
+    /// distance of more than one is only for units of 64 columns.
+    I32 row_distance;
+    I32 row_groups;
 };
 
-/// The scalar registers have the data of the targets, so the kernel reads its arguments again at
-/// each use (reload_kernel_argument).
-template <typename Columns, typename Output, int TARGETS>
+/// Matrix or tensor entries. With WIDE, a unit of work has 64 columns. The scalar registers have the
+/// data of the targets, so the kernel reads its arguments again at each use (reload_kernel_argument).
+template <typename Columns, typename Output, int TARGETS, bool WIDE>
 __global__ void __launch_bounds__(4 * kLanes) velocity_matrix_compact_kernel(
     [[maybe_unused]] MatrixArguments<Columns, Output> by_value) {
 #if TENUON_FIXED_POINT_F64
     using tenuon::core::reload_kernel_argument;
     using Real = typename Output::Scalar;
+    using Entry = typename Output::Entry;
+    constexpr int kParts = WIDE ? 2 : 1;
     const auto& args = tenuon::core::kernel_argument_block(by_value);
     const int thread = static_cast<int>(threadIdx.x);
     const int lane = thread % kLanes;
     const int wave = first_lane(static_cast<I32>(threadIdx.x) / kLanes);
-    const I32 groups = static_cast<I32>((Columns::count(args.sources) + kLanes - 1) / kLanes);
+    const I32 groups = args.col_groups;
     I32 unit = fixed::min_i((4 * static_cast<I32>(blockIdx.x) + wave) * args.per_wave, args.units);
     const I32 last = fixed::min_i(unit + args.per_wave, args.units);
 
     #pragma unroll 1
     while (unit < last) {
-        const Index base = static_cast<Index>(unit / groups) * TARGETS;
-        I32 group = unit % groups;
+        // The first row of the unit, and the distance of its rows.
+        Index base = static_cast<Index>(unit / groups);
+        if constexpr (WIDE) {
+            base = RowOrder::first_row(base, args.row_distance, args.row_groups, TARGETS);
+        } else {
+            base *= TARGETS;
+        }
+        const auto distance = [&] { return WIDE ? reload_kernel_argument(args.row_distance) : 1; };
+        // The first column of the unit. It can be before column zero or after the last column.
+        Index first = static_cast<Index>(unit % groups) * (WIDE ? kLineColumns : kLanes);
+        if constexpr (WIDE) {
+            const Output& output = reload_kernel_argument(args.output);
+            first -= entries_after_line<Output::kValues>(output.entry(base, 0));
+            if (base >= output.size() || first >= Columns::count(reload_kernel_argument(args.sources))) {
+                ++unit;
+                continue;
+            }
+        }
         // The last group of targets can have fewer rows. It then uses the last row more than once.
         const auto row = [&](const Output& output, int t) {
-            return fixed::min_i(late_value(base) + t, output.size() - 1);
+            return fixed::min_i(late_value(base) + t * distance(), output.size() - 1);
         };
         Point<Real> q[TARGETS];
         typename Output::Core core[TARGETS];
@@ -213,67 +255,118 @@ __global__ void __launch_bounds__(4 * kLanes) velocity_matrix_compact_kernel(
 
         #pragma unroll 1
         do {
-            Vec3f sum[TARGETS];
-            TENUON_UNROLL
-            for (int t = 0; t < TARGETS; ++t) {
-                sum[t] = Vec3f::zero();
-            }
-            const auto add_part = [&]<typename Steps>(Steps, const typename Steps::Group& src) {
-                const typename Steps::Record rec = Steps::record(src);
-                bool rare[TARGETS];
-                bool any = false;
+            // With WIDE, the entries of the first 32 columns wait here for the other 32 columns.
+            Entry held[TARGETS] = {};
+            #pragma unroll 1
+            for (int part = 0; part < kParts; ++part) {
+                Vec3f sum[TARGETS];
                 TENUON_UNROLL
                 for (int t = 0; t < TARGETS; ++t) {
-                    const Point<Real> p = t == 0 ? q[t] : scalar_after(q[t], sum[t - (t > 0)].z);
-                    const Term v = Steps::term(p, rec, core[t].extra(src.id));
-                    sum[t] = {::fmaf(v.f, v.c.x, sum[t].x), ::fmaf(v.f, v.c.y, sum[t].y),
-                              ::fmaf(v.f, v.c.z, sum[t].z)};
-                    rare[t] = v.rare;
-                    any |= v.rare;
+                    sum[t] = Vec3f::zero();
                 }
-                if (any_lane(any & rec.live)) [[unlikely]] {
-                    const Output& output = reload_kernel_argument(args.output);
-                    U32 todo = 0;
+                const auto add_part = [&]<typename Steps>(Steps, const typename Steps::Group& src) {
+                    const typename Steps::Record rec = Steps::record(src);
+                    bool rare[TARGETS];
+                    bool any = false;
                     TENUON_UNROLL
                     for (int t = 0; t < TARGETS; ++t) {
-                        todo |= rare[t] ? 1U << t : 0U;
+                        const Point<Real> p = t == 0 ? q[t] : scalar_after(q[t], sum[t - (t > 0)].z);
+                        const Term v = Steps::term(p, rec, core[t].extra(src.id));
+                        sum[t] = {::fmaf(v.f, v.c.x, sum[t].x), ::fmaf(v.f, v.c.y, sum[t].y),
+                                  ::fmaf(v.f, v.c.z, sum[t].z)};
+                        rare[t] = v.rare;
+                        any |= v.rare;
                     }
-                    todo = rec.live ? todo : 0U;
-                    #pragma unroll 1
-                    while (todo != 0U) {
-                        const int t = __builtin_ctz(todo);
-                        todo &= todo - 1U;
-                        const Index i = row(output, t);
-                        const Vec3f v = Steps::single(output.target(i), src, output.extra_rc2(i, src.id));
+                    if (any_lane(any & rec.live)) [[unlikely]] {
+                        const Output& output = reload_kernel_argument(args.output);
+                        U32 todo = 0;
                         TENUON_UNROLL
-                        for (int u = 0; u < TARGETS; ++u) {
-                            sum[u].x = u == t ? sum[u].x + v.x : sum[u].x;
-                            sum[u].y = u == t ? sum[u].y + v.y : sum[u].y;
-                            sum[u].z = u == t ? sum[u].z + v.z : sum[u].z;
+                        for (int t = 0; t < TARGETS; ++t) {
+                            todo |= rare[t] ? 1U << t : 0U;
+                        }
+                        todo = rec.live ? todo : 0U;
+                        #pragma unroll 1
+                        while (todo != 0U) {
+                            const int t = __builtin_ctz(todo);
+                            todo &= todo - 1U;
+                            const Index i = row(output, t);
+                            const Vec3f v = Steps::single(output.target(i), src, output.extra_rc2(i, src.id));
+                            TENUON_UNROLL
+                            for (int u = 0; u < TARGETS; ++u) {
+                                sum[u].x = u == t ? sum[u].x + v.x : sum[u].x;
+                                sum[u].y = u == t ? sum[u].y + v.y : sum[u].y;
+                                sum[u].z = u == t ? sum[u].z + v.z : sum[u].z;
+                            }
+                        }
+                    }
+                };
+                Columns::for_each_part(args.sources, first + part * kLanes, lane, add_part);
+                Entry value[TARGETS];
+                TENUON_UNROLL
+                for (int t = 0; t < TARGETS; ++t) {
+                    value[t] = Output::value(rows[t], sum[t]);
+                }
+                if (WIDE && part == 0) {
+                    TENUON_UNROLL
+                    for (int t = 0; t < TARGETS; ++t) {
+                        held[t] = value[t];
+                    }
+                    continue;
+                }
+
+                const Output& output = reload_kernel_argument(args.output);
+                const Index cols = Columns::count(reload_kernel_argument(args.sources));
+                const Index left = output.size() - base;
+                // The launch function limits the distance of 32 columns to a 32-bit number of bytes.
+                const U32 offset = static_cast<U32>(lane) * static_cast<U32>(output.step());
+                if constexpr (WIDE) {
+                    const Index step = distance();
+                    if ((first >= 0) & (cols - first >= 2 * kLanes)) [[likely]] {
+                        // Both halves of a line, one directly after the other.
+                        TENUON_UNROLL
+                        for (int t = 0; t < TARGETS; ++t) {
+                            if (t * step < left) {
+                                float* const e = output.entry(base + t * step, first) + offset;
+                                Output::store(e, held[t]);
+                                Output::store(e + kLanes * Output::kValues, value[t]);
+                            }
+                        }
+                    } else {
+                        const Index column = first + lane;
+                        TENUON_UNROLL
+                        for (int t = 0; t < TARGETS; ++t) {
+                            if (t * step < left) {
+                                if (in_range(column, cols)) {
+                                    Output::store(output.entry(base + t * step, column), held[t]);
+                                }
+                                if (in_range(column + kLanes, cols)) {
+                                    Output::store(output.entry(base + t * step, column + kLanes), value[t]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    TENUON_UNROLL
+                    for (int t = 0; t < TARGETS; ++t) {
+                        if (first + lane < cols && t < left) {
+                            Output::store(output.entry(base + t, first) + offset, value[t]);
                         }
                     }
                 }
-            };
-            Columns::for_each_part(args.sources, static_cast<Index>(group) * kLanes, lane, add_part);
-
-            const Output& output = reload_kernel_argument(args.output);
-            const Index column = static_cast<Index>(group) * kLanes;
-            const bool inside = column + lane < Columns::count(reload_kernel_argument(args.sources));
-            const Index left = output.size() - base;
-            // The launch function limits the distance of 32 columns to a 32-bit number of bytes.
-            const U32 offset = static_cast<U32>(lane) * static_cast<U32>(output.step());
-            TENUON_UNROLL
-            for (int t = 0; t < TARGETS; ++t) {
-                if (inside && t < left) {
-                    Output::store(output.entry(base + t, column) + offset, rows[t], sum[t]);
-                }
             }
             ++unit;
-            ++group;
-        } while ((unit < last) & (group < groups));
+            first += kParts * kLanes;
+        } while ((unit < last) & (first < Columns::count(reload_kernel_argument(args.sources))));
     }
 #endif
 }
+
+/// True when the memory can limit the time of a large output: the coordinates are float32, and a
+/// column has one part or an entry has three values. In all other cases the arithmetic is the limit.
+template <typename Columns, typename Output>
+inline constexpr bool kMemoryLimit = std::is_same_v<typename Output::Scalar, float> && Output::kValues == 3;
+template <typename Form, typename Output>
+inline constexpr bool kMemoryLimit<SourceColumns<Form>, Output> = std::is_same_v<typename Output::Scalar, float>;
 
 /// True when velocity_matrix_compact_kernel is the better kernel for a matrix (see
 /// fixed::matrix_kernel_is_better()). The bytes between 32 columns must be a 32-bit number.
@@ -288,25 +381,40 @@ template <typename Columns, typename Output>
 void velocity_matrix_compact_rocm(
     const Output& output, const typename Columns::Sources& sources, const tenuon::core::Stream& stream) {
     const std::int64_t nt = output.size();
-    const std::int64_t groups = (static_cast<std::int64_t>(Columns::count(sources)) + kLanes - 1) / kLanes;
+    const std::int64_t cols = Columns::count(sources);
     const std::int64_t simds = fixed::simd_count();
-    const auto launch = [&]<int TARGETS>() {
-        // About 64 waves for each SIMD give an equal load.
-        const std::int64_t units = (nt + TARGETS - 1) / TARGETS * groups;
-        const std::int64_t per_wave = (units + 64 * simds - 1) / (64 * simds);
+    const auto launch = [&]<int TARGETS, bool WIDE>(std::int64_t distance, std::int64_t row_groups, std::int64_t col_groups) {
+        // About 64 waves for each SIMD unit give an equal load. With units of 64 columns, shorter waves
+        // are up to 10 % faster.
+        constexpr std::int64_t kWaves = WIDE ? 256 : 64;
+        const std::int64_t units = distance * row_groups * col_groups;
+        const std::int64_t per_wave = (units + kWaves * simds - 1) / (kWaves * simds);
         const std::int64_t waves = (units + per_wave - 1) / per_wave;
-        velocity_matrix_compact_kernel<Columns, Output, TARGETS>
+        velocity_matrix_compact_kernel<Columns, Output, TARGETS, WIDE>
             <<<static_cast<int>((waves + 3) / 4), 4 * kLanes, 0, stream.native_handle()>>>(
                 MatrixArguments<Columns, Output>{
-                    output, sources, static_cast<I32>(units), static_cast<I32>(per_wave)});
+                    output, sources, static_cast<I32>(units), static_cast<I32>(per_wave), static_cast<I32>(col_groups),
+                    static_cast<I32>(distance), static_cast<I32>(row_groups)});
         TENUON_GPU_CHECK(cudaGetLastError());
     };
     constexpr int kMost = Output::kMostTargets < kTargetLimit<Columns> ? Output::kMostTargets : kTargetLimit<Columns>;
-    if ((nt + kMost - 1) / kMost * groups < 4 * simds) {
-        launch.template operator()<2>();
-    } else {
-        launch.template operator()<kMost>();
+    const std::int64_t groups = (cols + kLanes - 1) / kLanes;
+    const std::int64_t rows = (nt + kMost - 1) / kMost;
+    if (rows * groups < 4 * simds) {
+        launch.template operator()<2, false>(1, (nt + 1) / 2, groups);
+        return;
     }
+    // One half of a line needs 32 columns.
+    static_assert(kLineColumns == 2 * kLanes);
+    if constexpr (kMemoryLimit<Columns, Output>) {
+        if (output.step() == Output::kValues && memory_is_limit(nt * cols * Output::kValues)) {
+            const RowOrder order = row_order(output.row_step(), nt, kMost);
+            launch.template operator()<kMost, true>(
+                order.distance, order.groups, (cols + 2 * (kLineColumns - 1)) / kLineColumns);
+            return;
+        }
+    }
+    launch.template operator()<kMost, false>(1, rows, groups);
 }
 
 /// True when the float32 kernels support the open polylines on the current device.

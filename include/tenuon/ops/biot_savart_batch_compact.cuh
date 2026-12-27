@@ -11,7 +11,9 @@
 //
 //   - Sums: a lane has one target, and the lanes of a wave use the same source. The four waves of a
 //     block have the same targets, and each wave takes every fourth source.
-//   - Matrices and tensors: a lane has one source, and the lanes of a wave use the same targets.
+//   - Matrices and tensors: a lane has one source, and the lanes of a wave use the same targets. For
+//     a large output, a lane has two sources and stores both results directly one after the other
+//     (see line_stores.cuh).
 //   - Projected 2D sums: with the displacement r from a source to a target and m = n x axis, the
 //     term of a pair is g (q . m), where q = r / (|r|^2 + rc2) is the same in all cases.
 //
@@ -29,6 +31,7 @@
 #include "tenuon/ops/biot_savart_batch_rocm.cuh"
 #include "tenuon/ops/biot_savart_compact_projected.cuh"
 #include "tenuon/ops/biot_savart_compact_sums.cuh"
+#include "tenuon/ops/line_stores.cuh"
 #include "tenuon/ops/partial_sums.cuh"
 
 #if TENUON_ROCM_DEVICE_COMPILATION
@@ -89,11 +92,14 @@ struct BatchPathArguments {
     /// Partial sums, or a null pointer when a block writes complete sums.
     ErrorSum* parts;
     Index n_batch;
-    /// Rows of four sources of a block (sums), or targets of a block (entries).
+    /// Rows of four sources of a block (sums), or groups of targets of a block (entries).
     Index slice;
     bool ray_dir_per_source;
     bool segments;
     bool rays;
+    /// Order of the targets for the entries of a large output (see RowOrder).
+    Index row_distance = 1;
+    Index row_groups = 1;
 };
 
 /// Strengths and ray directions of the source j in the cases of a wave. A case after the last one
@@ -325,40 +331,62 @@ __global__ void __launch_bounds__(kBatchWaves * kLanes) batch_path_sum_compact_k
 }
 
 /// Matrix or tensor entries for all cases. A wave has 32 sources, a slice of the targets and up to
-/// eight cases, and it evaluates TARGETS targets together. PROJECTED: one entry is the product of
-/// the velocity and the normal.
-template <bool PROJECTED, int TARGETS>
+/// eight cases, and it evaluates TARGETS targets together. With WIDE, a wave has 64 sources (see
+/// line_stores.cuh). PROJECTED: one entry is the product of the velocity and the normal.
+template <bool PROJECTED, int TARGETS, bool WIDE>
 __global__ void __launch_bounds__(kLanes) batch_path_entries_compact_kernel(
     [[maybe_unused]] BatchPathArguments by_value) {
 #if TENUON_FIXED_POINT_F64
     const BatchPathArguments& args = tenuon::core::kernel_argument_block(by_value);
     constexpr int kValues = PROJECTED ? 1 : 3;
+    constexpr int kParts = WIDE ? 2 : 1;
+    using Entry = std::conditional_t<PROJECTED, float, Vec3f>;
     const int lane = static_cast<int>(threadIdx.x);
     const Index nt = args.targets.size;
     const Index ns = args.sources.size;
-    const Index column = static_cast<Index>(blockIdx.x) * kLanes;
-    const bool inside = column + lane < ns;
-    const Index j = inside ? column + lane : ns - 1;
-    const Index begin = static_cast<Index>(blockIdx.y) * args.slice;
-    const Index end = fixed::min_i(begin + args.slice, nt);
     const Index k0 = static_cast<Index>(blockIdx.z) * kBatchCases;
     const int cases = fixed::min_i(args.n_batch - k0, kBatchCases);
-    const float rc2 = detail::load_source_rc2(args.sources.rc2_src, args.sources.scalar_rc2, j);
+    const Index distance = WIDE ? args.row_distance : 1;
+    // First entry of a row of the case k, or of a row of the first case.
+    const auto entry = [&](Index k, Index i) {
+        return args.out + (static_cast<std::size_t>(k) * static_cast<std::size_t>(nt) + static_cast<std::size_t>(i)) *
+                              static_cast<std::size_t>(ns) * kValues;
+    };
+    const auto store = [](float* e, const Entry& v) {
+        if constexpr (PROJECTED) {
+            *e = v;
+        } else {
+            e[0] = v.x;
+            e[1] = v.y;
+            e[2] = v.z;
+        }
+    };
+    Index group = static_cast<Index>(blockIdx.y) * args.slice;
+    const Index last_group =
+        fixed::min_i(group + args.slice, WIDE ? distance * args.row_groups : (nt + TARGETS - 1) / TARGETS);
     #pragma unroll 1
-    for (Index i = begin; i < end; i += TARGETS) {
+    for (; group < last_group; ++group) {
+        // The first target of the group, and the first source of the wave. With WIDE, the first
+        // source can be before source zero or after the last source.
+        const Index base = WIDE ? RowOrder::first_row(group, distance, args.row_groups, TARGETS) : group * TARGETS;
+        Index first = static_cast<Index>(blockIdx.x) * (WIDE ? kLineColumns : kLanes);
+        if constexpr (WIDE) {
+            first -= entries_after_line<kValues>(entry(0, base));
+            if (base >= nt || first >= ns) {
+                continue;
+            }
+        }
         // The last group can have fewer targets. It then uses the last target more than once.
         Vec3f x[TARGETS];
         Vec3f normal[TARGETS];
         TENUON_UNROLL
         for (int t = 0; t < TARGETS; ++t) {
-            const std::size_t row = static_cast<std::size_t>(fixed::min_i(i + t, end - 1));
+            const std::size_t row = static_cast<std::size_t>(fixed::min_i(base + t * distance, nt - 1));
             x[t] = constant_row(args.targets.ptr, row);
             normal[t] = PROJECTED ? constant_row(args.normals, row) * tenuon::core::Math<float>::inv_4pi() : Vec3f::zero();
         }
-        const PathGeometry<TARGETS> g = path_geometry(x, args, j, rc2);
-        #pragma unroll 1
-        for (int c = 0; c < cases; ++c) {
-            const Index k = k0 + c;
+        // Entries of the source j in the case k.
+        const auto entries = [&](const PathGeometry<TARGETS>& g, Index j, float rc2, Index k, Entry (&e)[TARGETS]) {
             Vec3f d = Vec3f::zero();
             if (args.rays) {
                 d = args.ray_dir_per_source
@@ -384,20 +412,69 @@ __global__ void __launch_bounds__(kLanes) batch_path_entries_compact_kernel(
                     v[t] -= rare_ray(x[t], g.first[t], d, args.sources, j, false, rc2);
                 }
             }
-            float* const first =
-                args.out + ((static_cast<std::size_t>(k) * static_cast<std::size_t>(nt) + static_cast<std::size_t>(i)) *
-                                static_cast<std::size_t>(ns) + static_cast<std::size_t>(column)) * kValues;
             TENUON_UNROLL
             for (int t = 0; t < TARGETS; ++t) {
-                if (inside && i + t < end) {
-                    float* const e = first + static_cast<std::size_t>(t) * static_cast<std::size_t>(ns) * kValues + lane * kValues;
-                    if constexpr (PROJECTED) {
-                        *e = dot(v[t], normal[t]);
-                    } else {
-                        const Vec3f u = v[t] * tenuon::core::Math<float>::inv_4pi();
-                        e[0] = u.x;
-                        e[1] = u.y;
-                        e[2] = u.z;
+                if constexpr (PROJECTED) {
+                    e[t] = dot(v[t], normal[t]);
+                } else {
+                    e[t] = v[t] * tenuon::core::Math<float>::inv_4pi();
+                }
+            }
+        };
+        // With WIDE, the geometry of the first 32 sources waits here for the other 32 sources.
+        PathGeometry<TARGETS> held = {};
+        Index held_source = 0;
+        float held_rc2 = 0.0f;
+        #pragma unroll 1
+        for (int part = 0; part < kParts; ++part) {
+            const Index column = first + part * kLanes + lane;
+            const bool inside = in_range(column, ns);
+            const Index j = inside ? column : ns - 1;
+            const float rc2 = detail::load_source_rc2(args.sources.rc2_src, args.sources.scalar_rc2, j);
+            const PathGeometry<TARGETS> g = path_geometry(x, args, j, rc2);
+            if (WIDE && part == 0) {
+                held = g;
+                held_source = j;
+                held_rc2 = rc2;
+                continue;
+            }
+            #pragma unroll 1
+            for (int c = 0; c < cases; ++c) {
+                const Index k = k0 + c;
+                Entry value[TARGETS];
+                if constexpr (WIDE) {
+                    Entry left[TARGETS];
+                    entries(held, held_source, held_rc2, k, left);
+                    entries(g, j, rc2, k, value);
+                    const bool all = (first >= 0) & (ns - first >= kLineColumns);
+                    TENUON_UNROLL
+                    for (int t = 0; t < TARGETS; ++t) {
+                        const Index i = base + t * distance;
+                        if (i < nt) {
+                            float* const e = entry(k, i) + static_cast<std::ptrdiff_t>(first) * kValues + lane * kValues;
+                            if (all) [[likely]] {
+                                // Both halves of a line, one directly after the other.
+                                store(e, left[t]);
+                                store(e + kLanes * kValues, value[t]);
+                            } else {
+                                if (in_range(first + lane, ns)) {
+                                    store(e, left[t]);
+                                }
+                                if (inside) {
+                                    store(e + kLanes * kValues, value[t]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    entries(g, j, rc2, k, value);
+                    float* const e = entry(k, base) + static_cast<std::size_t>(first) * kValues;
+                    TENUON_UNROLL
+                    for (int t = 0; t < TARGETS; ++t) {
+                        if (inside && base + t < nt) {
+                            store(e + static_cast<std::size_t>(t) * static_cast<std::size_t>(ns) * kValues + lane * kValues,
+                                  value[t]);
+                        }
                     }
                 }
             }
@@ -604,21 +681,41 @@ void batch_line_sum_compact_rocm(const BatchLineArguments& args, const tenuon::c
     });
 }
 
-/// Launch of batch_path_entries_compact_kernel, with about 24 waves for each SIMD unit.
+/// Launch of batch_path_entries_compact_kernel, with about 24 waves for each SIMD unit, or with 64
+/// waves for a large output.
 template <int TARGETS = 4>
 void batch_path_entries_compact_rocm(BatchPathArguments args, const tenuon::core::Stream& stream) {
     using detail::blocks_for;
-    const unsigned int columns = blocks_for(args.sources.size, kLanes);
+    const std::int64_t nt = args.targets.size;
+    const std::int64_t row = static_cast<std::int64_t>(args.sources.size) * (args.normals != nullptr ? 1 : 3);
+    const RowOrder order = row_order(row, nt, TARGETS);
+    // All cases have the same position of the lines when a case has complete lines.
+    const bool wide = memory_is_limit(row * nt * args.n_batch) && (args.n_batch == 1 || nt * row % kLineColumns == 0) &&
+                      order.distance * order.groups < (std::int64_t{1} << 31) / TARGETS;
+    const std::int64_t row_groups = wide ? order.distance * order.groups : (nt + TARGETS - 1) / TARGETS;
+    const unsigned int columns = wide ? blocks_for(args.sources.size + std::int64_t{kLineColumns - 1}, kLineColumns)
+                                      : blocks_for(args.sources.size, kLanes);
     const unsigned int groups = blocks_for(args.n_batch, kBatchCases);
     const std::int64_t tiles = static_cast<std::int64_t>(columns) * groups;
-    const std::int64_t slices = std::clamp<std::int64_t>((24 * fixed::simd_count() + tiles - 1) / tiles, 1, 65535);
-    const std::int64_t rows = (args.targets.size + slices - 1) / slices;
-    args.slice = static_cast<Index>((rows + TARGETS - 1) / TARGETS * TARGETS);
-    const dim3 grid(columns, blocks_for(args.targets.size, args.slice), groups);
-    if (args.normals != nullptr) {
-        batch_path_entries_compact_kernel<true, TARGETS><<<grid, kLanes, 0, stream.native_handle()>>>(args);
+    // Fewer waves with 64 sources than with 32 sources are in a SIMD unit at the same time, so an equal
+    // load needs shorter waves.
+    const std::int64_t waves = wide ? 64 : 24;
+    const std::int64_t slices = std::clamp<std::int64_t>((waves * fixed::simd_count() + tiles - 1) / tiles, 1, 65535);
+    args.slice = static_cast<Index>((row_groups + slices - 1) / slices);
+    args.row_distance = static_cast<Index>(order.distance);
+    args.row_groups = static_cast<Index>(order.groups);
+    const dim3 grid(columns, blocks_for(row_groups, args.slice), groups);
+    const auto launch = [&]<bool WIDE>() {
+        if (args.normals != nullptr) {
+            batch_path_entries_compact_kernel<true, TARGETS, WIDE><<<grid, kLanes, 0, stream.native_handle()>>>(args);
+        } else {
+            batch_path_entries_compact_kernel<false, TARGETS, WIDE><<<grid, kLanes, 0, stream.native_handle()>>>(args);
+        }
+    };
+    if (wide) {
+        launch.template operator()<true>();
     } else {
-        batch_path_entries_compact_kernel<false, TARGETS><<<grid, kLanes, 0, stream.native_handle()>>>(args);
+        launch.template operator()<false>();
     }
     TENUON_GPU_CHECK(cudaGetLastError());
 }
