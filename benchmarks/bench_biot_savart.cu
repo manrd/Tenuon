@@ -87,15 +87,20 @@ int main() {
     bench_config<double, 128, 1>(4096, 4096, 3, tenuon::core::Backend::Cpu, "CPU FP64");
     bench_config<float, 128, 1>(4096, 4096, 3, tenuon::core::Backend::Cpu, "CPU FP32");
 
-    if (tenuon::core::has_cuda_backend()) {
+    // The GPU backend of this build (CUDA or ROCm), when it detects a device.
+    const tenuon::core::Backend gpu = tenuon::core::resolve_backend(tenuon::core::Backend::Auto);
+    if (tenuon::core::is_gpu_backend(gpu)) {
         constexpr tenuon::core::Index kGpuN = 65536;
-        bench_config<float, 128, 1>(kGpuN, kGpuN, 5, tenuon::core::Backend::Cuda, "CUDA FP32");
-        bench_config<float, 128, 2>(kGpuN, kGpuN, 5, tenuon::core::Backend::Cuda, "CUDA FP32");
-        bench_config<float, 128, 4>(kGpuN, kGpuN, 5, tenuon::core::Backend::Cuda, "CUDA FP32");
-        bench_config<float, 256, 1>(kGpuN, kGpuN, 5, tenuon::core::Backend::Cuda, "CUDA FP32");
-        bench_config<float, 256, 2>(kGpuN, kGpuN, 5, tenuon::core::Backend::Cuda, "CUDA FP32");
-        bench_config<double, 128, 1>(kGpuN, kGpuN, 3, tenuon::core::Backend::Cuda, "CUDA FP64");
-        bench_config<double, 256, 1>(kGpuN, kGpuN, 3, tenuon::core::Backend::Cuda, "CUDA FP64");
+        const bool rocm = gpu == tenuon::core::Backend::Rocm;
+        const char* const fp32 = rocm ? "ROCm FP32" : "CUDA FP32";
+        const char* const fp64 = rocm ? "ROCm FP64" : "CUDA FP64";
+        bench_config<float, 128, 1>(kGpuN, kGpuN, 5, gpu, fp32);
+        bench_config<float, 128, 2>(kGpuN, kGpuN, 5, gpu, fp32);
+        bench_config<float, 128, 4>(kGpuN, kGpuN, 5, gpu, fp32);
+        bench_config<float, 256, 1>(kGpuN, kGpuN, 5, gpu, fp32);
+        bench_config<float, 256, 2>(kGpuN, kGpuN, 5, gpu, fp32);
+        bench_config<double, 128, 1>(kGpuN, kGpuN, 3, gpu, fp64);
+        bench_config<double, 256, 1>(kGpuN, kGpuN, 3, gpu, fp64);
     }
     return 0;
 }
