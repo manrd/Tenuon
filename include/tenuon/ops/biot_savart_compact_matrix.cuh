@@ -91,6 +91,10 @@ private:
     }
 };
 
+/// Column lists and float64 coordinates together also need more scalar registers.
+template <>
+inline constexpr int kTargetLimit<PolylineColumns<double, true>> = 6;
+
 /// Factor of the entries of a matrix row: the normal of the target times 1 / (4 pi).
 struct NormalRow {
     Vec3f n;
