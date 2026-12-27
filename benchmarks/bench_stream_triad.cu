@@ -20,14 +20,23 @@ void print_gpu_properties() {
     TENUON_CUDA_CHECK(cudaGetDevice(&device));
     cudaDeviceProp prop{};
     TENUON_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+    // CUDA 13 has the clock rates only as device attributes, not in the property structure.
 #if TENUON_ROCM_ENABLED
     const std::string arch = prop.gcnArchName;
+    constexpr auto kClockRate = hipDeviceAttributeClockRate;
+    constexpr auto kMemoryClockRate = hipDeviceAttributeMemoryClockRate;
 #else
     const std::string arch = "sm_" + std::to_string(prop.major) + std::to_string(prop.minor);
+    constexpr auto kClockRate = cudaDevAttrClockRate;
+    constexpr auto kMemoryClockRate = cudaDevAttrMemoryClockRate;
 #endif
+    int clock_khz = 0;
+    int memory_clock_khz = 0;
+    TENUON_CUDA_CHECK(cudaDeviceGetAttribute(&clock_khz, kClockRate, device));
+    TENUON_CUDA_CHECK(cudaDeviceGetAttribute(&memory_clock_khz, kMemoryClockRate, device));
     std::cout << "[GPU properties] name=\"" << prop.name << "\" arch=" << arch
-              << " compute_units=" << prop.multiProcessorCount << " clock_khz=" << prop.clockRate
-              << " memory_clock_khz=" << prop.memoryClockRate
+              << " compute_units=" << prop.multiProcessorCount << " clock_khz=" << clock_khz
+              << " memory_clock_khz=" << memory_clock_khz
               << " memory_bus_bits=" << prop.memoryBusWidth << " wave_size=" << prop.warpSize
               << " l2_bytes=" << prop.l2CacheSize << " total_memory_bytes=" << prop.totalGlobalMem
               << "\n";
