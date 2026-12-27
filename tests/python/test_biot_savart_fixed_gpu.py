@@ -217,7 +217,10 @@ def _sum_call(family, q, v, g, rc2, d, n):
 
 
 def _segment_terms(q, a, b, rc2):
-    """Extended-precision velocities of segments at one target, without the factor 1 / (4 pi)."""
+    """Extended-precision velocities of segments at one target, without the factor 1 / (4 pi).
+
+    The second result is a limit for the velocity without the cancellation in the cross product.
+    """
     r1, r2, r0 = q - a, q - b, b - a
     d1, d2, dt = ((x * y).sum(axis=1) for x, y in ((r1, r1), (r2, r2), (r1, r2)))
     c = np.cross(r0, np.where((d1 < d2)[:, None], r1, r2))
@@ -228,7 +231,9 @@ def _segment_terms(q, a, b, rc2):
     den = cc + rc2 * (r0 * r0).sum(axis=1)
     k = np.where(dt >= 0, cc / den / (p * (p + dt)), (p - dt) / (p * den))
     k = np.where(before | after, end / (end + rc2) / (p * (p + dt)), k) * (np.sqrt(d1) + np.sqrt(d2))
-    return np.where((cc > 0)[:, None], k[:, None] * c, 0)
+    k = np.where(cc > 0, k, 0)
+    c[cc == 0] = 0
+    return k[:, None] * c, k * np.sqrt((r0 * r0).sum(axis=1) * np.minimum(d1, d2))
 
 
 def _ray_terms(q, o, d, rc2):
@@ -237,24 +242,37 @@ def _ray_terms(q, o, d, rc2):
     cc, dd, a = (c * c).sum(axis=1), (r * r).sum(axis=1), (d * r).sum(axis=1)
     n = np.sqrt(dd)
     k = np.where(a < 0, dd / (n * (n + np.abs(a)) * (dd + rc2)), (n + a) / (n * (cc + rc2)))
-    return np.where((cc > 0)[:, None], k[:, None] * c, 0)
+    k = np.where(cc > 0, k, 0)
+    c[cc == 0] = 0
+    return k[:, None] * c, k * n
+
+
+def _source_velocities(family, x, v, g, rc2, d):
+    """Extended-precision velocity of each source at the target x.
+
+    The other results are the sums of the magnitudes and of the limits of its parts.
+    """
+    x, v, g, rc2, d = (np.asarray(a).astype(LD) for a in (x, v, g, rc2, d))
+    legs = {"segments": [(0, 1)], "loop": [(0, 1), (1, 2), (2, 3), (3, 0)], "polyline": [(0, 1), (1, 2), (2, 3)]}
+    rays = {"rays": [(0, 1)], "polyline": [(0, -1), (3, 1)]}
+    kind = family if family in ("segments", "rays") else family.split("_")[0].rstrip("s")
+    out, size, limit = np.zeros((len(v), 3), LD), np.zeros(len(v), LD), np.zeros(len(v), LD)
+    g = g / (4 * LD(np.pi))
+    with np.errstate(all="ignore"):
+        parts = [(*_segment_terms(x, v[:, a], v[:, b], rc2), 1) for a, b in legs.get(kind, [])]
+        parts += [(*_ray_terms(x, v[:, a], d, rc2), sign) for a, sign in rays.get(kind, [])]
+        for velocity, bound, sign in parts:
+            part = velocity * (g * sign)[:, None]
+            out += part
+            size += np.sqrt((part * part).sum(axis=1))
+            limit += bound * np.abs(g)
+    return out, size, limit
 
 
 def _sum_reference(family, q, v, g, rc2, d, n):
     """Extended-precision sums and the sums of the term magnitudes."""
-    q, v, g, rc2, d = (np.asarray(x).astype(LD) for x in (q, v, g, rc2, d))
-    out, size = np.zeros((len(q), 3), LD), np.zeros(len(q), LD)
-    legs = {"segments": [(0, 1)], "loops": [(0, 1), (1, 2), (2, 3), (3, 0)], "polylines": [(0, 1), (1, 2), (2, 3)]}
-    legs["loop_normals"] = legs["loops"]
-    rays = {"rays": [(0, 1)], "polylines": [(0, -1), (3, 1)]}
-    with np.errstate(all="ignore"):
-        for i, x in enumerate(q):
-            parts = [_segment_terms(x, v[:, a], v[:, b], rc2) for a, b in legs.get(family, [])]
-            parts += [_ray_terms(x, v[:, a], d, rc2) * sign for a, sign in rays.get(family, [])]
-            for part in parts:
-                part = part * g[:, None] / (4 * LD(np.pi))
-                out[i] += part.sum(axis=0)
-                size[i] += np.sqrt((part * part).sum(axis=1)).sum()
+    terms = [_source_velocities(family, x, v, g, rc2, d) for x in q]
+    out, size = np.array([t[0].sum(axis=0) for t in terms]), np.array([t[1].sum() for t in terms])
     if family == "loop_normals":
         return (out * n.astype(LD)).sum(axis=1), size
     return out, size
@@ -396,3 +414,165 @@ def test_loop_sum_arguments():
     cpu = ops.biot_savart_closed_loop_eval(q, v, **kwargs)
     got = _call(ops.biot_savart_closed_loop_eval, q, v, **kwargs)
     assert np.max(np.abs(got - cpu)) < 1e-12 * np.max(np.abs(cpu))
+
+
+# ---------------------------------------------------------------------------
+# Influence matrices and tensors
+# ---------------------------------------------------------------------------
+
+# Small matrices use kernels with one thread for each entry. The larger ones have both numbers of
+# targets per wave, partly filled waves, waves with more than one unit of work, and waves with
+# more than one group of targets.
+MATRIX_SIZES = [
+    (1, 1), (5, 33), (70, 130), (257, 257), (1001, 97), (130, 900), (4001, 530), (60001, 33), (1, 60001),
+]
+MATRIX_FAMILIES = ["segments", "rays", "loops", "loop_tensor", "polylines", "polyline_tensor"]
+
+
+def _matrix_call(family, q, v, g, rc2, d, n):
+    """Operator, positional arguments and keyword arguments. Only polylines have a strength."""
+    first, second = v[:, 0].copy(), v[:, 1].copy()
+    if family == "segments":
+        return ops.biot_savart_segment_matrix, (q, n, first, second, np.sqrt(rc2)), {}
+    if family == "rays":
+        return ops.biot_savart_ray_matrix, (q, n, first, d, np.sqrt(rc2)), {}
+    if family == "loops":
+        return ops.biot_savart_closed_loop_matrix, (q, n, v), {"rc2": rc2}
+    if family == "loop_tensor":
+        return ops.biot_savart_closed_loop_tensor, (q, v), {"rc2": rc2}
+    kwargs = {"ray_dir": d, "scale": g, "rc2": rc2}
+    if family == "polylines":
+        return ops.biot_savart_open_polyline_matrix, (q, n, v), kwargs
+    return ops.biot_savart_open_polyline_tensor, (q, v), kwargs
+
+
+def _matrix_inputs(family, kind, nt, ns, seed=5):
+    q, v, g, rc2, d, n = _sum_inputs(kind, nt, ns, seed)
+    return q, v, g if family.startswith("polyline") else np.ones(ns), rc2, d, n
+
+
+def _entry_errors(family, row, x, v, g, rc2, d, n):
+    """Errors of the entries of one row, relative to the sums of the limits of the parts."""
+    ref, _, limit = _source_velocities(family, x, v, g, rc2, d)
+    if not family.endswith("tensor"):
+        ref = (ref * n.astype(LD)).sum(axis=1)
+    err = np.abs(row - ref).reshape(len(v), -1).max(axis=1)
+    return err / np.where(limit > 0, limit, 1)
+
+
+@pytest.mark.parametrize("kind", GEOMETRIES)
+@pytest.mark.parametrize("family", MATRIX_FAMILIES)
+def test_matrix_accuracy(family, kind):
+    for nt, ns in MATRIX_SIZES if kind == "plain" else MATRIX_SIZES[:6]:
+        case = _matrix_inputs(family, kind, nt, ns)
+        func, args, kwargs = _matrix_call(family, *case)
+        out = _call(func, *args, **kwargs)
+        assert np.array_equal(out, _call(func, *args, **kwargs))
+        q, v, g, rc2, d, n = case
+        for i in np.unique(np.linspace(0, nt - 1, 16).astype(int)):
+            err = _entry_errors(family, out[i], q[i], v, g, rc2, d, n[i])
+            assert err.max() < SUM_LIMIT, (nt, ns, i, int(err.argmax()), float(err.max()))
+
+
+@pytest.mark.parametrize("family", ["segments", "rays", "loops", "polylines"])
+def test_matrix_layouts(family):
+    """The layout of the output does not change an entry. The operator writes no other data."""
+    torch = _torch_gpu()
+    for nt, ns in [(37, 45), (257, 257), (1001, 197)]:
+        func, args, kwargs = _matrix_call(family, *_matrix_inputs(family, "near", nt, ns))
+        out = _call(func, *args, **kwargs)
+        assert np.array_equal(out, _call(func, *args, **kwargs, layout="col_major"))
+        for transposed in (False, True):
+            space = torch.full((nt * ns + 64,), 7.0, dtype=torch.float64, device="cuda")
+            part = space[32:-32].view(ns, nt).T if transposed else space[32:-32].view(nt, ns)
+            _call(func, *args, **kwargs, out=part)
+            assert np.array_equal(part.cpu().numpy(), out)
+            part[:] = 7.0
+            assert bool((space == 7.0).all())
+
+
+@pytest.mark.parametrize("family", MATRIX_FAMILIES)
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+@pytest.mark.parametrize("nt, ns", [(60, 90), (200, 700)])
+def test_matrix_with_special_values(family, value, nt, ns):
+    """An operand that is not finite changes only its row or its column."""
+    q, v, g, rc2, d, n = _matrix_inputs(family, "plain", nt, ns)
+    g[70] = 1.0
+
+    def bad(q, v, g, rc2, n):
+        func, args, kwargs = _matrix_call(family, q, v, g, rc2, d, n)
+        out = _call(func, *args, **kwargs)
+        assert not np.isinf(out).any() or value == np.inf
+        return ~np.isfinite(out).reshape(len(q), len(v), -1).all(axis=2)
+
+    row, column = np.zeros((nt, ns), bool), np.zeros((nt, ns), bool)
+    row[7], column[:, 70] = True, True
+    x = q.copy()
+    x[7, 1] = value
+    assert np.array_equal(bad(x, v, g, rc2, n), row)
+    x = v.copy()
+    x[70, 0, 2] = value
+    assert np.array_equal(bad(q, x, g, rc2, n), column)
+    if not family.endswith("tensor"):
+        x = n.copy()
+        x[7, 0] = value
+        assert np.array_equal(bad(q, v, g, rc2, x), row)
+    if family.startswith("polyline"):
+        x = g.copy()
+        x[70] = value
+        assert np.array_equal(bad(q, v, x, rc2, n), column)
+    if np.isnan(value):
+        x = rc2.copy()
+        x[70] = value
+        assert np.array_equal(bad(q, v, g, x, n), column)
+
+
+@pytest.mark.parametrize("family", ["polylines", "polyline_tensor"])
+@pytest.mark.parametrize("kind", ["plain", "near", "long"])
+@pytest.mark.parametrize("cores", [False, True])
+def test_matrix_columns_with_many_polylines(family, kind, cores):
+    """A column adds its polylines. One column has many of them, and some columns have none."""
+    rng = np.random.default_rng(21)
+    for nt, ns, n_cols in [(70, 260, 45), (257, 257, 70), (1001, 197, 130), (130, 1100, 1)]:
+        q, v, g, rc2, d, n = _matrix_inputs(family, kind, nt, ns)
+        column = np.where(rng.random(ns) < 0.5, 0, rng.integers(0, n_cols, size=ns))
+        func, args, kwargs = _matrix_call(family, q, v, g, rc2, d, n)
+        core = np.zeros((nt, ns))
+        if cores:
+            target, source = rng.integers(0, 3, size=nt), rng.integers(0, 3, size=ns)
+            target_rc2 = rng.uniform(0.01, 0.05, size=nt)
+            kwargs.update(use_cross_group=True, target_group=target, src_group=source, target_rc2=target_rc2)
+            core = np.where(target[:, None] != source, target_rc2[:, None], 0.0)
+        single = _call(func, *args, **kwargs)
+        out = _call(func, *args, **kwargs, col_index=column, n_cols=n_cols)
+        for i in np.unique(np.linspace(0, nt - 1, 16).astype(int)):
+            assert _entry_errors(family, single[i], q[i], v, g, rc2 + core[i], d, n[i]).max() < SUM_LIMIT, (nt, ns, i)
+            ref, _, size = _source_velocities(family, q[i], v, g, rc2 + core[i], d)
+            total, scale = np.zeros((n_cols, 3), LD), np.zeros(n_cols, LD)
+            np.add.at(total, column, ref)
+            np.add.at(scale, column, size)
+            if family == "polylines":
+                total = (total * n[i].astype(LD)).sum(axis=1)
+            err = np.abs(out[i] - total).reshape(n_cols, -1).max(axis=1)
+            assert np.all(err <= SUM_LIMIT * scale), (nt, ns, i, float(err.max()))
+
+
+@pytest.mark.parametrize("nt, ns", [(150, 45), (1500, 95)])
+def test_matrix_parts(nt, ns):
+    """Parts of the path, numbers of vertices, and one core for all sources."""
+    rng = np.random.default_rng(13)
+    q, n = rng.uniform(-2.0, 2.0, size=(nt, 3)), rng.normal(size=(nt, 3))
+    d = rng.normal(size=(ns, 3))
+    d /= np.linalg.norm(d, axis=1)[:, None]
+    n[11] = 0.0
+    for n_verts in (2, 3, 7, 40):
+        v = np.cumsum(rng.uniform(-0.5, 0.5, size=(ns, n_verts, 3)), axis=1)
+        for flags in ({}, {"include_rays": False}, {"include_segments": False}):
+            kwargs = {"ray_dir": d, "rc2": 0.01, **flags}
+            matrix, tensor = ops.biot_savart_open_polyline_matrix, ops.biot_savart_open_polyline_tensor
+            for func, args in [(matrix, (q, n, v)), (tensor, (q, v))]:
+                out, cpu = _call(func, *args, **kwargs), func(*args, **kwargs)
+                assert np.max(np.abs(out - cpu)) < 1e-12 * np.max(np.abs(cpu))
+                assert np.array_equal(out, _call(func, *args, **{**kwargs, "rc2": np.full(ns, 0.01)}))
+                assert np.array_equal(out, _call(func, *args, **kwargs, scale=np.ones(ns)))
+                assert out.ndim == 3 or not np.any(out[11])

@@ -307,6 +307,11 @@ void tiled_assemble_cuda(
     Functor functor,
     const tenuon::core::Stream& stream) {
     tenuon::core::require_gpu_stream(stream, "tiled_assemble");
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if (launch_own_kernel(functor, targets, sources, out, stream)) {
+        return;
+    }
+#endif
     const std::int64_t total =
         static_cast<std::int64_t>(targets.size) * static_cast<std::int64_t>(sources.size);
     // The tiled kernels give one thread to one target (ColMajor) or one source

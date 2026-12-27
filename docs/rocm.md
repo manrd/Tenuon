@@ -44,15 +44,17 @@ HIP code compiles with `-ffp-contract=off`, the same policy as the CPU SIMD sour
 
 ## Integer arithmetic in float64 kernels
 
-RDNA GPUs run a float64 instruction at 1/16 to 1/32 of the float32 rate. A 32-bit integer multiply-add with a 64-bit sum is about eight times faster than a float64 instruction. Some float64 kernels therefore use 64-bit fixed-point numbers with a common exponent for each vector. The headers `fixed_point.hpp`, `biot_savart_fixed.hpp`, `biot_savart_fixed_pair.hpp`, `laplace_fixed_math.hpp` and `laplace_polygon_fixed.hpp` give the methods and the error bounds. The results have float64 accuracy, and the tests compare them with values of a higher precision.
+RDNA GPUs run a float64 instruction at 1/16 to 1/32 of the float32 rate. A 32-bit integer multiply-add with a 64-bit sum is about eight times faster than a float64 instruction. Some float64 kernels therefore use 64-bit fixed-point numbers with a common exponent for each vector. The headers `fixed_point.hpp`, `biot_savart_fixed.hpp`, `biot_savart_fixed_pair.hpp`, `biot_savart_fixed_matrix.cuh`, `laplace_fixed_math.hpp` and `laplace_polygon_fixed.hpp` give the methods and the error bounds. The results have float64 accuracy, and the tests compare them with values of a higher precision.
 
 These kernels run only on RDNA GPUs (gfx10, gfx11 and gfx12). CDNA GPUs have a fast float64 unit and use the float64 kernels. Pairs outside the range of the fixed-point forms go to the float64 reference functions. Infinite and NaN operands do this too.
 
-The float64 velocity sums compute a record of each source once and use it for up to eight targets. A target next to a node or next to the line of a source needs more digits than this form has. The kernel evaluates such a pair with the form for single pairs. When most pairs need that form, for example for segments that are much longer than the distance of the targets, a kernel uses only the form for single pairs. The sum is then about two times slower, with the same accuracy.
+The float64 velocity sums and matrices compute a record of each source once and use it for up to eight targets. A target next to a node or next to the line of a source needs more digits than this form has. The kernel evaluates such a pair with the form for single pairs. When most pairs need that form, for example for segments that are much longer than the distance of the targets, a kernel uses only the form for single pairs. The sum is then about two times slower, with the same accuracy.
+
+The matrices use these kernels from about 512 pairs of a target and a source for each SIMD unit. A smaller matrix uses the kernels with one thread for each entry, because their code starts faster. A large matrix adds all parts of an entry in one integer sum and rounds the entry once. With `col_index`, this sum has all sources of the column, in ascending order. The result is deterministic, but its last bits can be different from a float64 sum of the entries of the single sources.
 
 ### Backend branches in shared headers
 
-Do not put a ROCm branch into a function template that a CPU translation unit also instantiates. The program then has two different copies of one function. The linker keeps one of them, and this can be the copy without the branch. Put the branch into a function that only GPU translation units use, for example a function with the suffix `_cuda`. For `tiled_reduce()`, add an overload of `launch_own_kernel()` (see `interact/concepts.hpp`).
+Do not put a ROCm branch into a function template that a CPU translation unit also instantiates. The program then has two different copies of one function. The linker keeps one of them, and this can be the copy without the branch. Put the branch into a function that only GPU translation units use, for example a function with the suffix `_cuda`. For `tiled_reduce()` and `tiled_assemble()`, add an overload of `launch_own_kernel()` (see `interact/concepts.hpp`).
 
 ## GPU memory allocator
 

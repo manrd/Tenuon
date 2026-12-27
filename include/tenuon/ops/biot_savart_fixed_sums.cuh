@@ -29,8 +29,9 @@ namespace tenuon::ops::fixed {
 
 using tenuon::core::Index;
 
-/// Copy of a scalar value that the compiler computes after the vector value order. The targets
-/// of a wave then run one after the other, and their temporary values use the same registers.
+/// Copy of a value from scalar_copy() that the compiler computes after the vector value order. The
+/// targets of a wave then run one after the other, and their temporary values use the same
+/// registers.
 __device__ TENUON_FORCEINLINE Triple scalar_after(Triple a, [[maybe_unused]] I64 order) noexcept {
 #if TENUON_FIXED_POINT_F64
     __asm__("" : "+s"(a.x), "+s"(a.y), "+s"(a.z) : "v"(order));
@@ -237,8 +238,9 @@ struct VelocityOutput : SourceCores {
     __device__ TENUON_FORCEINLINE void store(Index i, const Vec3d& v) const noexcept { out.store(i, v); }
 };
 
-/// Targets that add a squared core radius to the sources of other groups.
-struct GroupedVelocityOutput : VelocityOutput {
+/// Targets of the type Output that add a squared core radius to the sources of other groups.
+template <typename Output>
+struct WithTargetCores : Output {
     static constexpr int kMostTargets = 6;
 
     TargetCoreView<double> cores;
@@ -349,7 +351,7 @@ __global__ void __launch_bounds__(4 * kLanes) velocity_sum_fixed_kernel(
             CrossSum sum[TARGETS];
             TENUON_UNROLL
             for (int t = 0; t < TARGETS; ++t) {
-                q[t] = first_lane(to_units(output.target(row(t)), top));
+                q[t] = scalar_copy(to_units(output.target(row(t)), top));
                 core[t] = output.core(row(t));
                 sum[t] = CrossSum::zero();
             }

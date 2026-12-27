@@ -32,6 +32,29 @@ __device__ TENUON_FORCEINLINE Triple first_lane(const Triple& a) noexcept {
     return {first_lane(a.x), first_lane(a.y), first_lane(a.z)};
 }
 
+/// Value of the first lane as an operand for an assembler statement with scalar registers. The
+/// compiler can remove first_lane() for a value that is equal in all lanes, and the value can
+/// then be in a vector register.
+__device__ TENUON_FORCEINLINE I32 scalar_copy(I32 v) noexcept {
+#if TENUON_FIXED_POINT_F64
+    I32 s = 0;
+    __asm__("v_readfirstlane_b32 %0, %1" : "=s"(s) : "v"(v));
+    return s;
+#else
+    return v;
+#endif
+}
+
+__device__ TENUON_FORCEINLINE I64 scalar_copy(I64 v) noexcept {
+    const U32 l = static_cast<U32>(scalar_copy(static_cast<I32>(low(static_cast<U64>(v)))));
+    const U32 h = static_cast<U32>(scalar_copy(static_cast<I32>(high(static_cast<U64>(v)))));
+    return static_cast<I64>((static_cast<U64>(h) << 32) | l);
+}
+
+__device__ TENUON_FORCEINLINE Triple scalar_copy(const Triple& a) noexcept {
+    return {scalar_copy(a.x), scalar_copy(a.y), scalar_copy(a.z)};
+}
+
 /// Copy of a value in vector registers. The data of many targets does not fit in the scalar
 /// registers, where the compiler puts every value that is equal in all lanes.
 template <typename T>

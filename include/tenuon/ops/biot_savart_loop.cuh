@@ -118,6 +118,25 @@ struct ClosedLoopForm : SegmentSteps {
     }
 };
 
+/// Columns of closed loops, for the matrices in biot_savart_fixed_matrix.cuh.
+struct ClosedLoopColumns {
+    using Sources = ClosedLoopView<double>;
+
+    TENUON_HD static TENUON_FORCEINLINE tenuon::core::Index count(const Sources& s) noexcept { return s.size; }
+
+    template <typename Function>
+    __device__ static TENUON_FORCEINLINE void for_each_part(
+        const Sources& s, tenuon::core::Index first, int lane, const Function& f) noexcept {
+        const bool valid = first + lane < s.size;
+        const tenuon::core::Index j = valid ? first + lane : s.size - 1;
+        const SourceScalars scalars = {s.load_weight(j), s.load_rc2(0, j), valid, true};
+        #pragma unroll 1
+        for (int leg = 0; leg < 4; ++leg) {
+            f(SegmentSteps{}, SegmentSteps::make_group(s.load_corner(j, leg), s.load_corner(j, (leg + 1) % 4), scalars));
+        }
+    }
+};
+
 }  // namespace fixed
 #endif
 
@@ -1099,6 +1118,15 @@ void biot_savart_closed_loop_matrix_cuda(
     if (targets.size <= 0 || loops.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (fixed::ClosedLoopForm::supports(loops) && tenuon::core::current_device_is_rdna() &&
+            fixed::matrix_kernel_is_better(targets.size, loops.size, loops.size)) {
+            fixed::velocity_matrix_fixed_rocm<fixed::ClosedLoopColumns>(fixed::MatrixOutput{{}, targets, out}, loops, stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     const int grid = detail::closed_loop_flat_grid(
         static_cast<std::int64_t>(targets.size) * loops.size, kBlock);
@@ -1117,6 +1145,15 @@ void biot_savart_closed_loop_tensor_cuda(
     if (targets.size <= 0 || loops.size <= 0) {
         return;
     }
+#if TENUON_ROCM_DEVICE_COMPILATION
+    if constexpr (std::is_same_v<Real, double>) {
+        if (fixed::ClosedLoopForm::supports(loops) && tenuon::core::current_device_is_rdna() &&
+            fixed::matrix_kernel_is_better(targets.size, loops.size, loops.size)) {
+            fixed::velocity_matrix_fixed_rocm<fixed::ClosedLoopColumns>(fixed::TensorOutput{{}, targets, out, loops.size}, loops, stream);
+            return;
+        }
+    }
+#endif
     constexpr int kBlock = 128;
     const int grid = detail::closed_loop_flat_grid(
         static_cast<std::int64_t>(targets.size) * loops.size, kBlock);
