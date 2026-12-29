@@ -286,9 +286,18 @@ __device__ TENUON_FORCEINLINE void close_node(
     acc.subtract(cell, v);
 }
 
+/// True when a segment is far enough relative to its length that r_a x r_b could
+/// suffer cancellation (|r_s| > 16 |r_0|, i.e. min(|r_a|^2, |r_b|^2) > 256 |r_0|^2).
+/// Such legs are routed to vjp_pair_reference, which uses r_0 x r_s directly.
+template <typename Real>
+[[nodiscard]] __device__ TENUON_FORCEINLINE bool vjp_is_short_far(
+    Real d0, Real d1, Real length_sq) noexcept {
+    return (d0 < d1 ? d0 : d1) > Real(256) * length_sq;
+}
+
 /// Legs of a pair that the compact forms cannot evaluate, because a node or the core radius is
-/// outside their range. The function uses the reference forms of biot_savart_vjp.cuh, one leg
-/// after the other. It selects the legs with the arithmetic of vjp_pair_compact.
+/// outside their range, or because a segment leg is short and far (r_a x r_b would cancel).
+/// The function uses the reference forms of biot_savart_vjp.cuh, one leg after the other.
 template <typename Real, PathKind KIND>
 __device__ TENUON_FORCEINLINE void vjp_pair_reference(
     const tenuon::core::Vec3<Real>& p, const VjpSource<Real, KIND>& s, unsigned int legs, Real rc2,
@@ -296,6 +305,7 @@ __device__ TENUON_FORCEINLINE void vjp_pair_reference(
     const VjpSourceSums<Real>& acc, VjpPairResult<Real>& out) noexcept {
     using V3 = tenuon::core::Vec3<Real>;
     using Cell = VjpCells<KIND>;
+    using Source = VjpSource<Real, KIND>;
     using Leg = VjpLegs;
     constexpr bool kNodes = KIND != PathKind::Plain;
     constexpr bool kChain = KIND == PathKind::Chain;
@@ -305,28 +315,42 @@ __device__ TENUON_FORCEINLINE void vjp_pair_reference(
     constexpr int kCellBe = kChain ? Cell::BE : Cell::BT;
     const Real four_pi = Real(4) * tenuon::core::Math<Real>::pi();
     const bool core_ok = vjp_core_usable(rc2);
-    const auto usable = [&](const V3& x) {
+    const auto dist_sq = [&](const V3& x) {
         const V3 r = p - x;
-        return core_ok && vjp_in_range(fused_dot(r, r)) != 0U;
+        return fused_dot(r, r);
     };
     #pragma unroll 1
     for (unsigned int leg = 1U; leg <= Leg::RAY_A; leg <<= 1) {
+        if ((legs & leg) == 0U) {
+            continue;
+        }
         V3 x0 = s.a, x1 = s.b;
         int c0 = Cell::A, c1 = Cell::B;
+        Real len_sq = s.length_sq(Source::AB);
         if (leg == Leg::A) {
-            x0 = s.ak, x1 = s.a, c0 = kCellAk, c1 = Cell::A;
+            x0 = s.ak, x1 = s.a, c0 = kCellAk, c1 = Cell::A, len_sq = s.length_sq(Source::A);
         } else if (leg == Leg::B) {
-            x0 = s.b, x1 = s.bk, c0 = Cell::B, c1 = kCellBk;
+            x0 = s.b, x1 = s.bk, c0 = Cell::B, c1 = kCellBk, len_sq = s.length_sq(Source::B);
         } else if (leg == Leg::KA) {
             x0 = s.far_a(), x1 = s.ak, c0 = kCellAe, c1 = kCellAk;
+            if constexpr (kNodes) {
+                len_sq = s.length_sq(Source::KA);
+            }
         } else if (leg == Leg::KB) {
             x0 = s.bk, x1 = s.far_b(), c0 = kCellBk, c1 = kCellBe;
+            if constexpr (kNodes) {
+                len_sq = s.length_sq(Source::KB);
+            }
         } else if (leg == Leg::RAY_B) {
             x0 = s.bt, x1 = s.bt, c0 = Cell::BT, c1 = Cell::D;
         } else if (leg == Leg::RAY_A) {
             x0 = s.at, x1 = s.at, c0 = Cell::AT, c1 = Cell::D;
         }
-        if ((legs & leg) == 0U || (usable(x0) && usable(x1))) {
+        const Real d0 = dist_sq(x0);
+        const Real d1 = dist_sq(x1);
+        const bool ok = core_ok && vjp_in_range(d0) != 0U && vjp_in_range(d1) != 0U;
+        const bool sf = (leg < Leg::RAY_B) && vjp_is_short_far(d0, d1, len_sq);
+        if (ok && !sf) {
             continue;
         }
         V3 g0 = V3::zero(), g1 = V3::zero(), g_pos = V3::zero();
@@ -350,20 +374,16 @@ __device__ TENUON_FORCEINLINE void vjp_pair_reference(
     }
 }
 
-/// Add the value and gradients of one segment for the ROCm compact kernel. Uses
-/// r_0 = x_1 - x_0 and the shorter of r_a and r_b in the cross product to avoid
-/// cancellation on short far segments. Writes the cross-product gradients straight to
-/// g_pos and acc (recomputing r_0 at the end via next_position) so neither r_0, r_s,
-/// nor gr0 stays live across the scalar math block, keeping VGPR usage spill-free.
+/// Compact hot-path segment VJP matching the pre-short-far register footprint (0 spills
+/// across all RDNA and CDNA targets). Short-far legs where r_a x r_b could cancel are
+/// skipped here and routed to vjp_pair_reference, which uses r_0 x r_s directly.
 template <typename Real>
-__device__ TENUON_FORCEINLINE void add_segment_vjp_rocm(
-    const PathNode<Real>& a, const PathNode<Real>& b, const tenuon::core::Vec3<Real>& x0,
-    const tenuon::core::Vec3<Real>& x1, int c0, int c1, Real length_sq,
-    const CoreRadius<Real>& rc, bool active, const tenuon::core::Vec3<Real>& u,
-    NodeAdjoint<Real>& ga, NodeAdjoint<Real>& gb, PairSums<Real>& sums,
-    Real& g_length, tenuon::core::Vec3<Real>& g_pos, const VjpSourceSums<Real>& acc) noexcept {
+__device__ TENUON_FORCEINLINE void add_segment_vjp_compact(
+    const PathNode<Real>& a, const PathNode<Real>& b, Real length_sq, const CoreRadius<Real>& rc,
+    bool active, const tenuon::core::Vec3<Real>& u, NodeAdjoint<Real>& ga, NodeAdjoint<Real>& gb,
+    PairSums<Real>& sums, Real& g_length) noexcept {
     using M = tenuon::core::Math<Real>;
-    const auto c = fused_cross(x1 - x0, (a.d <= b.d) ? a.r : b.r);
+    const auto c = fused_cross(a.r, b.r);
     const Real t = fused_dot(a.r, b.r);
     const Real cc = fused_dot(c, c);
     const bool before = a.d < t;
@@ -399,20 +419,11 @@ __device__ TENUON_FORCEINLINE void add_segment_vjp_rocm(
     gb.e += after ? f : Real(0);
     const Real fc = outside ? Real(0) : f;
     const auto gc = fused_axpy(u, k, c * fc);
+    ga.g = fused_cross_add(b.r, gc, fused_axpy(b.r, -chi, ga.g));
+    gb.g = fused_cross_add(gc, a.r, fused_axpy(a.r, -chi, gb.g));
     sums.v = fused_axpy(c, k, sums.v);
     sums.core = M::mul_add(-theta, scale, sums.core);
     g_length = M::mul_add(outside ? Real(0) : -theta, rc.twice, g_length);
-    ga.g = fused_axpy(b.r, -chi, ga.g);
-    gb.g = fused_axpy(a.r, -chi, gb.g);
-    // Exact equivalent of gr0 = r_s x gc plus (gc x r_0) on the closer node:
-    //   dL/dp  += gc x r_0 (uses short r_0 directly, no cancellation)
-    //   dL/dx0 += gc x r_b
-    //   dL/dx1 += r_a x gc
-    // The next_position barrier stops LLVM from keeping r_0 live across the block above.
-    const auto r0_end = next_position(x1, gc.x) - x0;
-    g_pos = fused_cross_add(gc, r0_end, g_pos);
-    acc.add(c0, fused_cross(gc, b.r));
-    acc.add(c1, fused_cross(a.r, gc));
 }
 
 /// Values and gradients of one pair. u and u_side are the adjoint vectors of the path and of
@@ -438,6 +449,7 @@ template <typename Real, PathKind KIND>
     const V3 u_side = kChain ? u_side_full * scale : u;
     // Nodes outside the range of the compact forms.
     unsigned int off = vjp_core_usable(rc2) ? 0U : Bit::ALL;
+    unsigned int far_legs = 0U;
     const auto sees = [&](unsigned int leg, unsigned int nodes) {
         return ((legs & leg) != 0U) & ((off & nodes) == 0U);
     };
@@ -446,12 +458,13 @@ template <typename Real, PathKind KIND>
     PairSums<Real>& inner = kChain ? side : rest;
     V3 g_pos = V3::zero();
     const auto add_leg = [&](unsigned int leg, unsigned int nodes, const Node& n0, const Node& n1,
-                             const V3& x0, const V3& x1, int c0, int c1,
                              typename VjpSource<Real, KIND>::Length length,
                              const V3& adjoint, Adjoint& g0, Adjoint& g1, PairSums<Real>& sums, int cell) {
+        const Real len_sq = s.length_sq(length);
+        const bool sf = ((legs & leg) != 0U) & vjp_is_short_far(n0.d, n1.d, len_sq);
+        far_legs |= sf ? leg : 0U;
         Real g_length = Real(0);
-        add_segment_vjp_rocm(n0, n1, x0, x1, c0, c1, s.length_sq(length), rc, sees(leg, nodes),
-                             adjoint, g0, g1, sums, g_length, g_pos, acc);
+        add_segment_vjp_compact(n0, n1, len_sq, rc, sees(leg, nodes) & !sf, adjoint, g0, g1, sums, g_length);
         acc.add(cell, g_length);
     };
 
@@ -474,8 +487,7 @@ template <typename Real, PathKind KIND>
     if constexpr (kNodes) {
         const Node n_ak = target_node(next_position(p, kChain ? g_pos.x : g_prev.s), s.ak, Bit::AK, off);
         Adjoint g_ak = Adjoint::zero();
-        add_leg(Leg::KA, Bit::AE | Bit::AK, prev, n_ak, s.far_a(), s.ak, c_prev, Cell::AK,
-                Source::KA, u_side, g_prev, g_ak, inner, Cell::L_KA);
+        add_leg(Leg::KA, Bit::AE | Bit::AK, prev, n_ak, Source::KA, u_side, g_prev, g_ak, inner, Cell::L_KA);
         close_node(prev, g_prev, acc, c_prev, g_pos);
         prev = n_ak;
         g_prev = g_ak;
@@ -484,27 +496,21 @@ template <typename Real, PathKind KIND>
     {
         const Node n_a = target_node(next_position(p, kNodes ? g_pos.x : g_prev.s), s.a, Bit::A, off);
         Adjoint g_a = Adjoint::zero();
-        add_leg(Leg::A, Bit::AK | Bit::A, prev, n_a, s.ak, s.a, c_prev, Cell::A,
-                Source::A, u_side, g_prev, g_a, inner, Cell::L_A);
+        add_leg(Leg::A, Bit::AK | Bit::A, prev, n_a, Source::A, u_side, g_prev, g_a, inner, Cell::L_A);
         close_node(prev, g_prev, acc, c_prev, g_pos);
         const Node n_b = target_node(next_position(p, g_pos.x), s.b, Bit::B, off);
         Adjoint g_b = Adjoint::zero();
-        add_leg(Leg::AB, Bit::A | Bit::B, n_a, n_b, s.a, s.b, Cell::A, Cell::B,
-                Source::AB, u, g_a, g_b, rest, Cell::L_AB);
+        add_leg(Leg::AB, Bit::A | Bit::B, n_a, n_b, Source::AB, u, g_a, g_b, rest, Cell::L_AB);
         close_node(n_a, g_a, acc, Cell::A, g_pos);
-        const V3 x_bk = kNodes ? s.bk : s.bt;
-        const int c_bk = kNodes ? Cell::BK : Cell::BT;
-        prev = target_node(next_position(p, g_pos.x), x_bk, Bit::BK, off);
+        prev = target_node(next_position(p, g_pos.x), kNodes ? s.bk : s.bt, Bit::BK, off);
         g_prev = Adjoint::zero();
-        add_leg(Leg::B, Bit::B | Bit::BK, n_b, prev, s.b, x_bk, Cell::B, c_bk,
-                Source::B, u_side, g_b, g_prev, inner, Cell::L_B);
+        add_leg(Leg::B, Bit::B | Bit::BK, n_b, prev, Source::B, u_side, g_b, g_prev, inner, Cell::L_B);
         close_node(n_b, g_b, acc, Cell::B, g_pos);
     }
     if constexpr (kNodes) {
         const Node n_be = target_node(next_position(p, g_pos.x), s.far_b(), Bit::BE, off);
         Adjoint g_be = Adjoint::zero();
-        add_leg(Leg::KB, Bit::BK | Bit::BE, prev, n_be, s.bk, s.far_b(), Cell::BK, kChain ? Cell::BE : Cell::BT,
-                Source::KB, u_side, g_prev, g_be, inner, Cell::L_KB);
+        add_leg(Leg::KB, Bit::BK | Bit::BE, prev, n_be, Source::KB, u_side, g_prev, g_be, inner, Cell::L_KB);
         close_node(prev, g_prev, acc, Cell::BK, g_pos);
         prev = n_be;
         g_prev = g_be;
@@ -526,7 +532,7 @@ template <typename Real, PathKind KIND>
     out.v_rest = rest.v;
     out.core = rest.core + side.core;
     acc.add(Cell::CORE, out.core);
-    return off;
+    return off | far_legs;
 }
 
 /// Chain links of the 32 sources of a wave. Bit l is set when source l continues on
