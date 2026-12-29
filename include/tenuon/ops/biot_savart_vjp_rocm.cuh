@@ -326,21 +326,14 @@ __device__ TENUON_FORCEINLINE void vjp_pair_reference(
         }
         V3 x0 = s.a, x1 = s.b;
         int c0 = Cell::A, c1 = Cell::B;
-        Real len_sq = s.length_sq(Source::AB);
         if (leg == Leg::A) {
-            x0 = s.ak, x1 = s.a, c0 = kCellAk, c1 = Cell::A, len_sq = s.length_sq(Source::A);
+            x0 = s.ak, x1 = s.a, c0 = kCellAk, c1 = Cell::A;
         } else if (leg == Leg::B) {
-            x0 = s.b, x1 = s.bk, c0 = Cell::B, c1 = kCellBk, len_sq = s.length_sq(Source::B);
+            x0 = s.b, x1 = s.bk, c0 = Cell::B, c1 = kCellBk;
         } else if (leg == Leg::KA) {
             x0 = s.far_a(), x1 = s.ak, c0 = kCellAe, c1 = kCellAk;
-            if constexpr (kNodes) {
-                len_sq = s.length_sq(Source::KA);
-            }
         } else if (leg == Leg::KB) {
             x0 = s.bk, x1 = s.far_b(), c0 = kCellBk, c1 = kCellBe;
-            if constexpr (kNodes) {
-                len_sq = s.length_sq(Source::KB);
-            }
         } else if (leg == Leg::RAY_B) {
             x0 = s.bt, x1 = s.bt, c0 = Cell::BT, c1 = Cell::D;
         } else if (leg == Leg::RAY_A) {
@@ -349,9 +342,25 @@ __device__ TENUON_FORCEINLINE void vjp_pair_reference(
         const Real d0 = dist_sq(x0);
         const Real d1 = dist_sq(x1);
         const bool ok = core_ok && vjp_in_range(d0) != 0U && vjp_in_range(d1) != 0U;
-        const bool sf = (leg < Leg::RAY_B) && vjp_is_short_far(d0, d1, len_sq);
-        if (ok && !sf) {
-            continue;
+        if (ok) {
+            if (leg >= Leg::RAY_B) {
+                continue;
+            }
+            Real len_sq = s.length_sq(Source::AB);
+            if (leg == Leg::A) {
+                len_sq = s.length_sq(Source::A);
+            } else if (leg == Leg::B) {
+                len_sq = s.length_sq(Source::B);
+            } else if constexpr (kNodes) {
+                if (leg == Leg::KA) {
+                    len_sq = s.length_sq(Source::KA);
+                } else if (leg == Leg::KB) {
+                    len_sq = s.length_sq(Source::KB);
+                }
+            }
+            if (!vjp_is_short_far(d0, d1, len_sq)) {
+                continue;
+            }
         }
         V3 g0 = V3::zero(), g1 = V3::zero(), g_pos = V3::zero();
         Real core = Real(0);
@@ -380,8 +389,8 @@ __device__ TENUON_FORCEINLINE void vjp_pair_reference(
 template <typename Real>
 __device__ TENUON_FORCEINLINE void add_segment_vjp_compact(
     const PathNode<Real>& a, const PathNode<Real>& b, Real length_sq, const CoreRadius<Real>& rc,
-    bool active, const tenuon::core::Vec3<Real>& u, NodeAdjoint<Real>& ga, NodeAdjoint<Real>& gb,
-    PairSums<Real>& sums, Real& g_length) noexcept {
+    unsigned int leg, bool active, unsigned int& off, const tenuon::core::Vec3<Real>& u,
+    NodeAdjoint<Real>& ga, NodeAdjoint<Real>& gb, PairSums<Real>& sums, Real& g_length) noexcept {
     using M = tenuon::core::Math<Real>;
     const auto c = fused_cross(a.r, b.r);
     const Real t = fused_dot(a.r, b.r);
@@ -394,8 +403,10 @@ __device__ TENUON_FORCEINLINE void add_segment_vjp_compact(
     const Real scale = outside ? Real(1) : length_sq;
     const Real x = outside ? (before ? a.d : b.d) : cc;
     const Real z = M::mul_add(rc.c, scale, x);
+    const bool sf = vjp_is_short_far(a.d, b.d, length_sq);
+    off |= (active & sf) ? (leg << 8) : 0U;
     const Real ie = vjp_reciprocal(e);
-    const Real iz = (active & (z > Real(0))) ? vjp_reciprocal(z) : Real(0);
+    const Real iz = ((active & !sf) & (z > Real(0))) ? vjp_reciprocal(z) : Real(0);
 
     const Real gk = fused_dot(u, c);
     const Real j = a.i + b.i;
@@ -447,9 +458,8 @@ template <typename Real, PathKind KIND>
     const CoreRadius<Real> rc{rc2, rc2 + rc2};
     const V3 u = u_full * scale;
     const V3 u_side = kChain ? u_side_full * scale : u;
-    // Nodes outside the range of the compact forms.
+    // Nodes outside the range of the compact forms (bits 0..7); short-far legs use bits 8..12.
     unsigned int off = vjp_core_usable(rc2) ? 0U : Bit::ALL;
-    unsigned int far_legs = 0U;
     const auto sees = [&](unsigned int leg, unsigned int nodes) {
         return ((legs & leg) != 0U) & ((off & nodes) == 0U);
     };
@@ -460,11 +470,9 @@ template <typename Real, PathKind KIND>
     const auto add_leg = [&](unsigned int leg, unsigned int nodes, const Node& n0, const Node& n1,
                              typename VjpSource<Real, KIND>::Length length,
                              const V3& adjoint, Adjoint& g0, Adjoint& g1, PairSums<Real>& sums, int cell) {
-        const Real len_sq = s.length_sq(length);
-        const bool sf = ((legs & leg) != 0U) & vjp_is_short_far(n0.d, n1.d, len_sq);
-        far_legs |= sf ? leg : 0U;
         Real g_length = Real(0);
-        add_segment_vjp_compact(n0, n1, len_sq, rc, sees(leg, nodes) & !sf, adjoint, g0, g1, sums, g_length);
+        add_segment_vjp_compact(n0, n1, s.length_sq(length), rc, leg, sees(leg, nodes), off,
+                                adjoint, g0, g1, sums, g_length);
         acc.add(cell, g_length);
     };
 
@@ -532,7 +540,7 @@ template <typename Real, PathKind KIND>
     out.v_rest = rest.v;
     out.core = rest.core + side.core;
     acc.add(Cell::CORE, out.core);
-    return off | far_legs;
+    return off;
 }
 
 /// Chain links of the 32 sources of a wave. Bit l is set when source l continues on
