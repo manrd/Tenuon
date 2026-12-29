@@ -318,10 +318,14 @@ TENUON_HD TENUON_FORCEINLINE Real eval_stream_const_branch(
     const Real inv_2pi = laplace2d_inv_2pi<Real>();
 
     if (branch == StreamBranch2D::GlobalNegY) {
-        const Real val = eval_stream_const_standard(xi, eta_raw, len);
-        const Real phi_g = laplace2d_atan2(ry, rx);
-        const Real phi_l = laplace2d_atan2(eta_raw, xi);
-        const Real k = laplace2d_round((phi_g - phi_l - theta) * inv_2pi);
+        const bool at_start = (rx == Real(0)) && (ry == Real(0));
+        const Real xi_s = at_start ? Real(0) : xi;
+        const Real eta_s = at_start ? Real(0) : eta_raw;
+        const Real val = eval_stream_const_standard(xi_s, eta_s, len);
+        const Real k = at_start
+            ? Real(0)
+            : laplace2d_round(
+                  (laplace2d_atan2(ry, rx) - laplace2d_atan2(eta_raw, xi) - theta) * inv_2pi);
         return (val + (theta + laplace2d_two_pi<Real>() * k) * len) * inv_2pi;
     }
 

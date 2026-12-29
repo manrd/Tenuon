@@ -508,3 +508,66 @@ np.savez(sys.argv[1], **out)
                     t_gpu, s_gpu, e_gpu, s1_gpu, s2_gpu, mirror_y_linear_sign=sign
                 )
                 _check(g1_c.cpu().numpy(), g2_c.cpu().numpy(), vel_c.cpu().numpy(), sign)
+
+
+def test_laplace_2d_stream_const_global_neg_y_start_point():
+    """Horizontal segment start points give identical GlobalNegY values across scalar, AVX2, and CUDA."""
+    import tempfile
+
+    seg_start = np.array(
+        [[0.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [1.0, 1.0],
+         [0.5, 0.5], [1.0, 2.0], [0.0, 3.0], [1.0, 3.0]],
+        dtype=np.float64,
+    )
+    seg_end = np.array(
+        [[1.0, 0.0], [-2.0, 0.0], [1.0, 1.0], [0.0, 1.0],
+         [1.5, 0.5], [0.0, 2.0], [1.0, 3.0], [0.0, 3.0]],
+        dtype=np.float64,
+    )
+    # Positive-x horizontal segments have theta = 0 -> expected 0.5; negative-x have theta = pi -> 1.0.
+    expected = np.array([0.5, 1.0, 0.5, 1.0, 0.5, 1.0, 0.5, 1.0], dtype=np.float64)
+
+    for py_sign in (1.0, -1.0):
+        targets = seg_start.copy()
+        targets[:, 1] = np.where(targets[:, 1] == 0.0, np.copysign(0.0, py_sign), targets[:, 1])
+        out_avx2 = ops.laplace_2d_segment_stream_const(
+            targets, seg_start, seg_end, branch="global_neg_y", include_theta=True
+        )
+        np.testing.assert_allclose(np.diag(out_avx2), expected, rtol=0.0, atol=1.0e-14)
+
+    script = r"""
+import sys
+import numpy as np
+from tenuon import _tenuon, ops
+assert not _tenuon.cpu_has_avx2()
+ss = np.load(sys.argv[1])["ss"]
+se = np.load(sys.argv[1])["se"]
+out = ops.laplace_2d_segment_stream_const(ss, ss, se, branch="global_neg_y", include_theta=True)
+t_neg = ss.copy()
+t_neg[:, 1] = np.where(t_neg[:, 1] == 0.0, -0.0, t_neg[:, 1])
+out_neg = ops.laplace_2d_segment_stream_const(t_neg, ss, se, branch="global_neg_y", include_theta=True)
+np.savez(sys.argv[2], pos=np.diag(out), neg=np.diag(out_neg))
+"""
+    with tempfile.TemporaryDirectory() as td:
+        in_path = os.path.join(td, "in.npz")
+        out_path = os.path.join(td, "out.npz")
+        np.savez(in_path, ss=seg_start, se=seg_end)
+        env = dict(os.environ)
+        env["TENUON_DISABLE_AVX2"] = "1"
+        subprocess.run([sys.executable, "-c", script, in_path, out_path], check=True, env=env)
+        with np.load(out_path) as data:
+            np.testing.assert_allclose(data["pos"], expected, rtol=0.0, atol=1.0e-14)
+            np.testing.assert_allclose(data["neg"], expected, rtol=0.0, atol=1.0e-14)
+
+    if "cuda" in tenuon.available_backends():
+        torch = pytest.importorskip("torch")
+        if torch.cuda.is_available():
+            s_g = torch.from_numpy(seg_start).cuda()
+            e_g = torch.from_numpy(seg_end).cuda()
+            for py_sign in (1.0, -1.0):
+                t = seg_start.copy()
+                t[:, 1] = np.where(t[:, 1] == 0.0, np.copysign(0.0, py_sign), t[:, 1])
+                out_g = ops.laplace_2d_segment_stream_const(
+                    torch.from_numpy(t).cuda(), s_g, e_g, branch="global_neg_y", include_theta=True
+                ).cpu().numpy()
+                np.testing.assert_allclose(np.diag(out_g), expected, rtol=0.0, atol=1.0e-14)

@@ -136,6 +136,22 @@ struct Math {
         return std::isfinite(x);
 #endif
     }
+
+    [[nodiscard]] static TENUON_HD TENUON_FORCEINLINE bool isnan(Real x) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        return ::isnan(x) != 0;
+#else
+        return std::isnan(x);
+#endif
+    }
+
+    [[nodiscard]] static TENUON_HD TENUON_FORCEINLINE bool isinf(Real x) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        return ::isinf(x) != 0;
+#else
+        return std::isinf(x);
+#endif
+    }
 };
 
 /// 3-component POD vector templated on floating-point type Real.

@@ -304,3 +304,85 @@ def test_gpu_2d_proj_vjp_zero_distance_without_core_is_not_finite():
     got = ops.biot_savart_2d_proj_vjp(*(torch.from_numpy(a).to("cuda") if isinstance(a, np.ndarray) else a for a in args), rc2=0.0)
     for g, r in zip(got, ref, strict=True):
         assert np.array_equal(np.isfinite(g.cpu().numpy()), np.isfinite(r))
+
+
+def _short_far_vjp_case(nt: int = 8, ns: int = 8, seed: int = 101) -> dict:
+    """Short segments (length 1e-3) at distance 10.0 from targets."""
+    rng = np.random.default_rng(seed)
+    length = 1.0e-3
+    dist = 10.0
+    mid = rng.uniform(-0.5, 0.5, size=(ns, 3))
+    u = rng.normal(size=(ns, 3))
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    seg_a = mid - 0.5 * length * u
+    seg_b = mid + 0.5 * length * u
+    # Collapse side legs onto endpoints so only the short segment and end rays contribute.
+    end_a = seg_a.copy()
+    end_b = seg_b.copy()
+    t_dir = rng.normal(size=(nt, 3))
+    t_dir /= np.linalg.norm(t_dir, axis=1, keepdims=True)
+    targets = np.mean(mid, axis=0, keepdims=True) + dist * t_dir
+    ray_dir = np.tile(np.array([1.0, 0.0, 0.0]), (ns, 1))
+    return {
+        "targets": np.ascontiguousarray(targets),
+        "target_vec": np.ascontiguousarray(rng.normal(size=(nt, 3))),
+        "seg_a": np.ascontiguousarray(seg_a),
+        "seg_b": np.ascontiguousarray(seg_b),
+        "end_a": np.ascontiguousarray(end_a),
+        "end_b": np.ascontiguousarray(end_b),
+        "ray_dir": np.ascontiguousarray(ray_dir),
+        "src_rc2": np.full(ns, 1.0e-8, dtype=np.float64),
+        "target_rc2": np.zeros(nt, dtype=np.float64),
+        "src_group": np.zeros(ns, dtype=np.int64),
+        "target_group": np.zeros(nt, dtype=np.int64),
+        "target_id": np.full(nt, -1, dtype=np.int64),
+        "src_id": np.arange(ns, dtype=np.int64),
+        "target_edge": np.zeros(nt, dtype=np.int64),
+        "edge_a": np.zeros(ns, dtype=np.int64),
+        "edge_b": np.zeros(ns, dtype=np.int64),
+        "weight": np.ascontiguousarray(rng.normal(size=ns)),
+        "col_index": np.arange(ns, dtype=np.int64),
+        "adj_matrix": np.ascontiguousarray(rng.normal(size=(nt, ns))),
+    }
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype,tol", [("float64", 1e-11), ("float32", 5e-4)])
+def test_gpu_vjp_short_far_segments(dtype, tol):
+    """Short far segments match CPU and central finite differences on GPU."""
+    d = _short_far_vjp_case(nt=8, ns=8, seed=101)
+    _check(d, tol=tol, dtype=dtype)
+    if dtype == "float64":
+        ref = _call(d)
+        eps = 1.0e-4
+        adj = d["adj_matrix"]
+
+        def loss(x: dict) -> float:
+            mat = ops.biot_savart_open_polyline_masked_forward(
+                x["targets"], x["seg_a"], x["seg_b"], x["end_a"], x["end_b"],
+                x["ray_dir"], x["src_rc2"], target_vec=x["target_vec"], target_rc2=x["target_rc2"],
+                src_group=x["src_group"], target_group=x["target_group"],
+                target_id=x["target_id"], src_id=x["src_id"],
+                target_edge=x["target_edge"], edge_a=x["edge_a"], edge_b=x["edge_b"],
+                weight=x["weight"], col_index=x["col_index"], n_cols=adj.shape[1],
+                use_cross_group=True, matrix_mode=True,
+            )
+            return float(np.sum(mat * adj))
+
+        for name, out_idx, idx, fd_tol in (
+            ("targets", 0, (0, 1), 1.0e-6),
+            ("seg_a", 3, (0, 2), 1.0e-9),
+            ("seg_b", 4, (0, 0), 1.0e-9),
+        ):
+            xp = dict(d)
+            xm = dict(d)
+            ap = d[name].copy()
+            am = d[name].copy()
+            ap[idx] += eps
+            am[idx] -= eps
+            xp[name] = ap
+            xm[name] = am
+            fd = (loss(xp) - loss(xm)) / (2.0 * eps)
+            got = float(ref[out_idx][idx])
+            scale = max(abs(fd), abs(got), 1.0e-12)
+            assert abs(got - fd) / scale <= fd_tol, f"{name}[{idx}]: got={got}, fd={fd}"

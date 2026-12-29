@@ -345,12 +345,24 @@ inline __m512d avx512_eval_stream_const_branch(
     const __m512d eta_raw = _mm512_fnmadd_pd(rx, ty, _mm512_mul_pd(ry, tx));
 
     if (branch == StreamBranch2D::GlobalNegY) {
-        const __m512d val = avx512_eval_stream_const_standard(xi, eta_raw, len);
+        const __mmask8 at_start =
+            _mm512_cmp_pd_mask(rx, zero, _CMP_EQ_OQ) & _mm512_cmp_pd_mask(ry, zero, _CMP_EQ_OQ);
+        const __m512d xi_s = _mm512_mask_blend_pd(at_start, xi, zero);
+        const __m512d eta_s = _mm512_mask_blend_pd(at_start, eta_raw, zero);
+        const __m512d val = avx512_eval_stream_const_standard(xi_s, eta_s, len);
         const __m512d phi_g = avx512_atan2_pd(ry, rx);
         const __m512d phi_l = avx512_atan2_pd(eta_raw, xi);
         const __m512d diff = _mm512_sub_pd(_mm512_sub_pd(phi_g, phi_l), theta);
-        const __m512d k = _mm512_roundscale_pd(
-            _mm512_mul_pd(diff, inv_2pi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m512d x = _mm512_mul_pd(diff, inv_2pi);
+        // Round half away from zero to match std::round.
+        const __m512d rne = _mm512_roundscale_pd(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __mmask8 eq_half = _mm512_cmp_pd_mask(
+            avx512_abs_pd(_mm512_sub_pd(x, rne)), _mm512_set1_pd(0.5), _CMP_EQ_OQ);
+        const __mmask8 toward_zero = _mm512_cmp_pd_mask(avx512_abs_pd(rne), avx512_abs_pd(x), _CMP_LT_OQ);
+        const __m512d step = _mm512_or_pd(
+            _mm512_set1_pd(1.0), _mm512_and_pd(x, _mm512_set1_pd(-0.0)));
+        const __m512d k_raw = _mm512_mask_add_pd(rne, eq_half & toward_zero, rne, step);
+        const __m512d k = _mm512_mask_blend_pd(at_start, k_raw, zero);
         const __m512d th_eff = _mm512_fmadd_pd(two_pi, k, theta);
         return _mm512_mul_pd(_mm512_fmadd_pd(th_eff, len, val), inv_2pi);
     }

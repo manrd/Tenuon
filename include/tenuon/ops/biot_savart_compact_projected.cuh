@@ -80,7 +80,11 @@ struct ProjectedOutput : SourceCores {
     /// Term of one pair from the general form, without the factor 1 / (2 pi).
     [[nodiscard]] __device__ TENUON_FORCEINLINE float single(
         Index i, const LineSourceGroup<Real>& s, float extra_rc2) const noexcept {
+        using M = tenuon::core::Math<Real>;
         const OrientedTarget<Real> t = targets.load(i);
+        if (M::isnan(t.pos.x) || M::isnan(t.pos.y) || M::isnan(t.pos.z)) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
         const Vec3f r = rounded_difference(t.pos, s.p);
         const float d = tenuon::core::dot(r, r) + (s.rc2 + extra_rc2);
         const Vec3f v = tenuon::core::cross(to_float(axis), r);

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #include "tenuon/core/kernel_args.hpp"
@@ -333,6 +334,7 @@ __global__ void __launch_bounds__(WAVES * kBatchLanes) batch_line_sum_kernel([[m
         sh[wave][c][lane] = tenuon::core::dot(tenuon::core::cross(target.normal, axis), sum[c]) * inv_2pi;
     }
     __syncthreads();
+    const bool nan_q = (ns > 0) && (M::isnan(target.pos.x) || M::isnan(target.pos.y) || M::isnan(target.pos.z));
     const std::size_t values = static_cast<std::size_t>(args.n_batch) * static_cast<std::size_t>(nt);
     TENUON_UNROLL
     for (int q = 0; q < kBatchCases / WAVES; ++q) {
@@ -340,7 +342,7 @@ __global__ void __launch_bounds__(WAVES * kBatchLanes) batch_line_sum_kernel([[m
         const double total = (sh[0][c][lane] + sh[1][c][lane]) + (sh[2][c][lane] + sh[3][c][lane]);
         if (valid && k0 + c < args.n_batch) {
             args.out[static_cast<std::size_t>(blockIdx.y) * values + static_cast<std::size_t>(k0 + c) * static_cast<std::size_t>(nt) +
-                     static_cast<std::size_t>(i)] = total;
+                     static_cast<std::size_t>(i)] = nan_q ? std::numeric_limits<double>::quiet_NaN() : total;
         }
     }
 #endif

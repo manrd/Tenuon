@@ -380,11 +380,17 @@ template <typename Real, PathKind KIND>
     PairSums<Real> side = PairSums<Real>::zero();
     PairSums<Real>& inner = kChain ? side : rest;
     V3 g_pos = V3::zero();
-    const auto add_leg = [&](unsigned int leg, unsigned int nodes, const Node& n0, const Node& n1, typename VjpSource<Real, KIND>::Length length,
+    const auto add_leg = [&](unsigned int leg, unsigned int nodes, const Node& n0, const Node& n1,
+                             const V3& x0, const V3& x1, int c0, int c1,
+                             typename VjpSource<Real, KIND>::Length length,
                              const V3& adjoint, Adjoint& g0, Adjoint& g1, PairSums<Real>& sums, int cell) {
         Real g_length = Real(0);
-        add_segment_vjp(n0, n1, s.length_sq(length), rc, sees(leg, nodes), adjoint, g0, g1, sums, g_length);
+        V3 gr0 = V3::zero();
+        add_segment_vjp(n0, n1, x1 - x0, s.length_sq(length), rc, sees(leg, nodes), adjoint,
+                        g0, g1, sums, g_length, gr0);
         acc.add(cell, g_length);
+        acc.subtract(c0, gr0);
+        acc.add(c1, gr0);
     };
 
     // First end of the path. The ray starts at the same node as the first leg, except in a
@@ -406,7 +412,8 @@ template <typename Real, PathKind KIND>
     if constexpr (kNodes) {
         const Node n_ak = target_node(next_position(p, kChain ? g_pos.x : g_prev.s), s.ak, Bit::AK, off);
         Adjoint g_ak = Adjoint::zero();
-        add_leg(Leg::KA, Bit::AE | Bit::AK, prev, n_ak, Source::KA, u_side, g_prev, g_ak, inner, Cell::L_KA);
+        add_leg(Leg::KA, Bit::AE | Bit::AK, prev, n_ak, s.far_a(), s.ak, c_prev, Cell::AK,
+                Source::KA, u_side, g_prev, g_ak, inner, Cell::L_KA);
         close_node(prev, g_prev, acc, c_prev, g_pos);
         prev = n_ak;
         g_prev = g_ak;
@@ -415,21 +422,27 @@ template <typename Real, PathKind KIND>
     {
         const Node n_a = target_node(next_position(p, kNodes ? g_pos.x : g_prev.s), s.a, Bit::A, off);
         Adjoint g_a = Adjoint::zero();
-        add_leg(Leg::A, Bit::AK | Bit::A, prev, n_a, Source::A, u_side, g_prev, g_a, inner, Cell::L_A);
+        add_leg(Leg::A, Bit::AK | Bit::A, prev, n_a, s.ak, s.a, c_prev, Cell::A,
+                Source::A, u_side, g_prev, g_a, inner, Cell::L_A);
         close_node(prev, g_prev, acc, c_prev, g_pos);
         const Node n_b = target_node(next_position(p, g_pos.x), s.b, Bit::B, off);
         Adjoint g_b = Adjoint::zero();
-        add_leg(Leg::AB, Bit::A | Bit::B, n_a, n_b, Source::AB, u, g_a, g_b, rest, Cell::L_AB);
+        add_leg(Leg::AB, Bit::A | Bit::B, n_a, n_b, s.a, s.b, Cell::A, Cell::B,
+                Source::AB, u, g_a, g_b, rest, Cell::L_AB);
         close_node(n_a, g_a, acc, Cell::A, g_pos);
-        prev = target_node(next_position(p, g_pos.x), kNodes ? s.bk : s.bt, Bit::BK, off);
+        const V3 x_bk = kNodes ? s.bk : s.bt;
+        const int c_bk = kNodes ? Cell::BK : Cell::BT;
+        prev = target_node(next_position(p, g_pos.x), x_bk, Bit::BK, off);
         g_prev = Adjoint::zero();
-        add_leg(Leg::B, Bit::B | Bit::BK, n_b, prev, Source::B, u_side, g_b, g_prev, inner, Cell::L_B);
+        add_leg(Leg::B, Bit::B | Bit::BK, n_b, prev, s.b, x_bk, Cell::B, c_bk,
+                Source::B, u_side, g_b, g_prev, inner, Cell::L_B);
         close_node(n_b, g_b, acc, Cell::B, g_pos);
     }
     if constexpr (kNodes) {
         const Node n_be = target_node(next_position(p, g_pos.x), s.far_b(), Bit::BE, off);
         Adjoint g_be = Adjoint::zero();
-        add_leg(Leg::KB, Bit::BK | Bit::BE, prev, n_be, Source::KB, u_side, g_prev, g_be, inner, Cell::L_KB);
+        add_leg(Leg::KB, Bit::BK | Bit::BE, prev, n_be, s.bk, s.far_b(), Cell::BK, kChain ? Cell::BE : Cell::BT,
+                Source::KB, u_side, g_prev, g_be, inner, Cell::L_KB);
         close_node(prev, g_prev, acc, Cell::BK, g_pos);
         prev = n_be;
         g_prev = g_be;

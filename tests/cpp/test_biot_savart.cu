@@ -1244,14 +1244,15 @@ void test_vjp_compact_forms() {
         auto gb = forms::NodeAdjoint<Real>::zero();
         auto sums = forms::PairSums<Real>::zero();
         Real along = Real(0);
-        forms::add_segment_vjp(na, nb, forms::fused_dot(leg, leg), {rc2, rc2 + rc2}, true, u * scale, ga, gb,
-                                sums, along);
+        V3 gr0 = V3::zero();
+        forms::add_segment_vjp(na, nb, leg, forms::fused_dot(leg, leg), {rc2, rc2 + rc2}, true, u * scale, ga, gb,
+                               sums, along, gr0);
         const V3 da = ga.value(na), db = gb.value(nb);
         const Real size = std::max(std::max(length(rp), length(ra)), length(rb));
         TENUON_TEST_CHECK(length(sums.v * scale - rv) <= tol * length(rv));
         TENUON_TEST_CHECK(length(da + db - rp) <= tol * size);
-        TENUON_TEST_CHECK(length(V3::zero() - da - leg * along - ra) <= tol * size);
-        TENUON_TEST_CHECK(length(leg * along - db - rb) <= tol * size);
+        TENUON_TEST_CHECK(length(V3::zero() - da - leg * along - gr0 - ra) <= tol * size);
+        TENUON_TEST_CHECK(length(leg * along + gr0 - db - rb) <= tol * size);
         TENUON_TEST_CHECK(std::abs(sums.core - rc) <= Real(100) * tol * std::abs(rc));
 
         // A leg that is not active adds nothing.
@@ -1259,9 +1260,12 @@ void test_vjp_compact_forms() {
         auto g0 = forms::NodeAdjoint<Real>::zero();
         auto g1 = forms::NodeAdjoint<Real>::zero();
         Real none = Real(0);
-        forms::add_segment_vjp(na, nb, forms::fused_dot(leg, leg), {rc2, rc2 + rc2}, false, u, g0, g1, off, none);
+        V3 gr0_off = V3::zero();
+        forms::add_segment_vjp(na, nb, leg, forms::fused_dot(leg, leg), {rc2, rc2 + rc2}, false, u, g0, g1, off, none,
+                               gr0_off);
         TENUON_TEST_CHECK(length(off.v) == Real(0) && length(g0.value(na)) == Real(0));
-        TENUON_TEST_CHECK(length(g1.value(nb)) == Real(0) && off.core == Real(0) && none == Real(0));
+        TENUON_TEST_CHECK(length(g1.value(nb)) == Real(0) && off.core == Real(0) && none == Real(0) &&
+                          length(gr0_off) == Real(0));
 
         // Ray with both signs.
         const V3 q = vector();

@@ -653,6 +653,13 @@ void biot_savart_2d_proj_cpu_avx2(
                 acc = _mm256_fmadd_pd(vn, _mm256_and_pd(mask, fac), acc);
             }
             _mm256_storeu_pd(out + i_base, acc);
+            if (ns > 0) {
+                for (int l = 0; l < 4; ++l) {
+                    if (std::isnan(qx_a[l]) || std::isnan(qy_a[l]) || std::isnan(qz_a[l])) {
+                        out[i_base + l] = std::numeric_limits<double>::quiet_NaN();
+                    }
+                }
+            }
         }
     };
 
@@ -678,6 +685,10 @@ void biot_savart_2d_proj_cpu_avx2(
 
     for (tenuon::core::Index i = n_quads * 4; i < nt; ++i) {
         const auto tgt = targets.load(i);
+        if (ns > 0 && (std::isnan(tgt.pos.x) || std::isnan(tgt.pos.y) || std::isnan(tgt.pos.z))) {
+            out[i] = std::numeric_limits<double>::quiet_NaN();
+            continue;
+        }
         const tenuon::core::Vec3<double> an = tenuon::core::cross(tgt.normal, axis);
         const std::int64_t tg_i = use_cross
             ? detail::load_group_id(target_core.target_group, target_core.target_group_i64, i)

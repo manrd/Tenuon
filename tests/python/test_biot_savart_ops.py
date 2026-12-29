@@ -1175,3 +1175,144 @@ def test_closed_loop_normal_eval_and_tensor_scatter_cpu():
         )
         assert got_sc.shape == (nt, ncols, 3)
         assert np.allclose(got_sc, ref_sc, rtol=1e-13, atol=1e-14)
+
+
+def test_short_far_segment_vjp_finite_difference_cpu():
+    """Short far segments (length 1e-3, distance 10.0) match FD in both AVX2 and scalar CPU paths."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+
+    script = r"""
+import sys
+import numpy as np
+from tenuon import _tenuon, ops
+
+rng = np.random.default_rng(2029)
+length = 1.0e-3
+dist = 10.0
+nt, ns = 8, 8
+mid = rng.uniform(-0.5, 0.5, size=(ns, 3))
+u = rng.normal(size=(ns, 3))
+u /= np.linalg.norm(u, axis=1, keepdims=True)
+seg_a = np.ascontiguousarray(mid - 0.5 * length * u)
+seg_b = np.ascontiguousarray(mid + 0.5 * length * u)
+end_a = seg_a.copy()
+end_b = seg_b.copy()
+t_dir = rng.normal(size=(nt, 3))
+t_dir /= np.linalg.norm(t_dir, axis=1, keepdims=True)
+targets = np.ascontiguousarray(np.mean(mid, axis=0, keepdims=True) + dist * t_dir)
+tvec = np.ascontiguousarray(rng.normal(size=(nt, 3)))
+ray_dir = np.tile(np.array([1.0, 0.0, 0.0]), (ns, 1))
+src_rc2 = np.full(ns, 1.0e-8, dtype=np.float64)
+weight = np.ascontiguousarray(rng.normal(size=ns))
+adj = np.ascontiguousarray(rng.normal(size=(nt, ns)))
+col = np.arange(ns, dtype=np.int64)
+
+def run_vjp(t, a, b):
+    return ops.biot_savart_open_polyline_vjp(
+        t, tvec, a, b, end_a, end_b, ray_dir, src_rc2,
+        target_id=np.full(nt, -1, dtype=np.int64), src_id=np.arange(ns, dtype=np.int64),
+        target_edge=np.zeros(nt, dtype=np.int64), edge_a=np.zeros(ns, dtype=np.int64),
+        edge_b=np.zeros(ns, dtype=np.int64), weight=weight, col_index=col, adj_matrix=adj,
+    )
+
+def loss(t, a, b):
+    mat = ops.biot_savart_open_polyline_masked_forward(
+        t, a, b, end_a, end_b, ray_dir, src_rc2, target_vec=tvec,
+        target_id=np.full(nt, -1, dtype=np.int64), src_id=np.arange(ns, dtype=np.int64),
+        target_edge=np.zeros(nt, dtype=np.int64), edge_a=np.zeros(ns, dtype=np.int64),
+        edge_b=np.zeros(ns, dtype=np.int64), weight=weight, col_index=col, n_cols=ns,
+        matrix_mode=True,
+    )
+    return float(np.sum(mat * adj))
+
+out = run_vjp(targets, seg_a, seg_b)
+eps = 1.0e-4
+for arr_name, out_idx, arr, idx, fd_tol in (
+    ("targets", 0, targets, (0, 1), 1.0e-6),
+    ("seg_a", 3, seg_a, (0, 2), 1.0e-9),
+    ("seg_b", 4, seg_b, (0, 0), 1.0e-9),
+):
+    ap, am = arr.copy(), arr.copy()
+    ap[idx] += eps
+    am[idx] -= eps
+    args_p = [targets, seg_a, seg_b]
+    args_m = [targets, seg_a, seg_b]
+    slot = 0 if arr_name == "targets" else (1 if arr_name == "seg_a" else 2)
+    args_p[slot], args_m[slot] = ap, am
+    fd = (loss(*args_p) - loss(*args_m)) / (2.0 * eps)
+    got = float(out[out_idx][idx])
+    scale = max(abs(fd), abs(got), 1.0e-12)
+    assert abs(got - fd) / scale <= fd_tol, f"{arr_name}: got={got} fd={fd}"
+np.savez(sys.argv[1], g_t=out[0], g_a=out[3], g_b=out[4])
+"""
+    results = []
+    with tempfile.TemporaryDirectory() as td:
+        for flag in ("0", "1"):
+            path = os.path.join(td, f"vjp_{flag}.npz")
+            env = dict(os.environ)
+            env["TENUON_DISABLE_AVX2"] = flag
+            subprocess.run([sys.executable, "-c", script, path], check=True, env=env)
+            with np.load(path) as data:
+                results.append((data["g_t"], data["g_a"], data["g_b"]))
+    for a, b in zip(results[0], results[1], strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-14)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_biot_savart_nan_and_inf_consistency_cpu(dtype):
+    """NaN targets propagate NaN and compensated FP32 handles +inf strength."""
+    q = np.array([[0.0, np.nan, 0.0], [1.0, 2.0, 0.5], [0.0, 0.0, 0.0]], dtype=dtype)
+    n = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=dtype)
+    p = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.0]], dtype=dtype)
+    g = np.array([1.0, -0.5], dtype=dtype)
+    rc2 = np.array([0.05, 0.05], dtype=dtype)
+    out_2d = ops.biot_savart_2d_proj(q, n, p, g, (1.0, 0.0, 0.0), rc2)
+    assert np.isnan(out_2d[0])
+    assert np.isfinite(out_2d[1]) and np.isfinite(out_2d[2])
+
+    # Empty source list leaves NaN target output at zero (empty sum).
+    empty = np.empty((0, 3), dtype=dtype)
+    empty_1 = np.empty((0,), dtype=dtype)
+    assert np.all(ops.biot_savart_2d_proj(q[:1], n[:1], empty, empty_1, (1.0, 0.0, 0.0), empty_1) == 0.0)
+
+    # Cutoff regularization propagates NaN target on segment, ray, and open polyline,
+    # while keeping exact zero at finite singular/vertex points.
+    a = np.array([[0.0, 0.0, 0.0]], dtype=dtype)
+    b = np.array([[1.0, 0.0, 0.0]], dtype=dtype)
+    d = np.array([[1.0, 0.0, 0.0]], dtype=dtype)
+    verts = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=dtype)
+    s = np.array([1.0], dtype=dtype)
+    rc = np.array([0.01], dtype=dtype)
+
+    seg = ops.biot_savart_segment_eval(q, a, b, s, rc, regularization="cutoff")
+    assert np.all(np.isnan(seg[0]))
+    assert np.all(np.isfinite(seg[1]))
+    assert np.all(seg[2] == 0.0)
+
+    ray = ops.biot_savart_ray_eval(q, a, d, s, rc, regularization="cutoff")
+    assert np.all(np.isnan(ray[0]))
+    assert np.all(np.isfinite(ray[1]))
+    assert np.all(ray[2] == 0.0)
+
+    poly = ops.biot_savart_open_polyline_eval(
+        q, verts, ray_dir=d, strength=s, rc2=rc, regularization="cutoff"
+    )
+    assert np.all(np.isnan(poly[0]))
+    assert np.all(np.isfinite(poly[1]))
+    assert np.all(poly[2] == 0.0)
+
+    # Compensated FP32 2D projected sum preserves +inf strength instead of Inf - Inf = NaN.
+    if dtype == np.float32:
+        g_inf = np.array([np.inf, 1.0], dtype=np.float32)
+        out_inf = ops.biot_savart_2d_proj(
+            q[1:2], n[1:2], p, g_inf, (1.0, 0.0, 0.0), rc2, accumulate="compensated"
+        )
+        assert np.isinf(out_inf[0]) and not np.isnan(out_inf[0])
+        g_both = np.array([np.inf, -np.inf], dtype=np.float32)
+        out_both = ops.biot_savart_2d_proj(
+            q[1:2], n[1:2], p, g_both, (1.0, 0.0, 0.0), rc2, accumulate="compensated"
+        )
+        assert np.isnan(out_both[0])

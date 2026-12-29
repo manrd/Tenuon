@@ -66,10 +66,12 @@ struct NeumaierVec3 {
     static TENUON_HD TENUON_FORCEINLINE void add_scalar(Real& s, Real& c, Real v) noexcept {
         using M = tenuon::core::Math<Real>;
         const Real t = s + v;
-        if (M::abs(s) >= M::abs(v)) {
-            c += (s - t) + v;
-        } else {
-            c += (v - t) + s;
+        if (M::isfinite(t)) {
+            if (M::abs(s) >= M::abs(v)) {
+                c += (s - t) + v;
+            } else {
+                c += (v - t) + s;
+            }
         }
         s = t;
     }
@@ -370,7 +372,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
             return V3::zero();
         }
         const Real k = w * (n1 + n2) / denom;
-        if (!M::isfinite(k)) {
+        if (M::isinf(k)) {
             return V3::zero();
         }
         return c * k;
@@ -419,6 +421,10 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
         const Real eps = M::eps_floor();
         const Real r2 = tenuon::core::dot(r, r);
         const Real rn = M::sqrt(r2);
+        if (M::isnan(rn) || M::isnan(a)) {
+            const Real qnan = std::numeric_limits<Real>::quiet_NaN();
+            return {qnan, qnan, qnan};
+        }
         const Real tol = M::sqrt(rc2);
         if (rn <= tol || (a >= Real(0) && cr2 <= rc2)) {
             return V3::zero();
@@ -434,7 +440,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
                 k = w / e;
             }
         }
-        if (!M::isfinite(k)) {
+        if (M::isinf(k)) {
             return V3::zero();
         }
         return c * k;
@@ -827,7 +833,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
             return Vec3T::zero();
         }
         const Real k = (n1 + n2) / denom;
-        if (!M::isfinite(k)) {
+        if (M::isinf(k)) {
             return Vec3T::zero();
         }
         return c * k;
@@ -859,6 +865,10 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
         return c * k;
     } else if constexpr (Reg == Regularization::Cutoff) {
         const Real eps = M::eps_floor();
+        if (M::isnan(rn) || M::isnan(a)) {
+            const Real qnan = std::numeric_limits<Real>::quiet_NaN();
+            return {qnan, qnan, qnan};
+        }
         const Real tol = M::sqrt(rc2);
         if (rn <= tol || (a >= Real(0) && cr2 <= rc2)) {
             return Vec3T::zero();
@@ -874,7 +884,7 @@ template <typename Real, Regularization Reg = Regularization::FiniteScully>
                 k = Real(1) / e;
             }
         }
-        if (!M::isfinite(k)) {
+        if (M::isinf(k)) {
             return Vec3T::zero();
         }
         return c * k;
@@ -1384,7 +1394,12 @@ void biot_savart_2d_proj_cpu(
     const bool use_fp64 = (acc_mode == AccumulateMode::Float64) || std::is_same_v<Real, double>;
 
     detail::run_parallel_rows(nt, ns, num_threads, [&](tenuon::core::Index i) {
+        using M = tenuon::core::Math<Real>;
         const auto tgt = targets.load(i);
+        if (ns > 0 && (M::isnan(tgt.pos.x) || M::isnan(tgt.pos.y) || M::isnan(tgt.pos.z))) {
+            out[i] = std::numeric_limits<Real>::quiet_NaN();
+            return;
+        }
         if (use_fp64) {
             double acc = 0.0;
             for (tenuon::core::Index j = 0; j < ns; ++j) {
@@ -1449,7 +1464,12 @@ inline void biot_savart_2d_proj_mixed_f64_f32_cpu(
     tenuon::core::parallel_for(
         nt, num_threads,
         [&](tenuon::core::Index i) {
+            using M = tenuon::core::Math<double>;
             const auto tgt = targets.load(i);
+            if (ns > 0 && (M::isnan(tgt.pos.x) || M::isnan(tgt.pos.y) || M::isnan(tgt.pos.z))) {
+                out[i] = std::numeric_limits<float>::quiet_NaN();
+                return;
+            }
             const tenuon::core::Vec3<float> n_f{
                 static_cast<float>(tgt.normal.x),
                 static_cast<float>(tgt.normal.y),
@@ -2211,7 +2231,11 @@ __global__ void biot_savart_2d_proj_tiled_kernel(
     }
 
     if (valid_i) {
-        out[i] = UseFp64 ? static_cast<Real>(acc) : static_cast<Real>(acc + comp);
+        using M = tenuon::core::Math<Real>;
+        const bool nan_q = (ns > 0) && (M::isnan(q.x) || M::isnan(q.y) || M::isnan(q.z));
+        out[i] = nan_q
+            ? std::numeric_limits<Real>::quiet_NaN()
+            : (UseFp64 ? static_cast<Real>(acc) : static_cast<Real>(acc + comp));
     }
 }
 
@@ -2395,6 +2419,14 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_2d_proj_split_kernel(
         __syncthreads();
     }
     if (valid && lane == 0) {
+        using M = tenuon::core::Math<Real>;
+        const auto tgt = targets.load(i);
+        const bool nan_q = (sources.size > 0) &&
+            (M::isnan(tgt.pos.x) || M::isnan(tgt.pos.y) || M::isnan(tgt.pos.z));
+        if (nan_q) {
+            out[i] = std::numeric_limits<Real>::quiet_NaN();
+            return;
+        }
         AccT total = sh_acc[warp][0];
         AccT total_c = UseFp64 ? AccT(0) : sh_comp[warp][0];
         for (int q = 1; q < LANES; ++q) {
@@ -2494,7 +2526,9 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_2d_proj_mixed_f64_f32_
     }
 
     if (valid_i) {
-        out[i] = static_cast<float>(acc);
+        using M = tenuon::core::Math<double>;
+        const bool nan_q = (ns > 0) && (M::isnan(q.x) || M::isnan(q.y) || M::isnan(q.z));
+        out[i] = nan_q ? std::numeric_limits<float>::quiet_NaN() : static_cast<float>(acc);
     }
 }
 
@@ -2554,6 +2588,14 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_2d_proj_mixed_f64_f32_
         __syncthreads();
     }
     if (valid && lane == 0) {
+        using M = tenuon::core::Math<double>;
+        const auto tgt = targets.load(i);
+        const bool nan_q = (sources.size > 0) &&
+            (M::isnan(tgt.pos.x) || M::isnan(tgt.pos.y) || M::isnan(tgt.pos.z));
+        if (nan_q) {
+            out[i] = std::numeric_limits<float>::quiet_NaN();
+            return;
+        }
         double total = sh_acc[warp][0];
         for (int q = 1; q < LANES; ++q) {
             total += sh_acc[warp][q];
@@ -3535,7 +3577,7 @@ void biot_savart_open_polyline_eval_cuda(
                     detail::biot_savart_open_polyline_eval_split_kernel<Real, R, false, true, kBlock, kBlock>
                         <<<bgrid, kBlock, 0, stream.native_handle()>>>(
                             targets, sources, target_core, out, include_segments, include_rays);
-                } else {
+                } else if constexpr (!std::is_same_v<Real, double>) {
                     detail::biot_savart_open_polyline_eval_split_kernel<Real, R, true, false, kBlock, kBlock>
                         <<<bgrid, kBlock, 0, stream.native_handle()>>>(
                             targets, sources, target_core, out, include_segments, include_rays);
@@ -3546,7 +3588,7 @@ void biot_savart_open_polyline_eval_cuda(
                 detail::biot_savart_open_polyline_eval_split_kernel<Real, R, false, true, kBlock>
                     <<<split_grid, kBlock, 0, stream.native_handle()>>>(
                         targets, sources, target_core, out, include_segments, include_rays);
-            } else {
+            } else if constexpr (!std::is_same_v<Real, double>) {
                 detail::biot_savart_open_polyline_eval_split_kernel<Real, R, true, false, kBlock>
                     <<<split_grid, kBlock, 0, stream.native_handle()>>>(
                         targets, sources, target_core, out, include_segments, include_rays);
@@ -3557,7 +3599,7 @@ void biot_savart_open_polyline_eval_cuda(
             detail::biot_savart_open_polyline_eval_kernel<Real, R, false, true>
                 <<<grid, kBlock, 0, stream.native_handle()>>>(
                     targets, sources, target_core, out, include_segments, include_rays);
-        } else {
+        } else if constexpr (!std::is_same_v<Real, double>) {
             detail::biot_savart_open_polyline_eval_kernel<Real, R, true, false>
                 <<<grid, kBlock, 0, stream.native_handle()>>>(
                     targets, sources, target_core, out, include_segments, include_rays);

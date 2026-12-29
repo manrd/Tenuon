@@ -176,6 +176,8 @@ def test_projected_sum_with_special_values(where, value):
         d = (r * r).sum(axis=2) + rc2
         num = (np.cross(np.broadcast_to(axis, r.shape), r) * n[:, None, :]).sum(axis=2)
         ref = np.where(d > 0, num * (g / (2 * np.pi) / d), 0.0).sum(axis=1)
+        if len(p) > 0:
+            ref = np.where(np.isnan(q).any(axis=1), np.nan, ref)
     out = _call(ops.biot_savart_2d_proj, q, n, p, g, tuple(axis), rc2)
     assert np.array_equal(np.isnan(out), np.isnan(ref))
     np.testing.assert_allclose(out, ref, rtol=1e-11, atol=1e-13)

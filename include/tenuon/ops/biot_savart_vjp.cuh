@@ -299,11 +299,11 @@ template <typename Real>
     const auto r1 = p - a;
     const auto r2 = p - b;
     const auto r0 = b - a;
-    const auto c = cross(r1, r2);
-    const Real cr2 = dot(c, c);
     const Real r0sq = dot(r0, r0);
     const Real d1 = dot(r1, r1) + floor;
     const Real d2 = dot(r2, r2) + floor;
+    const auto c = segment_cross(r0, r1, d1, r2, d2);
+    const Real cr2 = dot(c, c);
     const Real n1 = std::sqrt(d1);
     const Real n2 = std::sqrt(d2);
     const Real dot12 = dot(r1, r2);
@@ -358,11 +358,13 @@ TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_seg_scully_vjp(
     const auto r1 = p - a;
     const auto r2 = p - b;
     const auto r0 = b - a;
-    const auto c = cross(r1, r2);
-    const Real cr2 = dot(c, c);
     const Real r0sq = dot(r0, r0);
     const Real d1 = dot(r1, r1) + floor;
     const Real d2 = dot(r2, r2) + floor;
+    const bool use_r1 = (d1 <= d2);
+    const auto r_s = use_r1 ? r1 : r2;
+    const auto c = cross(r0, r_s);
+    const Real cr2 = dot(c, c);
     const Real n1 = std::sqrt(d1);
     const Real n2 = std::sqrt(d2);
     const Real inv_n1 = Real(1) / n1;
@@ -450,8 +452,13 @@ TENUON_HD TENUON_FORCEINLINE tenuon::core::Vec3<Real> eval_seg_scully_vjp(
     gr1 = gr1 + r2 * gdot12 + r1 * s1;
     gr2 = gr2 + r1 * gdot12 + r2 * s2;
     const auto gc = u * k + c * (Real(2) * gcr2);
-    gr1 = gr1 + cross(r2, gc);
-    gr2 = gr2 + cross(gc, r1);
+    gr0 = gr0 + cross(r_s, gc);
+    const auto grs = cross(gc, r0);
+    if (use_r1) {
+        gr1 = gr1 + grs;
+    } else {
+        gr2 = gr2 + grs;
+    }
     gP = gP + gr1 + gr2;
     gA = gA - gr1 - gr0;
     gB = gB + gr0 - gr2;

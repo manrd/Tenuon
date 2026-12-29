@@ -8,9 +8,9 @@
 // floating-point instructions, because the legs of a path share the data of their nodes
 // and because each leg needs only two divisions.
 //
-// Segment between the nodes a and b. With r_a = x_p - x_a, r_b = x_p - x_b, n = |r|,
-// t = r_a . r_b, c = r_a x r_b, L^2 = |x_b - x_a|^2, J = 1 / n_a + 1 / n_b and
-// e = n_a n_b + |t|, the velocity is k c / (4 pi) with
+// Segment between the nodes a and b. With r_a = x_p - x_a, r_b = x_p - x_b, r_0 = x_b - x_a,
+// n = |r|, t = r_a . r_b, c = r_0 x r_s (where r_s is the shorter of r_a and r_b),
+// L^2 = |r_0|^2, J = 1 / n_a + 1 / n_b and e = n_a n_b + |t|, the velocity is k c / (4 pi) with
 //   - t >= 0:  k = J X / (e Z),
 //   - t < 0:   k = J e / Z.
 // For a target between the end planes, X = |c|^2 and Z = |c|^2 + r_c^2 L^2. For a target
@@ -166,16 +166,22 @@ struct CoreRadius {
 };
 
 /// Add the value and the gradients of the segment from node a to node b. u includes the
-/// factor 1 / (4 pi). The gradient with respect to L^2 is not a part of ga and gb: the
-/// function adds twice this derivative to g_length, and the caller multiplies the sum by
-/// x_b - x_a. A segment that is not active, or that has Z = 0, adds nothing.
+/// factor 1 / (4 pi). The cross product uses r_0 = x_b - x_a and the shorter of r_a and r_b
+/// to avoid cancellation on short far segments. The gradient with respect to r_0 from the cross
+/// product is returned in gr0 (the caller subtracts it from a and adds it to b). The gradient
+/// with respect to L^2 is not a part of ga and gb: the function adds twice this derivative to
+/// g_length, and the caller multiplies the sum by x_b - x_a. A segment that is not active, or
+/// that has Z = 0, adds nothing.
 template <typename Real>
 TENUON_HD TENUON_FORCEINLINE void add_segment_vjp(
-    const PathNode<Real>& a, const PathNode<Real>& b, Real length_sq, const CoreRadius<Real>& rc,
-    bool active, const tenuon::core::Vec3<Real>& u, NodeAdjoint<Real>& ga, NodeAdjoint<Real>& gb,
-    PairSums<Real>& sums, Real& g_length) noexcept {
+    const PathNode<Real>& a, const PathNode<Real>& b, const tenuon::core::Vec3<Real>& r0,
+    Real length_sq, const CoreRadius<Real>& rc, bool active, const tenuon::core::Vec3<Real>& u,
+    NodeAdjoint<Real>& ga, NodeAdjoint<Real>& gb, PairSums<Real>& sums,
+    Real& g_length, tenuon::core::Vec3<Real>& gr0) noexcept {
     using M = tenuon::core::Math<Real>;
-    const auto c = fused_cross(a.r, b.r);
+    const bool use_a = a.d <= b.d;
+    const auto r_s = use_a ? a.r : b.r;
+    const auto c = fused_cross(r0, r_s);
     const Real t = fused_dot(a.r, b.r);
     const Real cc = fused_dot(c, c);
     const bool before = a.d < t;
@@ -213,8 +219,14 @@ TENUON_HD TENUON_FORCEINLINE void add_segment_vjp(
     gb.e += after ? f : Real(0);
     const Real fc = outside ? Real(0) : f;
     const auto gc = fused_axpy(u, k, c * fc);
-    ga.g = fused_cross_add(b.r, gc, fused_axpy(b.r, -chi, ga.g));
-    gb.g = fused_cross_add(gc, a.r, fused_axpy(a.r, -chi, gb.g));
+    gr0 = fused_cross(r_s, gc);
+    ga.g = fused_axpy(b.r, -chi, ga.g);
+    gb.g = fused_axpy(a.r, -chi, gb.g);
+    if (use_a) {
+        ga.g = fused_cross_add(gc, r0, ga.g);
+    } else {
+        gb.g = fused_cross_add(gc, r0, gb.g);
+    }
     sums.v = fused_axpy(c, k, sums.v);
     sums.core = M::mul_add(-theta, scale, sums.core);
     g_length = M::mul_add(outside ? Real(0) : -theta, rc.twice, g_length);

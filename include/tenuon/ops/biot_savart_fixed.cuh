@@ -17,6 +17,8 @@
 //
 // The lane sums are combined in a fixed order, so the results are repeatable.
 
+#include <limits>
+
 #include "tenuon/ops/biot_savart_fixed.hpp"
 #include "tenuon/ops/fixed_lanes.cuh"
 
@@ -228,7 +230,10 @@ __global__ void __launch_bounds__(4 * kLanes) biot_savart_2d_proj_fixed_kernel(
 
     TENUON_UNROLL
     for (int t = 0; t < TARGETS; ++t) {
-        const double total = wave_sum(tg[t].total);
+        using M = tenuon::core::Math<double>;
+        const auto pos = targets.load(row(t)).pos;
+        const bool nan_q = (ns > 0) && (M::isnan(pos.x) || M::isnan(pos.y) || M::isnan(pos.z));
+        const double total = wave_sum(nan_q ? std::numeric_limits<double>::quiet_NaN() : tg[t].total);
         if constexpr (SPLIT) {
             if (lane == 0) {
                 sh_sum[wave][t] = total;

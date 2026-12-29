@@ -341,12 +341,24 @@ inline __m256d avx2_eval_stream_const_branch(
     const __m256d eta_raw = _mm256_fnmadd_pd(rx, ty, _mm256_mul_pd(ry, tx));
 
     if (branch == StreamBranch2D::GlobalNegY) {
-        const __m256d val = avx2_eval_stream_const_standard(xi, eta_raw, len);
+        const __m256d at_start = _mm256_and_pd(
+            _mm256_cmp_pd(rx, zero, _CMP_EQ_OQ), _mm256_cmp_pd(ry, zero, _CMP_EQ_OQ));
+        const __m256d xi_s = _mm256_andnot_pd(at_start, xi);
+        const __m256d eta_s = _mm256_andnot_pd(at_start, eta_raw);
+        const __m256d val = avx2_eval_stream_const_standard(xi_s, eta_s, len);
         const __m256d phi_g = avx2_atan2_pd(ry, rx);
         const __m256d phi_l = avx2_atan2_pd(eta_raw, xi);
         const __m256d diff = _mm256_sub_pd(_mm256_sub_pd(phi_g, phi_l), theta);
-        const __m256d k = _mm256_round_pd(
-            _mm256_mul_pd(diff, inv_2pi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256d x = _mm256_mul_pd(diff, inv_2pi);
+        // Round half away from zero to match std::round.
+        const __m256d rne = _mm256_round_pd(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256d eq_half = _mm256_cmp_pd(
+            avx2_abs_pd(_mm256_sub_pd(x, rne)), _mm256_set1_pd(0.5), _CMP_EQ_OQ);
+        const __m256d toward_zero = _mm256_cmp_pd(avx2_abs_pd(rne), avx2_abs_pd(x), _CMP_LT_OQ);
+        const __m256d step = _mm256_or_pd(
+            _mm256_set1_pd(1.0), _mm256_and_pd(x, _mm256_set1_pd(-0.0)));
+        const __m256d k_raw = _mm256_add_pd(rne, _mm256_and_pd(_mm256_and_pd(eq_half, toward_zero), step));
+        const __m256d k = _mm256_andnot_pd(at_start, k_raw);
         const __m256d th_eff = _mm256_fmadd_pd(two_pi, k, theta);
         return _mm256_mul_pd(_mm256_fmadd_pd(th_eff, len, val), inv_2pi);
     }

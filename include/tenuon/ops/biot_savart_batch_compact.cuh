@@ -23,6 +23,7 @@
 // repeatable.
 
 #include <algorithm>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 
@@ -582,6 +583,9 @@ __global__ void __launch_bounds__(kBatchWaves * kLanes) batch_line_sum_compact_k
     }
     __syncthreads();
     // Each wave adds the parts of the four waves for every fourth case.
+    const bool nan_q = (ns > 0) && (tenuon::core::Math<float>::isnan(target.pos.x) ||
+                                    tenuon::core::Math<float>::isnan(target.pos.y) ||
+                                    tenuon::core::Math<float>::isnan(target.pos.z));
     const std::size_t values = static_cast<std::size_t>(args.n_batch) * static_cast<std::size_t>(nt);
     TENUON_UNROLL
     for (int c = 0; c < kBatchCases; c += kBatchWaves) {
@@ -590,9 +594,10 @@ __global__ void __launch_bounds__(kBatchWaves * kLanes) batch_line_sum_compact_k
             const ErrorSum total = add_waves(sh[c + wave][lane]);
             const std::size_t e = static_cast<std::size_t>(k) * static_cast<std::size_t>(nt) + static_cast<std::size_t>(i);
             if (args.parts != nullptr) {
-                args.parts[static_cast<std::size_t>(blockIdx.y) * values + e] = total;
+                args.parts[static_cast<std::size_t>(blockIdx.y) * values + e] =
+                    nan_q ? ErrorSum{std::numeric_limits<double>::quiet_NaN(), 0.0} : total;
             } else {
-                args.out[e] = scaled_value(total, kInv2Pi);
+                args.out[e] = nan_q ? std::numeric_limits<float>::quiet_NaN() : scaled_value(total, kInv2Pi);
             }
         }
     }

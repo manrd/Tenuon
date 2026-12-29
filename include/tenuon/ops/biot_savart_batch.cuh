@@ -354,7 +354,12 @@ void biot_savart_2d_proj_batch_cpu(
         [&](tenuon::core::Index row) {
             const tenuon::core::Index k = row / nt;
             const tenuon::core::Index i = row - k * nt;
+            using M = tenuon::core::Math<Real>;
             const auto tgt = targets.load(i);
+            if (ns > 0 && (M::isnan(tgt.pos.x) || M::isnan(tgt.pos.y) || M::isnan(tgt.pos.z))) {
+                out[row] = std::numeric_limits<Real>::quiet_NaN();
+                return;
+            }
             const std::size_t ax_off = static_cast<std::size_t>(k) * 3U;
             const tenuon::core::Vec3<Real> axis{
                 axis_batch[ax_off], axis_batch[ax_off + 1U], axis_batch[ax_off + 2U]};
@@ -553,7 +558,13 @@ __global__ void biot_savart_2d_proj_batch_kernel(
     }
     const tenuon::core::Index k = k_base + static_cast<tenuon::core::Index>(blockIdx.z);
     const tenuon::core::Index ns = sources.size;
+    using M = tenuon::core::Math<Real>;
     const auto tgt = targets.load(i);
+    if (ns > 0 && (M::isnan(tgt.pos.x) || M::isnan(tgt.pos.y) || M::isnan(tgt.pos.z))) {
+        out[static_cast<std::size_t>(k) * static_cast<std::size_t>(targets.size) +
+            static_cast<std::size_t>(i)] = std::numeric_limits<Real>::quiet_NaN();
+        return;
+    }
     const std::size_t ax_off = static_cast<std::size_t>(k) * 3U;
     const tenuon::core::Vec3<Real> axis{
         axis_batch[ax_off], axis_batch[ax_off + 1U], axis_batch[ax_off + 2U]};

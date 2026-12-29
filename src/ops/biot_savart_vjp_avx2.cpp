@@ -72,10 +72,14 @@ inline void avx2_seg_fwd_4(
     const __m256d r0sq = _mm256_set1_pd(
         (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) + (b.z - a.z) * (b.z - a.z));
 
-    __m256d cx, cy, cz;
-    avx2_cross3(r1x, r1y, r1z, r2x, r2y, r2z, cx, cy, cz);
     const __m256d d1 = _mm256_add_pd(avx2_dot3(r1x, r1y, r1z, r1x, r1y, r1z), floor_v);
     const __m256d d2 = _mm256_add_pd(avx2_dot3(r2x, r2y, r2z, r2x, r2y, r2z), floor_v);
+    const __m256d use_r1 = _mm256_cmp_pd(d1, d2, _CMP_LE_OQ);
+    const __m256d rsx = _mm256_blendv_pd(r2x, r1x, use_r1);
+    const __m256d rsy = _mm256_blendv_pd(r2y, r1y, use_r1);
+    const __m256d rsz = _mm256_blendv_pd(r2z, r1z, use_r1);
+    __m256d cx, cy, cz;
+    avx2_cross3(r0x, r0y, r0z, rsx, rsy, rsz, cx, cy, cz);
     const __m256d n1 = _mm256_sqrt_pd(d1);
     const __m256d n2 = _mm256_sqrt_pd(d2);
     const __m256d n12 = _mm256_mul_pd(n1, n2);
@@ -213,10 +217,14 @@ inline void avx2_seg_vjp_4(
     const __m256d r0sq = _mm256_set1_pd(
         (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) + (b.z - a.z) * (b.z - a.z));
 
-    __m256d cx, cy, cz;
-    avx2_cross3(r1x, r1y, r1z, r2x, r2y, r2z, cx, cy, cz);
     const __m256d d1 = _mm256_add_pd(avx2_dot3(r1x, r1y, r1z, r1x, r1y, r1z), floor_v);
     const __m256d d2 = _mm256_add_pd(avx2_dot3(r2x, r2y, r2z, r2x, r2y, r2z), floor_v);
+    const __m256d use_r1 = _mm256_cmp_pd(d1, d2, _CMP_LE_OQ);
+    const __m256d rsx = _mm256_blendv_pd(r2x, r1x, use_r1);
+    const __m256d rsy = _mm256_blendv_pd(r2y, r1y, use_r1);
+    const __m256d rsz = _mm256_blendv_pd(r2z, r1z, use_r1);
+    __m256d cx, cy, cz;
+    avx2_cross3(r0x, r0y, r0z, rsx, rsy, rsz, cx, cy, cz);
     const __m256d n1 = _mm256_sqrt_pd(d1);
     const __m256d n2 = _mm256_sqrt_pd(d2);
     const __m256d inv_n1 = _mm256_div_pd(one, n1);
@@ -337,11 +345,16 @@ inline void avx2_seg_vjp_4(
     const __m256d gcx = _mm256_fmadd_pd(t_gc, cx, _mm256_mul_pd(k, ux));
     const __m256d gcy = _mm256_fmadd_pd(t_gc, cy, _mm256_mul_pd(k, uy));
     const __m256d gcz = _mm256_fmadd_pd(t_gc, cz, _mm256_mul_pd(k, uz));
-    __m256d cr1x, cr1y, cr1z, cr2x, cr2y, cr2z;
-    avx2_cross3(r2x, r2y, r2z, gcx, gcy, gcz, cr1x, cr1y, cr1z);
-    avx2_cross3(gcx, gcy, gcz, r1x, r1y, r1z, cr2x, cr2y, cr2z);
-    gr1x = _mm256_add_pd(gr1x, cr1x); gr1y = _mm256_add_pd(gr1y, cr1y); gr1z = _mm256_add_pd(gr1z, cr1z);
-    gr2x = _mm256_add_pd(gr2x, cr2x); gr2y = _mm256_add_pd(gr2y, cr2y); gr2z = _mm256_add_pd(gr2z, cr2z);
+    __m256d cr0x, cr0y, cr0z, crsx, crsy, crsz;
+    avx2_cross3(rsx, rsy, rsz, gcx, gcy, gcz, cr0x, cr0y, cr0z);
+    avx2_cross3(gcx, gcy, gcz, r0x, r0y, r0z, crsx, crsy, crsz);
+    gr0x = _mm256_add_pd(gr0x, cr0x); gr0y = _mm256_add_pd(gr0y, cr0y); gr0z = _mm256_add_pd(gr0z, cr0z);
+    gr1x = _mm256_add_pd(gr1x, _mm256_and_pd(use_r1, crsx));
+    gr1y = _mm256_add_pd(gr1y, _mm256_and_pd(use_r1, crsy));
+    gr1z = _mm256_add_pd(gr1z, _mm256_and_pd(use_r1, crsz));
+    gr2x = _mm256_add_pd(gr2x, _mm256_andnot_pd(use_r1, crsx));
+    gr2y = _mm256_add_pd(gr2y, _mm256_andnot_pd(use_r1, crsy));
+    gr2z = _mm256_add_pd(gr2z, _mm256_andnot_pd(use_r1, crsz));
 
     gPx = _mm256_add_pd(gPx, _mm256_add_pd(gr1x, gr2x));
     gPy = _mm256_add_pd(gPy, _mm256_add_pd(gr1y, gr2y));
