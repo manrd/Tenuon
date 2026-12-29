@@ -3337,6 +3337,10 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_eval_mix
 /// block of threads to one target, so a small problem still fills the device.
 inline constexpr std::int64_t kBlockPerTargetMaxTargetsPerSm = 8;
 
+/// Minimum source count before biot_savart_2d_proj_cuda uses one block per target.
+/// Below this threshold, warp-per-target (LANES=32) avoids 128-lane reduction overhead.
+inline constexpr std::int64_t kProj2dBlockPerTargetMinSources = 512;
+
 /// Target count below which the source-split eval kernel is used, per multiprocessor.
 inline constexpr std::int64_t kOpenPolylineSplitTargetsPerSm = 512;
 
@@ -3430,7 +3434,7 @@ void biot_savart_2d_proj_cuda(
         constexpr int kWarps = kBlock / 32;
         if (static_cast<std::int64_t>(targets.size) <
                 detail::kBlockPerTargetMaxTargetsPerSm * tenuon::core::current_device_sm_count() &&
-            sources.size >= kBlock) {
+            sources.size >= detail::kProj2dBlockPerTargetMinSources) {
             if (use_fp64) {
                 detail::biot_savart_2d_proj_split_kernel<Real, kBlock, kBlock, true>
                     <<<static_cast<int>(targets.size), kBlock, 0, stream.native_handle()>>>(
@@ -3495,7 +3499,7 @@ void biot_savart_2d_proj_mixed_f64_f32_cuda(
         constexpr int kWarps = kBlock / 32;
         if (static_cast<std::int64_t>(targets.size) <
                 detail::kBlockPerTargetMaxTargetsPerSm * tenuon::core::current_device_sm_count() &&
-            sources.size >= kBlock) {
+            sources.size >= detail::kProj2dBlockPerTargetMinSources) {
             detail::biot_savart_2d_proj_mixed_f64_f32_split_kernel<kBlock, kBlock>
                 <<<static_cast<int>(targets.size), kBlock, 0, stream.native_handle()>>>(
                     targets, sources, axis, target_core, out);

@@ -2691,6 +2691,47 @@ __global__ void laplace_polygon_velocity_flat_kernel(
     }
 }
 
+/// Flat double-layer matrix set kernel: one thread per (target, polygon) pair.
+/// The fastest index follows the output matrix layout for coalesced writes.
+/// Each pair is independent and compute-bound, so this mapping fills every
+/// multiprocessor even when the target count is small.
+template <typename OutReal, int BLOCK_SIZE, bool ACCUMULATE>
+__global__ void laplace_polygon_double_set_flat_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    Polygon3DView<double> polys,
+    double weight,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double) {
+    const std::int64_t nt = targets.size;
+    const std::int64_t np = polys.size;
+    const std::int64_t total = nt * np;
+    const bool col_major = (out_double.layout == tenuon::core::Layout::ColMajor);
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        tenuon::core::Index i = 0;
+        tenuon::core::Index j = 0;
+        if (col_major) {
+            j = static_cast<tenuon::core::Index>(idx / nt);
+            i = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(j) * nt);
+        } else {
+            i = static_cast<tenuon::core::Index>(idx / np);
+            j = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(i) * np);
+        }
+        const double val = weight * eval_laplace_polygon_double_potential<double>(
+            targets.load(i), polys.at_ref(j), plane_limit, far_field_ratio, far_mode);
+        OutReal& dst = out_double.at(i, j);
+        if constexpr (ACCUMULATE) {
+            dst = static_cast<OutReal>(static_cast<double>(dst) + val);
+        } else {
+            dst = static_cast<OutReal>(val);
+        }
+    }
+}
+
 /// Grid size of a flat pair kernel: enough blocks for every pair, capped at
 /// a few waves of resident blocks (the kernel uses a grid-stride loop).
 inline int flat_pair_grid(std::int64_t total, int block_size) {
@@ -2736,16 +2777,16 @@ void laplace_polygon_double_sets_cuda(
     }
 #else
     constexpr int kBlock = 128;
-    constexpr int kTile = 16;
-    const int grid = static_cast<int>((targets.size + kBlock - 1) / kBlock);
+    const std::int64_t total = static_cast<std::int64_t>(targets.size) * sets[0].size;
+    const int grid = detail::flat_pair_grid(total, kBlock);
     for (tenuon::core::Index s = 0; s < n_sets; ++s) {
         const double w = (weights != nullptr) ? weights[s] : 1.0;
         if (s == 0) {
-            detail::laplace_polygon_double_set_tiled_kernel<OutReal, kBlock, kTile, false>
+            detail::laplace_polygon_double_set_flat_kernel<OutReal, kBlock, false>
                 <<<grid, kBlock, 0, stream.native_handle()>>>(
                     targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
         } else {
-            detail::laplace_polygon_double_set_tiled_kernel<OutReal, kBlock, kTile, true>
+            detail::laplace_polygon_double_set_flat_kernel<OutReal, kBlock, true>
                 <<<grid, kBlock, 0, stream.native_handle()>>>(
                     targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
         }
