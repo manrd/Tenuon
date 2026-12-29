@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-29
+
 ### Added
 
 - AMD ROCm/HIP backend that builds with the ROCm Clang on Linux, WSL2 and native Windows. The tests ran on an RDNA 3 GPU (gfx1101) and on an RDNA 2 GPU (gfx1034). The build, the run rules and the limits are in `docs/rocm.md`.
@@ -17,17 +19,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Load of the GPU code and of the first work memory at import on ROCm. `TENUON_GPU_PRELOAD=0` switches it off.
 - Search for the DLL files of the ROCm packages on Windows, with additional folders from `TENUON_DLL_DIRS`.
 - `scripts/hip_isa_mix.py` (instruction count of a kernel by class) and `scripts/rocm_roofline.py` (kernel rates against the peak rates of the device).
+- `tenuon.capabilities()`, `tenuon.build_info()`, CPU thread and parallel context managers, and public `*_into` operator entry points.
+- `rocm-compile-spill` and `cpu-asan-ubsan` CI jobs in `.github/workflows/ci.yml`, and a `cibuildwheel` CPU wheel workflow in `.github/workflows/wheels.yml`.
 
 ### Changed
 
-- The segment forms of all backends use the cross product of the segment vector and the shorter displacement. The largest error of a single entry far from a short segment falls from 6.6e-9 to 1.5e-15 in float64, and from more than 1 to 6.4e-7 in float32. The gradient operators keep the earlier form.
+- The segment forms of all backends use the cross product of the segment vector and the shorter displacement. The largest error of a single entry far from a short segment falls from 6.6e-9 to 1.5e-15 in float64, and from more than 1 to 6.4e-7 in float32.
+- The VJP operators align their short-far cross product with the forward segment form across CPU, CUDA and ROCm backends.
 - The linear 2D segment operators of all backends use a series beyond four segment lengths. Before, the relative error there was up to 4e-4 in float64 and above 1e-2 in float32.
+- Non-finite operand behavior (NaN and Inf) is unified across CPU, CUDA and ROCm line-integral and 2D segment operators.
+- `laplace_polygon_double_sets` uses a flat CUDA kernel and refined launch grids, and `biot_savart_2d_proj` updates its CUDA small-target split threshold heuristics.
 - `tenuon.ops.DenseLU` is a Python subclass of the extension class. It keeps its streams alive and accepts a right-hand side with one row.
 - `scripts/check_hip_spills.py` reads the resource remarks of ROCm 7. It fails for scratch memory, a dynamic stack, spilled registers, incomplete records and a log without kernels.
 - `benchmarks/bench_ventorum_gate.py --backend rocm` measures each row in a new process, with cold, warm and steady times under equal conditions for all competitors.
 
 ### Fixed
 
+- Freed CUDA device buffers safely on thread exit with a deferred freelist instead of touching destroyed thread-local streams.
+- Preserved PyTorch CUDA stream ordering and lifetime handling in `DenseLU`.
+- Fixed `far_field_mode` consistency and symmetric image `eta_m` handling in the Python wrapper and CPU/GPU kernels.
 - The GPU forms of `biot_savart_open_polyline_vjp` and `biot_savart_2d_proj_vjp` write zero gradients when there is no target or no source (CUDA and ROCm).
 - The GPU matrices of 2D segments use 64-bit output offsets, so a matrix can have more than 2^31 entries.
 - The float64 CPU form of `biot_savart_2d_proj` gave wrong values for three of four targets in Windows builds with MSVC 19.50 (Visual Studio 2026) and `/O2`, if the call had no source groups. This compiler gives wrong code for a loop that fills an array with computed values before a vector load. The AVX2 and AVX-512 forms now use vector operations for these values.

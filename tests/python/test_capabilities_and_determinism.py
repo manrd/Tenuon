@@ -59,8 +59,8 @@ def test_build_info_and_capabilities():
         "fast_math",
     }
     assert expected_info_keys.issubset(info_a.keys())
-    assert info_a["version"] == "0.8.0.dev0"
-    assert tenuon.__version__ == "0.8.0.dev0"
+    assert info_a["version"] == "0.9.8"
+    assert tenuon.__version__ == "0.9.8"
     assert isinstance(info_a["build_id"], str) and len(info_a["build_id"]) > 0
     assert isinstance(info_a["git_commit"], str) and len(info_a["git_commit"]) > 0
     assert isinstance(info_a["backends"], list)
@@ -90,7 +90,7 @@ def test_build_info_and_capabilities():
         "into_operators",
     }
     assert expected_caps_keys.issubset(caps.keys())
-    assert caps["version"] == "0.8.0.dev0"
+    assert caps["version"] == "0.9.8"
     assert caps["build_id"] == info_a["build_id"]
     assert isinstance(caps["cuda_compiled"], bool)
     assert isinstance(caps["cusolver_compiled"], bool)

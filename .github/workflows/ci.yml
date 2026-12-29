@@ -103,3 +103,66 @@ jobs:
             -DTENUON_BUILD_BENCHMARKS=ON
           cmake --build build/cuda-ci -j 2 2>&1 | tee build_cuda.log
           python3 scripts/check_ptxas_spills.py build_cuda.log
+
+  rocm-compile-spill:
+    runs-on: ubuntu-latest
+    container:
+      image: rocm/dev-ubuntu-24.04:7.2.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools and rocBLAS/rocSOLVER dev packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h
+          apt-get update
+          apt-get install -y --no-install-recommends ninja-build cmake python3 rocblas-dev rocsolver-dev
+          rm -rf /var/lib/apt/lists/*
+      - name: Compile all HIP targets and audit zero spills
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --version
+          /opt/rocm/llvm/bin/clang++ --version
+          cmake -S . -B build/rocm-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+            -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+            -DCMAKE_HIP_ARCHITECTURES="gfx1032;gfx1101;gfx1201;gfx90a" \
+            -DTENUON_ENABLE_CUDA=OFF \
+            -DTENUON_ENABLE_ROCM=ON \
+            -DTENUON_ENABLE_ROCSOLVER=ON \
+            -DTENUON_HIP_SPILL_VERBOSE=ON \
+            -DTENUON_WARNINGS_AS_ERRORS=ON \
+            -DTENUON_BUILD_PYTHON=OFF \
+            -DTENUON_BUILD_TESTS=OFF \
+            -DTENUON_BUILD_BENCHMARKS=OFF
+          cmake --build build/rocm-ci -j 2 2>&1 | tee build_rocm.log
+          python3 scripts/check_hip_spills.py build_rocm.log
+
+  cpu-asan-ubsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+      - name: Build C++ tests with ASan and UBSan
+        run: |
+          cmake -S . -B build/asan-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DTENUON_ENABLE_CUDA=OFF \
+            -DTENUON_ENABLE_ROCM=OFF \
+            -DTENUON_WARNINGS_AS_ERRORS=ON \
+            -DTENUON_BUILD_PYTHON=OFF \
+            -DTENUON_BUILD_TESTS=ON \
+            -DTENUON_BUILD_BENCHMARKS=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build/asan-ci
+      - name: Run C++ tests with ASan and UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build/asan-ci --output-on-failure

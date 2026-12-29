@@ -152,7 +152,7 @@ def _preload_gpu_code() -> None:
 
 _preload_gpu_code()
 
-__version__ = "0.8.0.dev0"
+__version__ = "0.9.8"
 
 
 def build_info() -> dict[str, object]:
