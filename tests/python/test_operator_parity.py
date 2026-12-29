@@ -986,7 +986,7 @@ def test_laplace_polygon_double_and_pair_matvec_and_selective_matrices():
         for mu in (mu_1, mu_3, mu_8):
             ref_d = c_a @ mu
             got_d = ops.laplace_polygon_double_matvec(
-                targets, geom_a, mu, far_field_ratio=3.0, far_field_order=ff_order
+                targets, geom_a, mu, far_field_ratio=3.0, far_field_mode=ff_order
             )
             assert got_d.shape == ref_d.shape
             assert _rel(got_d, ref_d) <= 1.0e-12
@@ -995,7 +995,7 @@ def test_laplace_polygon_double_and_pair_matvec_and_selective_matrices():
                 ref_p = (c_a + scale * c_b) @ mu
                 got_p = ops.laplace_polygon_pair_matvec(
                     targets, geom_a, geom_b, scale, mu,
-                    far_field_ratio=3.0, far_field_order=ff_order,
+                    far_field_ratio=3.0, far_field_mode=ff_order,
                 )
                 assert got_p.shape == ref_p.shape
                 assert _rel(got_p, ref_p) <= 1.0e-12
@@ -1003,7 +1003,7 @@ def test_laplace_polygon_double_and_pair_matvec_and_selective_matrices():
         # Preallocated output path and geom_b=None.
         out_buf = np.empty((targets.shape[0], 3), dtype=np.float64)
         ret = ops.laplace_polygon_double_matvec(
-            targets, geom_a, mu_3, far_field_ratio=3.0, far_field_order=ff_order, out=out_buf
+            targets, geom_a, mu_3, far_field_ratio=3.0, far_field_mode=ff_order, out=out_buf
         )
         assert ret is out_buf
         assert _rel(out_buf, c_a @ mu_3) <= 1.0e-12
@@ -1011,10 +1011,36 @@ def test_laplace_polygon_double_and_pair_matvec_and_selective_matrices():
         out_pair = np.empty((targets.shape[0],), dtype=np.float64)
         ret_p = ops.laplace_polygon_pair_matvec(
             targets, geom_a, None, -2.0, mu_1,
-            far_field_ratio=3.0, far_field_order=ff_order, out=out_pair,
+            far_field_ratio=3.0, far_field_mode=ff_order, out=out_pair,
         )
         assert ret_p is out_pair
         assert _rel(out_pair, c_a @ mu_1) <= 1.0e-12
+
+    # Legacy alias far_field_order works and rejects conflicts with far_field_mode.
+    ref_mono = ops.laplace_polygon_double_matvec(
+        targets, geom_a, mu_1, far_field_ratio=3.0, far_field_mode="monopole"
+    )
+    alias_mono = ops.laplace_polygon_double_matvec(
+        targets, geom_a, mu_1, far_field_ratio=3.0, far_field_order="monopole"
+    )
+    assert np.array_equal(alias_mono, ref_mono)
+    alias_pair = ops.laplace_polygon_pair_matvec(
+        targets, geom_a, geom_b, -0.5, mu_1, far_field_ratio=3.0, far_field_order="monopole"
+    )
+    ref_pair = ops.laplace_polygon_pair_matvec(
+        targets, geom_a, geom_b, -0.5, mu_1, far_field_ratio=3.0, far_field_mode="monopole"
+    )
+    assert np.array_equal(alias_pair, ref_pair)
+    with pytest.raises(ValueError, match="Conflicting"):
+        ops.laplace_polygon_double_matvec(
+            targets, geom_a, mu_1,
+            far_field_ratio=3.0, far_field_mode="quadrupole", far_field_order="monopole",
+        )
+    with pytest.raises(ValueError, match="Conflicting"):
+        ops.laplace_polygon_pair_matvec(
+            targets, geom_a, geom_b, -0.5, mu_1,
+            far_field_ratio=3.0, far_field_mode="monopole", far_field_order="quadrupole",
+        )
 
     # Selective matrix validation errors.
     with pytest.raises(ValueError, match="At least one"):

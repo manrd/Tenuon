@@ -644,7 +644,8 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
                 if (has_mirror) {
                     const __m256d ry_m = _mm256_add_pd(py, sy);
                     const __m256d xi_m = _mm256_fnmadd_pd(ry_m, ty, _mm256_mul_pd(rx, tx));
-                    const __m256d eta_m = _mm256_fmadd_pd(ry_m, tx, _mm256_mul_pd(rx, ty));
+                    const __m256d eta_m = avx2_clean_eta_pd(
+                        _mm256_fmadd_pd(ry_m, tx, _mm256_mul_pd(rx, ty)), len, tol);
                     __m256d h1x, h1y, h2x, h2y;
                     avx2_eval_vel_linear_global(
                         xi_m, eta_m, len, inv_len, tx, _mm256_sub_pd(zero, ty), h1x, h1y, h2x, h2y);
@@ -797,7 +798,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                     if (has_mlin) {
                         const __m256d ry_m = _mm256_add_pd(py, sy);
                         const __m256d xi_m = _mm256_fnmadd_pd(ry_m, ty, _mm256_mul_pd(rx, tx));
-                        const __m256d eta_m = _mm256_fmadd_pd(ry_m, tx, _mm256_mul_pd(rx, ty));
+                        const __m256d eta_m = avx2_clean_eta_pd(
+                            _mm256_fmadd_pd(ry_m, tx, _mm256_mul_pd(rx, ty)), len, tol);
                         __m256d h1x, h1y, h2x, h2y;
                         avx2_eval_vel_linear_global(
                             xi_m, eta_m, len, inv_len, tx, _mm256_sub_pd(zero, ty), h1x, h1y, h2x, h2y);
@@ -894,7 +896,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                     if (has_mlin) {
                         const __m256d ry_m = _mm256_add_pd(py, sy);
                         const __m256d xi_m = _mm256_fnmadd_pd(ry_m, ty, _mm256_mul_pd(rx, tx));
-                        const __m256d eta_m = _mm256_fmadd_pd(ry_m, tx, _mm256_mul_pd(rx, ty));
+                        const __m256d eta_m = avx2_clean_eta_pd(
+                            _mm256_fmadd_pd(ry_m, tx, _mm256_mul_pd(rx, ty)), len, tol);
                         __m256d h1x, h1y, h2x, h2y;
                         avx2_eval_vel_linear_global(
                             xi_m, eta_m, len, inv_len, tx, _mm256_sub_pd(zero, ty), h1x, h1y, h2x, h2y);

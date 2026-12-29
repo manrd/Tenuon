@@ -70,13 +70,62 @@ def _dlpack_fast_call(fn):
     return call
 
 
+_dlpack_lu_factorize = _dlpack_fast_call(_ExtensionDenseLU.factorize)
+_dlpack_lu_solve = _dlpack_fast_call(_ExtensionDenseLU.solve)
+
+
 class DenseLU(_ExtensionDenseLU):
     """GPU-resident dense LU factorization and solve with the DLPack fast path."""
 
     __doc__ = _ExtensionDenseLU.__doc__
 
-    factorize = _dlpack_fast_call(_ExtensionDenseLU.factorize)
-    solve = _dlpack_fast_call(_ExtensionDenseLU.solve)
+    def factorize(
+        self,
+        matrix,
+        stream=None,
+        check_singular: bool = True,
+        sync_info: bool = True,
+    ):
+        """Factorize a square ColMajor GPU matrix in place."""
+        return _dlpack_lu_factorize(
+            self,
+            matrix,
+            stream=_coerce_stream(stream),
+            check_singular=check_singular,
+            sync_info=sync_info,
+        )
+
+    def solve(self, rhs, stream=None, trans: bool = False):
+        """Solve ``op(A) * X = B`` in place for a ColMajor GPU rhs matrix."""
+        return _dlpack_lu_solve(self, rhs, stream=_coerce_stream(stream), trans=trans)
+
+    def sync_info(self, stream=None) -> int:
+        """Synchronize the factorization status code from device and return it."""
+        return _ExtensionDenseLU.sync_info(self, stream=_coerce_stream(stream))
+
+    factorize.__doc__ = _ExtensionDenseLU.factorize.__doc__
+    solve.__doc__ = _ExtensionDenseLU.solve.__doc__
+    sync_info.__doc__ = _ExtensionDenseLU.sync_info.__doc__
+
+
+class _DefaultFarFieldMode:
+    def __repr__(self) -> str:
+        return "'quadrupole'"
+
+
+_DEFAULT_FAR_FIELD_MODE = _DefaultFarFieldMode()
+
+
+def _resolve_far_field_mode(far_field_mode, far_field_order: str | None) -> str:
+    """Resolve primary far_field_mode with optional legacy far_field_order alias."""
+    if far_field_order is None:
+        return "quadrupole" if far_field_mode is _DEFAULT_FAR_FIELD_MODE else far_field_mode
+    if far_field_mode is not _DEFAULT_FAR_FIELD_MODE and far_field_mode != far_field_order:
+        raise ValueError(
+            "Conflicting values for far_field_mode and far_field_order: "
+            f"{far_field_mode!r} != {far_field_order!r}."
+        )
+    return far_field_order
 
 
 class _ExtensionProxy:
@@ -1669,7 +1718,8 @@ def laplace_polygon_double_matvec(
     density,
     *,
     far_field_ratio: float = 5.0,
-    far_field_order: str = "quadrupole",
+    far_field_mode: str = _DEFAULT_FAR_FIELD_MODE,
+    far_field_order: str | None = None,
     out=None,
     stream=None,
     num_threads: int | None = None,
@@ -1686,8 +1736,10 @@ def laplace_polygon_double_matvec(
         Double-layer densities of shape ``(N_p,)`` or ``(N_p, K)``, float64.
     far_field_ratio : float, default=5.0
         Strictly positive far-field distance-to-diameter threshold.
-    far_field_order : str, default="quadrupole"
+    far_field_mode : str, default="quadrupole"
         Multipole order: ``"quadrupole"`` or ``"monopole"``.
+    far_field_order : str or None, optional
+        Deprecated alias for *far_field_mode*.
     out : array_like or None, optional
         Preallocated output of shape ``(N_t,)`` or ``(N_t, K)``, float64.
     stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
@@ -1700,6 +1752,7 @@ def laplace_polygon_double_matvec(
     array_like
         Matrix-free double-layer product matching the column rank of *density*.
     """
+    ff_mode = _resolve_far_field_mode(far_field_mode, far_field_order)
     ndim = len(density.shape)
     if ndim not in (1, 2):
         raise ValueError(f"density must have shape (N_p,) or (N_p, K), got {density.shape}.")
@@ -1718,7 +1771,7 @@ def laplace_polygon_double_matvec(
         mu_2d,
         "minus_normal",
         float(far_field_ratio),
-        far_field_order,
+        ff_mode,
         out_2d,
         _coerce_stream(stream),
         _coerce_num_threads(num_threads),
@@ -1736,7 +1789,8 @@ def laplace_polygon_pair_matvec(
     double_density,
     *,
     far_field_ratio: float = 5.0,
-    far_field_order: str = "quadrupole",
+    far_field_mode: str = _DEFAULT_FAR_FIELD_MODE,
+    far_field_order: str | None = None,
     out=None,
     stream=None,
     num_threads: int | None = None,
@@ -1759,8 +1813,10 @@ def laplace_polygon_pair_matvec(
         Double-layer densities of shape ``(N_p,)`` or ``(N_p, K)``, float64.
     far_field_ratio : float, default=5.0
         Strictly positive far-field distance-to-diameter threshold.
-    far_field_order : str, default="quadrupole"
+    far_field_mode : str, default="quadrupole"
         Multipole order: ``"quadrupole"`` or ``"monopole"``.
+    far_field_order : str or None, optional
+        Deprecated alias for *far_field_mode*.
     out : array_like or None, optional
         Preallocated output of shape ``(N_t,)`` or ``(N_t, K)``, float64.
     stream : Stream, torch.cuda.Stream, cupy.cuda.Stream, or None, optional
@@ -1773,6 +1829,7 @@ def laplace_polygon_pair_matvec(
     array_like
         Matrix-free paired double-layer product matching the column rank of *double_density*.
     """
+    ff_mode = _resolve_far_field_mode(far_field_mode, far_field_order)
     ndim = len(double_density.shape)
     if ndim not in (1, 2):
         raise ValueError(
@@ -1795,7 +1852,7 @@ def laplace_polygon_pair_matvec(
         mu_2d,
         "minus_normal",
         float(far_field_ratio),
-        far_field_order,
+        ff_mode,
         out_2d,
         _coerce_stream(stream),
         _coerce_num_threads(num_threads),

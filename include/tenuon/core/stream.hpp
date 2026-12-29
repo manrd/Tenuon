@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -73,16 +74,26 @@ public:
     [[nodiscard]] std::uintptr_t raw_handle() const noexcept {
         return reinterpret_cast<std::uintptr_t>(handle_);
     }
+    /// Return the shared liveness token for an owned or thread-cached GPU stream.
+    /// Null for CPU streams and non-owning external streams.
+    [[nodiscard]] const std::shared_ptr<std::atomic<bool>>& alive_token() const noexcept {
+        return alive_;
+    }
 
 private:
-    Stream(NativeHandle handle, Backend backend, bool owned) noexcept
-        : handle_(handle), backend_(backend), owned_(owned) {}
+    Stream(
+        NativeHandle handle,
+        Backend backend,
+        bool owned,
+        std::shared_ptr<std::atomic<bool>> alive = nullptr) noexcept
+        : handle_(handle), backend_(backend), owned_(owned), alive_(std::move(alive)) {}
 
     void release() noexcept;
 
     NativeHandle handle_ = nullptr;
     Backend backend_ = Backend::Cpu;
     bool owned_ = false;
+    std::shared_ptr<std::atomic<bool>> alive_;
 };
 
 /// Verify that stream is a valid non-null CUDA stream before any CUDA operation.

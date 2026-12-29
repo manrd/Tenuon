@@ -684,13 +684,13 @@ def test_laplace_double_pair_matvec_and_selective_matrices_cuda(m, n_cols, ff_or
     tg, dg = _gpu(targets), _gpu(density)
 
     ref_d = ops.laplace_polygon_double_matvec(
-        targets, ga, density, far_field_ratio=4.0, far_field_order=ff_order
+        targets, ga, density, far_field_ratio=4.0, far_field_mode=ff_order
     )
     got_d = ops.laplace_polygon_double_matvec(
-        tg, gag, dg, far_field_ratio=4.0, far_field_order=ff_order
+        tg, gag, dg, far_field_ratio=4.0, far_field_mode=ff_order
     )
     again_d = ops.laplace_polygon_double_matvec(
-        tg, gag, dg, far_field_ratio=4.0, far_field_order=ff_order
+        tg, gag, dg, far_field_ratio=4.0, far_field_mode=ff_order
     )
     assert _rel(got_d, ref_d) <= 1.0e-12
     assert torch.equal(got_d, again_d)
@@ -699,11 +699,11 @@ def test_laplace_double_pair_matvec_and_selective_matrices_cuda(m, n_cols, ff_or
         for scale in (1.25, -0.75):
             ref_p = ops.laplace_polygon_pair_matvec(
                 targets, ga, geom_b, scale, density,
-                far_field_ratio=4.0, far_field_order=ff_order,
+                far_field_ratio=4.0, far_field_mode=ff_order,
             )
             got_p = ops.laplace_polygon_pair_matvec(
                 tg, gag, geom_bg, scale, dg,
-                far_field_ratio=4.0, far_field_order=ff_order,
+                far_field_ratio=4.0, far_field_mode=ff_order,
             )
             assert _rel(got_p, ref_p) <= 1.0e-12
 

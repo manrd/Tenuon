@@ -387,3 +387,124 @@ np.savez(sys.argv[1], g1=g1[:, 0, 0], g2=g2[:, 0, 0], g1_raw=g1_raw[:, 0, 0], g2
             )
             np.testing.assert_allclose(g1_cu_raw.cpu().numpy()[4, 0, 0], -0.25, rtol=0.0, atol=1.0e-14)
             np.testing.assert_allclose(g2_cu_raw.cpu().numpy()[4, 0, 0], -0.25, rtol=0.0, atol=1.0e-14)
+
+
+def test_laplace_2d_velocity_linear_mirror_clean_eta_tol():
+    """Reflected image segment snaps eta_m consistently across CPU, scalar, and CUDA."""
+    # Place the source segment at y = 1.0 so its reflected image lies on y = -1.0.
+    # Evaluate targets right around y = -1.0 (eta_m = -1e-14, 0.0, +1e-14).
+    eta_offsets = np.array([-1.0e-14, 0.0, 1.0e-14], dtype=np.float64)
+    targets = np.column_stack([np.full(eta_offsets.shape, 0.5, dtype=np.float64), -1.0 + eta_offsets])
+
+    start8 = np.zeros((8, 2), dtype=np.float64)
+    end8 = np.zeros((8, 2), dtype=np.float64)
+    start8[:, 1] = np.linspace(1.0, 4.0, 8)
+    end8[:, 0] = 1.0
+    end8[:, 1] = start8[:, 1]
+    s1 = np.zeros(8, dtype=np.float64)
+    s2 = np.zeros(8, dtype=np.float64)
+    s1[0] = 1.0
+    s2[0] = -0.5
+
+    def _check(g1, g2, vel, sign):
+        # Subtract the smooth direct contribution to isolate the reflected image jump.
+        direct_1, direct_2 = ops.laplace_2d_segment_velocity_linear(
+            targets, start8[0:1], end8[0:1], mirror_y_sign=0.0
+        )
+        direct_vel = ops.laplace_2d_segment_velocity_eval(
+            targets, start8[0:1], end8[0:1], s1[0:1], s2[0:1], mirror_y_linear_sign=0.0
+        )
+        img_g1 = g1[:, 0, 0] - direct_1[:, 0, 0]
+        img_g2 = g2[:, 0, 0] - direct_2[:, 0, 0]
+        img_vel = vel[:, 0] - direct_vel[:, 0]
+        np.testing.assert_allclose(img_g1, sign * 0.25, rtol=0.0, atol=1.0e-14)
+        np.testing.assert_allclose(img_g2, sign * 0.25, rtol=0.0, atol=1.0e-14)
+        np.testing.assert_allclose(img_vel, sign * 0.25 * (s1[0] + s2[0]), rtol=0.0, atol=1.0e-14)
+        # All three offsets must stay on the same side of the branch cut (no 0.5 jump).
+        assert np.ptp(img_g1) < 1.0e-14
+        assert np.ptp(img_g2) < 1.0e-14
+        assert np.ptp(img_vel) < 1.0e-14
+
+    for sign in (-1.0, 1.0):
+        g1, g2 = ops.laplace_2d_segment_velocity_linear(targets, start8, end8, mirror_y_sign=sign)
+        vel = ops.laplace_2d_segment_velocity_eval(
+            targets, start8, end8, s1, s2, mirror_y_linear_sign=sign
+        )
+        _check(g1, g2, vel, sign)
+
+        # Scalar tail path (n_s = 1).
+        g1_1, g2_1 = ops.laplace_2d_segment_velocity_linear(
+            targets, start8[0:1], end8[0:1], mirror_y_sign=sign
+        )
+        vel_1 = ops.laplace_2d_segment_velocity_eval(
+            targets, start8[0:1], end8[0:1], s1[0:1], s2[0:1], mirror_y_linear_sign=sign
+        )
+        _check(g1_1, g2_1, vel_1, sign)
+        np.testing.assert_allclose(g1[:, 0, 0], g1_1[:, 0, 0], rtol=0.0, atol=1.0e-15)
+
+        # Raw unsnapped mode preserves the opposite branch sign at eta_m = -1e-14.
+        g1_raw, _ = ops.laplace_2d_segment_velocity_linear(
+            targets, start8, end8, mirror_y_sign=sign, clean_eta_tol=0.0
+        )
+        assert g1_raw[0, 0, 0] != g1_raw[2, 0, 0]
+
+    # Verify scalar CPU fallback (TENUON_DISABLE_AVX2=1).
+    import tempfile
+
+    scalar_script = r"""
+import sys
+import numpy as np
+from tenuon import _tenuon, ops
+
+assert not _tenuon.cpu_has_avx2()
+eta_offsets = np.array([-1.0e-14, 0.0, 1.0e-14], dtype=np.float64)
+targets = np.column_stack([np.full(eta_offsets.shape, 0.5, dtype=np.float64), -1.0 + eta_offsets])
+start8 = np.zeros((8, 2), dtype=np.float64)
+end8 = np.zeros((8, 2), dtype=np.float64)
+start8[:, 1] = np.linspace(1.0, 4.0, 8)
+end8[:, 0] = 1.0
+end8[:, 1] = start8[:, 1]
+s1 = np.zeros(8, dtype=np.float64)
+s2 = np.zeros(8, dtype=np.float64)
+s1[0] = 1.0
+s2[0] = -0.5
+out = {}
+for name, sign in (("neg", -1.0), ("pos", 1.0)):
+    g1, g2 = ops.laplace_2d_segment_velocity_linear(targets, start8, end8, mirror_y_sign=sign)
+    vel = ops.laplace_2d_segment_velocity_eval(targets, start8, end8, s1, s2, mirror_y_linear_sign=sign)
+    out[f"{name}_g1"] = g1[:, 0, 0]
+    out[f"{name}_g2"] = g2[:, 0, 0]
+    out[f"{name}_vel"] = vel[:, 0]
+np.savez(sys.argv[1], **out)
+"""
+    with tempfile.TemporaryDirectory() as td:
+        out_path = os.path.join(td, "scalar_mirror_eta.npz")
+        env = dict(os.environ)
+        env["TENUON_DISABLE_AVX2"] = "1"
+        subprocess.run([sys.executable, "-c", scalar_script, out_path], check=True, env=env)
+        with np.load(out_path) as data:
+            for name, sign in (("neg", -1.0), ("pos", 1.0)):
+                _check(
+                    data[f"{name}_g1"][:, None, None],
+                    data[f"{name}_g2"][:, None, None],
+                    data[f"{name}_vel"][:, None],
+                    sign,
+                )
+
+    # Verify CUDA parity when available.
+    if "cuda" in tenuon.available_backends():
+        torch = pytest.importorskip("torch")
+        if torch.cuda.is_available():
+            t_gpu = torch.from_numpy(targets).cuda()
+            s_gpu = torch.from_numpy(start8).cuda()
+            e_gpu = torch.from_numpy(end8).cuda()
+            s1_gpu = torch.from_numpy(s1).cuda()
+            s2_gpu = torch.from_numpy(s2).cuda()
+            for sign in (-1.0, 1.0):
+                g1_c, g2_c = ops.laplace_2d_segment_velocity_linear(
+                    t_gpu, s_gpu, e_gpu, mirror_y_sign=sign
+                )
+                vel_c = ops.laplace_2d_segment_velocity_eval(
+                    t_gpu, s_gpu, e_gpu, s1_gpu, s2_gpu, mirror_y_linear_sign=sign
+                )
+                _check(g1_c.cpu().numpy(), g2_c.cpu().numpy(), vel_c.cpu().numpy(), sign)

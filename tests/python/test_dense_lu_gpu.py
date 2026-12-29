@@ -220,6 +220,27 @@ def test_solver_accepts_all_tensor_kinds(dtype):
         assert _backward_error(a, bg.cpu().numpy(), b) <= limit
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_torch_cuda_stream_accepted_directly(dtype):
+    """DenseLU accepts a non-default torch.cuda.Stream in factorize, solve, and sync_info."""
+    n = 48
+    rng = np.random.default_rng(17)
+    a = _matrix(rng, n, "random").astype(dtype)
+    b = rng.standard_normal((n, 3)).astype(dtype)
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        ag, bg = _colmajor(a, dtype), _colmajor(b, dtype)
+        lu = ops.DenseLU(dtype)
+        lu.factorize(ag, stream=side, sync_info=False)
+        info = lu.sync_info(stream=side)
+        lu.solve(bg, stream=side)
+    side.synchronize()
+    assert info == 0
+    assert lu.last_info == 0
+    assert not lu.is_singular
+    assert _backward_error(a, bg.cpu().numpy(), b) <= 4.0 * np.sqrt(n) + 4.0
+
+
 def test_solve_before_factorize_and_wrong_arguments():
     lu = ops.DenseLU("float64")
     with pytest.raises((RuntimeError, ValueError)):

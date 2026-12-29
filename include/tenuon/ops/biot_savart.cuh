@@ -3447,6 +3447,7 @@ void biot_savart_2d_proj_mixed_f64_f32_cuda(
 #endif
     constexpr int kBlock = 128;
     constexpr int kTile = 64;
+    (void)kTile;
     if (static_cast<std::int64_t>(targets.size) <
         detail::kOpenPolylineSplitTargetsPerSm * tenuon::core::current_device_sm_count()) {
         constexpr int kWarps = kBlock / 32;

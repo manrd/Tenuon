@@ -543,7 +543,7 @@ TENUON_HD TENUON_FORCEINLINE void eval_vel_linear_pair(
     if (mirror_y_sign != Real(0)) {
         const Real ry_m = py + seg.sy;
         const Real xi_m = rx * seg.tx - ry_m * seg.ty;
-        const Real eta_m = rx * seg.ty + ry_m * seg.tx;
+        const Real eta_m = clean_eta_2d(rx * seg.ty + ry_m * seg.tx, seg.length, clean_eta_tol);
         Real h1x = Real(0);
         Real h1y = Real(0);
         Real h2x = Real(0);

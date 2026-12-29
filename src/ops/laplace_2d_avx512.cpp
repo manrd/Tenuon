@@ -664,7 +664,8 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
                 if (has_mirror) {
                     const __m512d ry_m = _mm512_add_pd(py, sy);
                     const __m512d xi_m = _mm512_fnmadd_pd(ry_m, ty, _mm512_mul_pd(rx, tx));
-                    const __m512d eta_m = _mm512_fmadd_pd(ry_m, tx, _mm512_mul_pd(rx, ty));
+                    const __m512d eta_m = avx512_clean_eta_pd(
+                        _mm512_fmadd_pd(ry_m, tx, _mm512_mul_pd(rx, ty)), len, tol);
                     __m512d h1x, h1y, h2x, h2y;
                     avx512_eval_vel_linear_global(
                         xi_m, eta_m, len, inv_len, tx, _mm512_sub_pd(zero, ty), h1x, h1y, h2x, h2y);
@@ -829,7 +830,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx512(
                     if (has_mlin) {
                         const __m512d ry_m = _mm512_add_pd(py, sy);
                         const __m512d xi_m = _mm512_fnmadd_pd(ry_m, ty, _mm512_mul_pd(rx, tx));
-                        const __m512d eta_m = _mm512_fmadd_pd(ry_m, tx, _mm512_mul_pd(rx, ty));
+                        const __m512d eta_m = avx512_clean_eta_pd(
+                            _mm512_fmadd_pd(ry_m, tx, _mm512_mul_pd(rx, ty)), len, tol);
                         __m512d h1x, h1y, h2x, h2y;
                         avx512_eval_vel_linear_global(
                             xi_m, eta_m, len, inv_len, tx, _mm512_sub_pd(zero, ty), h1x, h1y, h2x, h2y);

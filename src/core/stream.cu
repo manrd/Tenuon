@@ -3,13 +3,38 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "tenuon/core/gpu_pool.hpp"
 
 namespace tenuon::core {
+
+#if TENUON_CUDA_ENABLED
+namespace {
+
+// Pool of retired per-thread blocking CUDA streams, keyed by device ID.
+// Never call cudaStreamDestroy() inside a thread_local destructor on Windows:
+// the MSVC CRT runs thread_local destructors under the loader lock during
+// thread exit, which deadlocks with concurrent CUDA stream-ordered memory pool
+// operations on other threads (reproduced on CUDA 12.6.3 / WDDM).
+// Retired streams are kept alive and reused by later threads on the same device.
+struct CudaBlockingFreelist {
+    std::mutex mutex;
+    std::unordered_map<int, std::vector<Stream::NativeHandle>> streams;
+};
+
+CudaBlockingFreelist& cuda_blocking_freelist() {
+    static auto* fl = new CudaBlockingFreelist();
+    return *fl;
+}
+
+}  // namespace
+#endif
 
 Stream::Stream(Backend backend, bool blocking)
     : handle_(nullptr), backend_(resolve_backend(backend)), owned_(false) {
@@ -18,6 +43,7 @@ Stream::Stream(Backend backend, bool blocking)
         const unsigned int flags = blocking ? cudaStreamDefault : cudaStreamNonBlocking;
         TENUON_GPU_CHECK(cudaStreamCreateWithFlags(&handle_, flags));
         owned_ = true;
+        alive_ = std::make_shared<std::atomic<bool>>(true);
         detail::gpu_pool_add_stream(handle_);
 #else
         (void)blocking;
@@ -28,6 +54,7 @@ Stream::Stream(Backend backend, bool blocking)
         const unsigned int flags = blocking ? hipStreamDefault : hipStreamNonBlocking;
         TENUON_GPU_CHECK(hipStreamCreateWithFlags(&handle_, flags));
         owned_ = true;
+        alive_ = std::make_shared<std::atomic<bool>>(true);
         detail::gpu_pool_add_stream(handle_);
 #else
         (void)blocking;
@@ -50,8 +77,52 @@ Stream Stream::from_external(NativeHandle handle, Backend backend) {
 
 const Stream& Stream::thread_blocking_cuda() {
 #if TENUON_CUDA_ENABLED
-    thread_local Stream cached(Backend::Cuda, /*blocking=*/true);
-    return cached;
+    struct CachedCudaBlockingStream {
+        int device_id = 0;
+        std::shared_ptr<std::atomic<bool>> alive;
+        Stream stream;
+
+        CachedCudaBlockingStream()
+            : alive(std::make_shared<std::atomic<bool>>(true)),
+              stream(Backend::Cpu) {
+            TENUON_GPU_CHECK(cudaGetDevice(&device_id));
+            NativeHandle handle = nullptr;
+            {
+                CudaBlockingFreelist& fl = cuda_blocking_freelist();
+                std::lock_guard<std::mutex> lock(fl.mutex);
+                const auto it = fl.streams.find(device_id);
+                if (it != fl.streams.end() && !it->second.empty()) {
+                    handle = it->second.back();
+                    it->second.pop_back();
+                }
+            }
+            if (handle == nullptr) {
+                TENUON_GPU_CHECK(cudaStreamCreateWithFlags(&handle, cudaStreamDefault));
+                detail::gpu_pool_add_stream(handle);
+            }
+            stream = Stream(handle, Backend::Cuda, /*owned=*/false, alive);
+        }
+
+        ~CachedCudaBlockingStream() noexcept {
+            if (alive != nullptr) {
+                alive->store(false, std::memory_order_release);
+            }
+            const NativeHandle handle = stream.native_handle();
+            if (handle == nullptr) {
+                return;
+            }
+            try {
+                CudaBlockingFreelist& fl = cuda_blocking_freelist();
+                std::lock_guard<std::mutex> lock(fl.mutex);
+                fl.streams[device_id].push_back(handle);
+            } catch (const std::bad_alloc&) {
+                // Keep the handle alive instead of destroying it during thread teardown.
+            }
+        }
+    };
+
+    thread_local CachedCudaBlockingStream cached;
+    return cached.stream;
 #else
     throw std::runtime_error("CUDA backend is not enabled in this build");
 #endif
@@ -83,7 +154,8 @@ Stream::~Stream() noexcept {
 Stream::Stream(Stream&& other) noexcept
     : handle_(std::exchange(other.handle_, nullptr)),
       backend_(std::exchange(other.backend_, Backend::Cpu)),
-      owned_(std::exchange(other.owned_, false)) {}
+      owned_(std::exchange(other.owned_, false)),
+      alive_(std::move(other.alive_)) {}
 
 Stream& Stream::operator=(Stream&& other) noexcept {
     if (this != &other) {
@@ -91,6 +163,7 @@ Stream& Stream::operator=(Stream&& other) noexcept {
         handle_ = std::exchange(other.handle_, nullptr);
         backend_ = std::exchange(other.backend_, Backend::Cpu);
         owned_ = std::exchange(other.owned_, false);
+        alive_ = std::move(other.alive_);
     }
     return *this;
 }
@@ -114,6 +187,10 @@ void Stream::synchronize() const {
 }
 
 void Stream::release() noexcept {
+    if (alive_ != nullptr) {
+        alive_->store(false, std::memory_order_release);
+        alive_.reset();
+    }
     if (owned_ && is_gpu_backend(backend_) && handle_ != nullptr) {
 #if TENUON_GPU_ENABLED
         detail::gpu_destroy_stream(handle_);

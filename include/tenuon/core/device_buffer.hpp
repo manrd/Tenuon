@@ -1,10 +1,12 @@
 // Author: Manuel Alejandro Rodriguez Diaz, PhD
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
@@ -101,7 +103,8 @@ public:
           capacity_(std::exchange(other.capacity_, 0U)),
           backend_(other.backend_),
           device_id_(other.device_id_),
-          alloc_stream_(std::exchange(other.alloc_stream_, nullptr)) {}
+          alloc_stream_(std::exchange(other.alloc_stream_, nullptr)),
+          alloc_stream_alive_(std::move(other.alloc_stream_alive_)) {}
 
     DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
         if (this != &other) {
@@ -112,6 +115,7 @@ public:
             backend_ = other.backend_;
             device_id_ = other.device_id_;
             alloc_stream_ = std::exchange(other.alloc_stream_, nullptr);
+            alloc_stream_alive_ = std::move(other.alloc_stream_alive_);
         }
         return *this;
     }
@@ -130,6 +134,7 @@ public:
         ptr_ = new_ptr;
         capacity_ = new_capacity;
         alloc_stream_ = stream.native_handle();
+        alloc_stream_alive_ = stream.alive_token();
     }
 
     /// Resize logical element count. Never reallocates when new_size <= capacity().
@@ -300,7 +305,9 @@ private:
             // memory is undefined behavior.
             if (stream != nullptr && stream->is_valid_gpu() && stream->backend() == backend_) {
                 detail::gpu_free(ptr_, stream->native_handle());
-            } else if (alloc_stream_ != nullptr) {
+            } else if (
+                alloc_stream_ != nullptr &&
+                (!alloc_stream_alive_ || alloc_stream_alive_->load(std::memory_order_acquire))) {
                 detail::gpu_free(ptr_, alloc_stream_);
             } else {
                 detail::gpu_free(ptr_, nullptr);
@@ -311,6 +318,7 @@ private:
         }
         ptr_ = nullptr;
         alloc_stream_ = nullptr;
+        alloc_stream_alive_.reset();
     }
 
     T* ptr_ = nullptr;
@@ -318,9 +326,10 @@ private:
     std::size_t capacity_ = 0U;
     Backend backend_ = Backend::Cpu;
     int device_id_ = 0;
-    // Raw handle of the allocating stream. If the caller destroys the buffer
-    // without passing a stream, the allocating stream must still be alive.
+    // Raw handle of the allocating stream, guarded by the stream liveness token.
+    // If an owned or thread-cached stream has ended, deallocate falls back to nullptr.
     Stream::NativeHandle alloc_stream_ = nullptr;
+    std::shared_ptr<std::atomic<bool>> alloc_stream_alive_;
 };
 
 }  // namespace tenuon::core
