@@ -350,6 +350,71 @@ __device__ TENUON_FORCEINLINE void vjp_pair_reference(
     }
 }
 
+/// Add the value and gradients of one segment for the ROCm compact kernel. Uses
+/// r_0 = x_1 - x_0 and the shorter of r_a and r_b in the cross product to avoid
+/// cancellation on short far segments. Writes the cross-product gradients straight to
+/// g_pos and acc (recomputing r_0 at the end via next_position) so neither r_0, r_s,
+/// nor gr0 stays live across the scalar math block, keeping VGPR usage spill-free.
+template <typename Real>
+__device__ TENUON_FORCEINLINE void add_segment_vjp_rocm(
+    const PathNode<Real>& a, const PathNode<Real>& b, const tenuon::core::Vec3<Real>& x0,
+    const tenuon::core::Vec3<Real>& x1, int c0, int c1, Real length_sq,
+    const CoreRadius<Real>& rc, bool active, const tenuon::core::Vec3<Real>& u,
+    NodeAdjoint<Real>& ga, NodeAdjoint<Real>& gb, PairSums<Real>& sums,
+    Real& g_length, tenuon::core::Vec3<Real>& g_pos, const VjpSourceSums<Real>& acc) noexcept {
+    using M = tenuon::core::Math<Real>;
+    const auto c = fused_cross(x1 - x0, (a.d <= b.d) ? a.r : b.r);
+    const Real t = fused_dot(a.r, b.r);
+    const Real cc = fused_dot(c, c);
+    const bool before = a.d < t;
+    const bool after = !before & (b.d < t);
+    const bool outside = before | after;
+    const bool acute = !(t < Real(0));
+    const Real e = M::mul_add(a.n, b.n, M::abs(t));
+    const Real scale = outside ? Real(1) : length_sq;
+    const Real x = outside ? (before ? a.d : b.d) : cc;
+    const Real z = M::mul_add(rc.c, scale, x);
+    const Real ie = vjp_reciprocal(e);
+    const Real iz = (active & (z > Real(0))) ? vjp_reciprocal(z) : Real(0);
+
+    const Real gk = fused_dot(u, c);
+    const Real j = a.i + b.i;
+    const Real q = (acute ? ie : e) * iz;
+    const Real qx = acute ? q * x : q;
+    const Real gj = gk * j;
+    const Real k = j * qx;
+    const Real phi = gj * qx;
+    const Real psi = gk * qx;
+    const Real chi = phi * ie;
+    const Real w = gj * q * iz;
+    const Real theta = acute ? w * x : w;
+    const Real f = w * (acute ? rc.twice * scale : Real(-2));
+
+    const Real chi_t = acute ? chi : -chi;
+    ga.s += psi;
+    gb.s += psi;
+    ga.t = M::mul_add(chi_t, b.n, ga.t);
+    gb.t = M::mul_add(chi_t, a.n, gb.t);
+    ga.e += before ? f : Real(0);
+    gb.e += after ? f : Real(0);
+    const Real fc = outside ? Real(0) : f;
+    const auto gc = fused_axpy(u, k, c * fc);
+    sums.v = fused_axpy(c, k, sums.v);
+    sums.core = M::mul_add(-theta, scale, sums.core);
+    g_length = M::mul_add(outside ? Real(0) : -theta, rc.twice, g_length);
+    ga.g = fused_axpy(b.r, -chi, ga.g);
+    gb.g = fused_axpy(a.r, -chi, gb.g);
+    // Exact equivalent of gr0 = r_s x gc plus (gc x r_0) on the closer node:
+    //   dL/dp  += gc x r_0 (uses short r_0 directly, no cancellation)
+    //   dL/dx0 += gc x r_b
+    //   dL/dx1 += r_a x gc
+    // The next_position barrier stops LLVM from keeping r_0 live across the block above.
+    const auto r0_end = next_position(x1, gc.x) - x0;
+    g_pos = fused_cross_add(gc, r0_end, g_pos);
+    acc.add(c0, fused_cross(gc, b.r));
+    acc.add(c1, fused_cross(a.r, gc));
+}
+
 /// Values and gradients of one pair. u and u_side are the adjoint vectors of the path and of
 /// the side legs. Without leg chains, the velocity of the side legs is a part of v_rest. The
 /// result is not zero when some legs need vjp_pair_reference. Such legs add nothing here.
@@ -385,12 +450,9 @@ template <typename Real, PathKind KIND>
                              typename VjpSource<Real, KIND>::Length length,
                              const V3& adjoint, Adjoint& g0, Adjoint& g1, PairSums<Real>& sums, int cell) {
         Real g_length = Real(0);
-        V3 gr0 = V3::zero();
-        add_segment_vjp(n0, n1, x1 - x0, s.length_sq(length), rc, sees(leg, nodes), adjoint,
-                        g0, g1, sums, g_length, gr0);
+        add_segment_vjp_rocm(n0, n1, x0, x1, c0, c1, s.length_sq(length), rc, sees(leg, nodes),
+                             adjoint, g0, g1, sums, g_length, g_pos, acc);
         acc.add(cell, g_length);
-        acc.subtract(c0, gr0);
-        acc.add(c1, gr0);
     };
 
     // First end of the path. The ray starts at the same node as the first leg, except in a
