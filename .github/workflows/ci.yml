@@ -126,6 +126,7 @@ jobs:
           /opt/rocm/llvm/bin/clang++ --version
           cmake -S . -B build/rocm-ci -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/opt/rocm \
             -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
             -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
             -DCMAKE_HIP_ARCHITECTURES="gfx1032;gfx1101;gfx1201;gfx90a" \
