@@ -90,6 +90,10 @@ inline hipError_t cudaGetDevice(int* dev) noexcept {
     return hipGetDevice(dev);
 }
 
+inline hipError_t cudaSetDevice(int dev) noexcept {
+    return hipSetDevice(dev);
+}
+
 inline hipError_t cudaGetLastError() noexcept {
     return hipGetLastError();
 }

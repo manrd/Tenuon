@@ -640,9 +640,9 @@ void test_zero_and_subnormal_components() {
     // Check make_vector when one component is subnormal and another has 0 < ex < 61.
     const double big = std::ldexp(1.0, -1022 + 9);  // exponent field = 10
     const fx::Vector v = fx::make_vector(big, sub_hi, -sub);
-    TENUON_TEST_CHECK(v.hi[1] == 0 && v.lo[1] == 0);
-    TENUON_TEST_CHECK(v.hi[2] == 0 && v.lo[2] == 0);
-    TENUON_TEST_CHECK(v.hi[0] != 0 || v.lo[0] != 0);
+    TENUON_TEST_CHECK(v.d.yh == 0 && v.d.yl == 0);
+    TENUON_TEST_CHECK(v.d.zh == 0 && v.d.zl == 0);
+    TENUON_TEST_CHECK(v.d.xh != 0 || v.d.xl != 0);
 }
 
 }  // namespace
