@@ -134,6 +134,76 @@ void test_block_elim_cpu() {
     tenuon::ops::launch_linear_residual_check_cpu<double>(
         jac.data(), rhs.data(), zero_step.data(), batch, n3, ok, 1);
     TENUON_TEST_CHECK(!ok[0]);
+
+    // Out-of-range order and parent indices must throw std::out_of_range on CPU.
+    auto expect_out_of_range = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        TENUON_TEST_CHECK(threw);
+    };
+    auto expect_invalid_arg = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        TENUON_TEST_CHECK(threw);
+    };
+
+    for (std::int64_t bad_g : {std::int64_t{-1}, std::int64_t{n}}) {
+        std::vector<std::int64_t> bad_order = order;
+        bad_order[1] = bad_g;
+        expect_out_of_range([&]() {
+            tenuon::ops::launch_block3_schur_reduce_cpu<double>(
+                jac.data(), rhs.data(), bad_order.data(), parents.data(),
+                batch, n, a.data(), b.data(), bad, pivots.data(), scale.data(), 1);
+        });
+        expect_out_of_range([&]() {
+            tenuon::ops::launch_block3_schur_rhs_reduce_cpu<double>(
+                jac.data(), rhs.data(), bad_order.data(), parents.data(),
+                b.data(), bad, pivots.data(), scale.data(), batch, n, b_replay.data(), 1);
+        });
+    }
+    for (std::int64_t bad_p : {std::int64_t{-2}, std::int64_t{n}}) {
+        std::vector<std::int64_t> bad_parents = parents;
+        bad_parents[2] = bad_p;
+        expect_out_of_range([&]() {
+            tenuon::ops::launch_block3_schur_reduce_cpu<double>(
+                jac.data(), rhs.data(), order.data(), bad_parents.data(),
+                batch, n, a.data(), b.data(), bad, pivots.data(), scale.data(), 1);
+        });
+        expect_out_of_range([&]() {
+            tenuon::ops::launch_block3_schur_rhs_reduce_cpu<double>(
+                jac.data(), rhs.data(), order.data(), bad_parents.data(),
+                b.data(), bad, pivots.data(), scale.data(), batch, n, b_replay.data(), 1);
+        });
+    }
+
+    // Negative num_threads must throw std::invalid_argument on CPU entry points.
+    expect_invalid_arg([&]() {
+        tenuon::ops::launch_block3_schur_reduce_cpu<double>(
+            jac.data(), rhs.data(), order.data(), parents.data(),
+            batch, n, a.data(), b.data(), bad, pivots.data(), scale.data(), -1);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::launch_block3_schur_rhs_reduce_cpu<double>(
+            jac.data(), rhs.data(), order.data(), parents.data(),
+            b.data(), bad, pivots.data(), scale.data(), batch, n, b_replay.data(), -1);
+    });
+    expect_invalid_arg([&]() {
+        std::vector<double> x1(n, 0.0), rec(n3, 0.0);
+        tenuon::ops::launch_block3_schur_recover_cpu<double>(
+            a.data(), b.data(), x1.data(), bad, batch, n, rec.data(), -1);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::launch_linear_residual_check_cpu<double>(
+            jac.data(), rhs.data(), zero_step.data(), batch, n3, ok, -1);
+    });
 }
 
 void test_laplace_line_singularity_cpu() {
@@ -330,6 +400,93 @@ void test_gpu_smoke() {
     TENUON_TEST_CHECK(std::isnan(h_lof[3]));
     TENUON_TEST_CHECK(std::isnan(h_lof[4]));
     TENUON_TEST_CHECK(std::isnan(h_lof[5]));
+
+    // Block elimination GPU stream validation and out-of-range index guards.
+    auto expect_invalid_arg = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        TENUON_TEST_CHECK(threw);
+    };
+    tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
+    expect_invalid_arg([&]() {
+        tenuon::ops::block3_schur_reduce_cuda<double>(
+            nullptr, nullptr, nullptr, nullptr, 1, 1, nullptr, nullptr, nullptr, nullptr, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::block3_schur_rhs_reduce_cuda<double>(
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::block3_schur_recover_cuda<double>(
+            nullptr, nullptr, nullptr, nullptr, 1, 1, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::sparse_dense_chain_update_cuda<double>(
+            nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::linear_residual_check_cuda<double>(
+            nullptr, nullptr, nullptr, 1, 3, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::block3_schur_reduce_cuda<double>(
+            nullptr, nullptr, nullptr, nullptr, -1, 1, nullptr, nullptr, nullptr, nullptr, nullptr, st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::block3_schur_rhs_reduce_cuda<double>(
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, -1, nullptr, st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::block3_schur_recover_cuda<double>(
+            nullptr, nullptr, nullptr, nullptr, -1, 1, nullptr, st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::sparse_dense_chain_update_cuda<double>(
+            nullptr, nullptr, nullptr, nullptr, nullptr, 1, -1, st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::linear_residual_check_cuda<double>(
+            nullptr, nullptr, nullptr, 1, -3, nullptr, st);
+    });
+
+    const tenuon::core::Index b_cnt = 2;
+    const tenuon::core::Index n_nodes = 3;
+    const tenuon::core::Index n3 = 3 * n_nodes;
+    std::vector<double> h_jac(static_cast<std::size_t>(b_cnt * n3 * n3), 0.0);
+    std::vector<double> h_rhs(static_cast<std::size_t>(b_cnt * n3), 1.0);
+    for (tenuon::core::Index k = 0; k < b_cnt; ++k) {
+        for (tenuon::core::Index i = 0; i < n3; ++i) {
+            h_jac[static_cast<std::size_t>(k * n3 * n3 + i * n3 + i)] = 4.0;
+        }
+    }
+    const std::vector<std::int64_t> h_order = {0, 1, 2, 0, n_nodes, 2};
+    const std::vector<std::int64_t> h_parents = {-1, -1, 0, -1, 1, -1, -1, -1, -2, -1, 1, -1};
+    tenuon::core::DeviceBuffer<double> d_jac(h_jac.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_rhs(h_rhs.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<std::int64_t> d_order(h_order.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<std::int64_t> d_parents(h_parents.size(), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_a(static_cast<std::size_t>(3 * b_cnt * n_nodes * n_nodes), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_b(static_cast<std::size_t>(3 * b_cnt * n_nodes), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<bool> d_bad(static_cast<std::size_t>(b_cnt), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<std::int64_t> d_piv(static_cast<std::size_t>(b_cnt * n_nodes * 2), st, tenuon::test::gpu_backend());
+    tenuon::core::DeviceBuffer<double> d_scl(static_cast<std::size_t>(b_cnt * n_nodes * 6), st, tenuon::test::gpu_backend());
+    d_jac.copy_from_host(h_jac.data(), h_jac.size(), st);
+    d_rhs.copy_from_host(h_rhs.data(), h_rhs.size(), st);
+    d_order.copy_from_host(h_order.data(), h_order.size(), st);
+    d_parents.copy_from_host(h_parents.data(), h_parents.size(), st);
+    tenuon::ops::block3_schur_reduce_cuda<double>(
+        d_jac.data(), d_rhs.data(), d_order.data(), d_parents.data(),
+        b_cnt, n_nodes, d_a.data(), d_b.data(), d_bad.data(), d_piv.data(), d_scl.data(), st);
+    st.synchronize();
+    bool h_bad[2] = {true, false};
+    d_bad.copy_to_host(h_bad, 2U, st);
+    st.synchronize();
+    TENUON_TEST_CHECK(!h_bad[0]);
+    TENUON_TEST_CHECK(h_bad[1]);
 }
 #endif
 

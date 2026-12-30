@@ -14,6 +14,7 @@
 // then use different memory banks.
 
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
 #include "tenuon/core/gpu_compat.hpp"
@@ -63,8 +64,6 @@ __global__ void __launch_bounds__(128) matrix_tile_kernel(LayoutTileArgs<Real> a
     __shared__ Real tile[kEdge][kEdge + 1];
     const int lane = static_cast<int>(threadIdx.x % kRun);
     const int first = fixed::first_lane(static_cast<int>(threadIdx.x / kRun)) * kWaveLines;
-    const Index u0 = static_cast<Index>(blockIdx.x) * kEdge;  // first line of the result
-    const Index v0 = static_cast<Index>(blockIdx.y) * kEdge;  // first entry of these lines
     const auto line_of = [](auto* p, Index line, Index ld, Index begin) {
         return p + static_cast<std::size_t>(line) * static_cast<std::size_t>(ld) + begin;
     };
@@ -78,33 +77,46 @@ __global__ void __launch_bounds__(128) matrix_tile_kernel(LayoutTileArgs<Real> a
         return e < count ? e : static_cast<int>(count - 1);
     };
 
-    const int u[2] = {entry(args.lines - u0, 0), entry(args.lines - u0, 1)};
-    for_wave_lines(lines_before(args.length, v0 + first), [&](int l) {
-        const Real* line = line_of(args.across, v0 + first + l, args.ld_across, u0);
-        Real x0 = line[u[0]];
-        Real x1 = line[u[1]];
-        if constexpr (ADDEND == TileAddend::Across) {
-            const Real* addend = line_of(args.addend, v0 + first + l, args.ld_addend, u0);
-            x0 += addend[u[0]];
-            x1 += addend[u[1]];
+    const std::int64_t n_tiles_x = (static_cast<std::int64_t>(args.lines) + kEdge - 1) / kEdge;
+    const std::int64_t n_tiles_y = (static_cast<std::int64_t>(args.length) + kEdge - 1) / kEdge;
+    for (std::int64_t ty = static_cast<std::int64_t>(blockIdx.y);
+         ty < n_tiles_y;
+         ty += static_cast<std::int64_t>(gridDim.y)) {
+        const Index v0 = static_cast<Index>(ty * kEdge);  // first entry of these lines
+        for (std::int64_t tx = static_cast<std::int64_t>(blockIdx.x);
+             tx < n_tiles_x;
+             tx += static_cast<std::int64_t>(gridDim.x)) {
+            const Index u0 = static_cast<Index>(tx * kEdge);  // first line of the result
+            const int u[2] = {entry(args.lines - u0, 0), entry(args.lines - u0, 1)};
+            for_wave_lines(lines_before(args.length, v0 + first), [&](int l) {
+                const Real* line = line_of(args.across, v0 + first + l, args.ld_across, u0);
+                Real x0 = line[u[0]];
+                Real x1 = line[u[1]];
+                if constexpr (ADDEND == TileAddend::Across) {
+                    const Real* addend = line_of(args.addend, v0 + first + l, args.ld_addend, u0);
+                    x0 += addend[u[0]];
+                    x1 += addend[u[1]];
+                }
+                tile[first + l][u[0]] = x0;
+                tile[first + l][u[1]] = x1;
+            });
+            __syncthreads();
+            const int v[2] = {entry(args.length - v0, 0), entry(args.length - v0, 1)};
+            for_wave_lines(lines_before(args.lines, u0 + first), [&](int l) {
+                Real x0 = tile[v[0]][first + l];
+                Real x1 = tile[v[1]][first + l];
+                if constexpr (ADDEND == TileAddend::Along) {
+                    const Real* addend = line_of(args.addend, u0 + first + l, args.ld_addend, v0);
+                    x0 += addend[v[0]];
+                    x1 += addend[v[1]];
+                }
+                Real* line = line_of(args.out, u0 + first + l, args.ld_out, v0);
+                line[v[0]] = x0;
+                line[v[1]] = x1;
+            });
+            __syncthreads();
         }
-        tile[first + l][u[0]] = x0;
-        tile[first + l][u[1]] = x1;
-    });
-    __syncthreads();
-    const int v[2] = {entry(args.length - v0, 0), entry(args.length - v0, 1)};
-    for_wave_lines(lines_before(args.lines, u0 + first), [&](int l) {
-        Real x0 = tile[v[0]][first + l];
-        Real x1 = tile[v[1]][first + l];
-        if constexpr (ADDEND == TileAddend::Along) {
-            const Real* addend = line_of(args.addend, u0 + first + l, args.ld_addend, v0);
-            x0 += addend[v[0]];
-            x1 += addend[v[1]];
-        }
-        Real* line = line_of(args.out, u0 + first + l, args.ld_out, v0);
-        line[v[0]] = x0;
-        line[v[1]] = x1;
-    });
+    }
 }
 
 /// Launch out = a, or out = a + b if `b` has a pointer, when the large tiles are faster than tiles
@@ -135,8 +147,14 @@ bool launch_large_tiles(
         const bool by_rows = out.layout == tenuon::core::Layout::RowMajor;
         const LayoutTileArgs<Real> args{across.ptr, addend.ptr, out.ptr, across.ld, addend.ld, out.ld,
                                         by_rows ? out.rows : out.cols, by_rows ? out.cols : out.rows};
-        const dim3 grid(static_cast<unsigned int>((args.lines + 63) / 64),
-                        static_cast<unsigned int>((args.length + 63) / 64), 1);
+        constexpr std::int64_t kMaxGridX = 2147483647LL;
+        constexpr std::int64_t kMaxGridY = 65535LL;
+        const std::int64_t n_tiles_x = (static_cast<std::int64_t>(args.lines) + 63) / 64;
+        const std::int64_t n_tiles_y = (static_cast<std::int64_t>(args.length) + 63) / 64;
+        const dim3 grid(
+            static_cast<unsigned int>((n_tiles_x < kMaxGridX) ? n_tiles_x : kMaxGridX),
+            static_cast<unsigned int>((n_tiles_y < kMaxGridY) ? n_tiles_y : kMaxGridY),
+            1);
         const auto queue = stream.native_handle();
         if (!add) {
             matrix_tile_kernel<Real, TileAddend::None><<<grid, 128, 0, queue>>>(args);

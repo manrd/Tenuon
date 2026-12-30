@@ -91,14 +91,42 @@ __device__ __forceinline__ bool block3_prepare_node(
     bool write_factors,
     Block3Node<Real>& out) {
     using M = tenuon::core::Math<Real>;
+    const std::int64_t k64 = k;
     const std::int64_t n = args.n;
     const std::int64_t n3 = 3 * n;
-    const std::int64_t* order = args.order + k * n;
+    const std::int64_t* order = args.order + k64 * n;
     const std::int64_t g = order[i];
+    const auto make_bad_node = [&]() {
+        out.flags = kBlock3Bad;
+        out.node = 0;
+        out.parent_node[0] = -1;
+        out.parent_node[1] = -1;
+        out.inv_pivot[0] = Real(0);
+        out.inv_pivot[1] = Real(0);
+        TENUON_UNROLL
+        for (int c = 0; c < 4; ++c) {
+            out.factor[c] = Real(0);
+        }
+        TENUON_UNROLL
+        for (int r = 0; r < 3; ++r) {
+            out.row[r] = 0;
+            TENUON_UNROLL
+            for (int c = 0; c < 4; ++c) {
+                out.link[r][c] = Real(0);
+            }
+        }
+        return true;
+    };
+    if (g < 0 || g >= n) {
+        return make_bad_node();
+    }
     const std::int64_t g_last = order[(i > 0) ? (i - 1) : 0];
     const std::int64_t g_previous = order[(i > 1) ? (i - 2) : 0];
-    const std::int64_t* parent_ptr = args.parents + 2 * (k * n + g);
+    const std::int64_t* parent_ptr = args.parents + 2 * (k64 * n + g);
     std::int64_t u[2] = {parent_ptr[0], parent_ptr[1]};
+    if (u[0] < -1 || u[0] >= n || u[1] < -1 || u[1] >= n) {
+        return make_bad_node();
+    }
     // Put a parent into the slot of its place in the order.
     const bool exchange = (i > 0 && u[1] == g_last && u[0] != g_last) ||
                           (i > 1 && u[0] == g_previous && u[1] != g_previous);
@@ -109,7 +137,7 @@ __device__ __forceinline__ bool block3_prepare_node(
     }
     // A missing parent reads column zero. Its coefficients become zero after the load.
     const std::int64_t col[2] = {(u[0] >= 0) ? 3 * u[0] : 0, (u[1] >= 0) ? 3 * u[1] : 0};
-    const Real* row = args.jac + (k * n3 + 3 * g) * n3;
+    const Real* row = args.jac + (k64 * n3 + 3 * g) * n3;
 
     Real c0[3];
     Real c1[3];
@@ -132,8 +160,8 @@ __device__ __forceinline__ bool block3_prepare_node(
     int pivot1;
     bool bad = false;
     if constexpr (REPLAY) {
-        const Real* scale = args.scale + 6 * (k * n + g);
-        const std::int64_t* pivots = args.pivots + 2 * (k * n + g);
+        const Real* scale = args.scale + 6 * (k64 * n + g);
+        const std::int64_t* pivots = args.pivots + 2 * (k64 * n + g);
         d0 = scale[0];
         factor[0] = scale[1];
         factor[1] = scale[2];
@@ -163,8 +191,8 @@ __device__ __forceinline__ bool block3_prepare_node(
         factor[3] = (pivot1 == 2) ? e1 : e2;
         if (write_factors) {
             // A failed step leaves zeros, as the CPU code does.
-            Real* scale = args.scale + 6 * (k * n + g);
-            std::int64_t* pivots = args.pivots + 2 * (k * n + g);
+            Real* scale = args.scale + 6 * (k64 * n + g);
+            std::int64_t* pivots = args.pivots + 2 * (k64 * n + g);
             scale[0] = bad0 ? Real(0) : d0;
             scale[1] = bad0 ? Real(0) : factor[0];
             scale[2] = bad0 ? Real(0) : factor[1];
@@ -454,6 +482,12 @@ __global__ void __launch_bounds__(BLOCK) block3_columns_kernel(Block3ColumnsArgs
         }
         if (blockIdx.x == 0 && tid == 0) {
             args.bad[k] = failed;
+        }
+    } else if (failed && active) {
+        for (Index i = 0; i < n; ++i) {
+            result.at(i)[0] = args.b0[case_offset + i];
+            result.at(i)[plane] = args.b0[case_size + case_offset + i];
+            result.at(i)[2 * plane] = args.b0[2 * case_size + case_offset + i];
         }
     }
 }

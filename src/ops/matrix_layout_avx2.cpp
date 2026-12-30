@@ -59,9 +59,11 @@ void matrix_copy_layout_cpu_avx2(
     if (rows <= 0 || cols <= 0) {
         return;
     }
-    if (src.ptr == nullptr) {
-        throw std::invalid_argument("Input matrix pointer must not be null.");
+    validate_const_matrix_layout_shape(src, "src", rows, cols);
+    if (is_identical_matrix_view(src, dst)) {
+        return;
     }
+    validate_matrix_copy_overlap(src, dst);
     if (src.layout == dst.layout) {
         matrix_copy_layout_cpu<double>(src, dst, num_threads);
         return;
@@ -88,15 +90,17 @@ void matrix_copy_layout_cpu_avx2(
                 const tenuon::core::Index r_end4 = r0 + ((r1 - r0) / 4) * 4;
                 for (tenuon::core::Index c = c0; c < c_end4; c += 4) {
                     for (tenuon::core::Index r = r0; r < r_end4; r += 4) {
+                        const std::size_t sld = static_cast<std::size_t>(src.ld);
+                        const std::size_t dld = static_cast<std::size_t>(dst.ld);
                         transpose_4x4_pd(
-                            src.ptr + static_cast<std::size_t>(r + 0) * cols + c,
-                            src.ptr + static_cast<std::size_t>(r + 1) * cols + c,
-                            src.ptr + static_cast<std::size_t>(r + 2) * cols + c,
-                            src.ptr + static_cast<std::size_t>(r + 3) * cols + c,
-                            dst.ptr + static_cast<std::size_t>(c + 0) * rows + r,
-                            dst.ptr + static_cast<std::size_t>(c + 1) * rows + r,
-                            dst.ptr + static_cast<std::size_t>(c + 2) * rows + r,
-                            dst.ptr + static_cast<std::size_t>(c + 3) * rows + r);
+                            src.ptr + static_cast<std::size_t>(r + 0) * sld + c,
+                            src.ptr + static_cast<std::size_t>(r + 1) * sld + c,
+                            src.ptr + static_cast<std::size_t>(r + 2) * sld + c,
+                            src.ptr + static_cast<std::size_t>(r + 3) * sld + c,
+                            dst.ptr + static_cast<std::size_t>(c + 0) * dld + r,
+                            dst.ptr + static_cast<std::size_t>(c + 1) * dld + r,
+                            dst.ptr + static_cast<std::size_t>(c + 2) * dld + r,
+                            dst.ptr + static_cast<std::size_t>(c + 3) * dld + r);
                     }
                     for (tenuon::core::Index cc = c; cc < c + 4; ++cc) {
                         for (tenuon::core::Index r = r_end4; r < r1; ++r) {
@@ -134,15 +138,17 @@ void matrix_copy_layout_cpu_avx2(
                 const tenuon::core::Index c_end4 = c0 + ((c1 - c0) / 4) * 4;
                 for (tenuon::core::Index r = r0; r < r_end4; r += 4) {
                     for (tenuon::core::Index c = c0; c < c_end4; c += 4) {
+                        const std::size_t sld = static_cast<std::size_t>(src.ld);
+                        const std::size_t dld = static_cast<std::size_t>(dst.ld);
                         transpose_4x4_pd(
-                            src.ptr + static_cast<std::size_t>(c + 0) * rows + r,
-                            src.ptr + static_cast<std::size_t>(c + 1) * rows + r,
-                            src.ptr + static_cast<std::size_t>(c + 2) * rows + r,
-                            src.ptr + static_cast<std::size_t>(c + 3) * rows + r,
-                            dst.ptr + static_cast<std::size_t>(r + 0) * cols + c,
-                            dst.ptr + static_cast<std::size_t>(r + 1) * cols + c,
-                            dst.ptr + static_cast<std::size_t>(r + 2) * cols + c,
-                            dst.ptr + static_cast<std::size_t>(r + 3) * cols + c);
+                            src.ptr + static_cast<std::size_t>(c + 0) * sld + r,
+                            src.ptr + static_cast<std::size_t>(c + 1) * sld + r,
+                            src.ptr + static_cast<std::size_t>(c + 2) * sld + r,
+                            src.ptr + static_cast<std::size_t>(c + 3) * sld + r,
+                            dst.ptr + static_cast<std::size_t>(r + 0) * dld + c,
+                            dst.ptr + static_cast<std::size_t>(r + 1) * dld + c,
+                            dst.ptr + static_cast<std::size_t>(r + 2) * dld + c,
+                            dst.ptr + static_cast<std::size_t>(r + 3) * dld + c);
                     }
                     for (tenuon::core::Index rr = r; rr < r + 4; ++rr) {
                         for (tenuon::core::Index c = c_end4; c < c1; ++c) {
@@ -185,35 +191,64 @@ void matrix_add_layout_cpu_avx2(
     if (rows <= 0 || cols <= 0) {
         return;
     }
-    if (a.ptr == nullptr) {
-        throw std::invalid_argument("Input matrix 'a' pointer must not be null.");
-    }
+    validate_const_matrix_layout_shape(a, "a", rows, cols);
+    validate_matrix_add_overlap(a, b, dst);
 
     const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
     if (a.layout == dst.layout && b.layout == dst.layout) {
         constexpr std::size_t kChunkElems = 32768U;
-        const tenuon::core::Index n_chunks =
-            static_cast<tenuon::core::Index>((total + kChunkElems - 1U) / kChunkElems);
-        auto run_chunk = [&](std::size_t begin, std::size_t end) {
+        const double* a_ptr = a.ptr;
+        const double* b_ptr = b.ptr;
+        double* d_ptr = dst.ptr;
+        auto run_span = [&](const double* pa, const double* pb, double* pd, std::size_t begin, std::size_t end) {
             std::size_t idx = begin;
             for (; idx + 4U <= end; idx += 4U) {
-                const __m256d va = _mm256_loadu_pd(a.ptr + idx);
-                const __m256d vb = _mm256_loadu_pd(b.ptr + idx);
-                _mm256_storeu_pd(dst.ptr + idx, _mm256_add_pd(va, vb));
+                const __m256d va = _mm256_loadu_pd(pa + idx);
+                const __m256d vb = _mm256_loadu_pd(pb + idx);
+                _mm256_storeu_pd(pd + idx, _mm256_add_pd(va, vb));
             }
             for (; idx < end; ++idx) {
-                dst.ptr[idx] = a.ptr[idx] + b.ptr[idx];
+                pd[idx] = pa[idx] + pb[idx];
             }
         };
-        if (num_threads == 1 || total < kChunkElems) {
-            run_chunk(0U, total);
+        if (is_compact_matrix(a) && is_compact_matrix(b) && is_compact_matrix(dst)) {
+            const tenuon::core::Index n_chunks =
+                static_cast<tenuon::core::Index>((total + kChunkElems - 1U) / kChunkElems);
+            if (num_threads == 1 || total < kChunkElems) {
+                run_span(a_ptr, b_ptr, d_ptr, 0U, total);
+                return;
+            }
+            tenuon::core::parallel_for(n_chunks, num_threads, [&](tenuon::core::Index chunk_idx) {
+                const std::size_t begin = static_cast<std::size_t>(chunk_idx) * kChunkElems;
+                const std::size_t end =
+                    (begin + kChunkElems <= total) ? (begin + kChunkElems) : total;
+                run_span(a_ptr, b_ptr, d_ptr, begin, end);
+            });
             return;
         }
-        tenuon::core::parallel_for(n_chunks, num_threads, [&](tenuon::core::Index chunk_idx) {
-            const std::size_t begin = static_cast<std::size_t>(chunk_idx) * kChunkElems;
-            const std::size_t end = (begin + kChunkElems <= total) ? (begin + kChunkElems) : total;
-            run_chunk(begin, end);
-        });
+        const tenuon::core::Index outer =
+            (dst.layout == tenuon::core::Layout::RowMajor) ? rows : cols;
+        const tenuon::core::Index inner =
+            (dst.layout == tenuon::core::Layout::RowMajor) ? cols : rows;
+        const std::size_t ald = static_cast<std::size_t>(a.ld);
+        const std::size_t bld = static_cast<std::size_t>(b.ld);
+        const std::size_t dld = static_cast<std::size_t>(dst.ld);
+        const std::size_t inner_sz = static_cast<std::size_t>(inner);
+        auto run_line = [&](tenuon::core::Index o) {
+            run_span(
+                a_ptr + static_cast<std::size_t>(o) * ald,
+                b_ptr + static_cast<std::size_t>(o) * bld,
+                d_ptr + static_cast<std::size_t>(o) * dld,
+                0U,
+                inner_sz);
+        };
+        if (num_threads == 1 || total < kChunkElems || outer <= 1) {
+            for (tenuon::core::Index o = 0; o < outer; ++o) {
+                run_line(o);
+            }
+            return;
+        }
+        tenuon::core::parallel_for(outer, num_threads, run_line);
         return;
     }
 
@@ -241,20 +276,27 @@ void matrix_add_layout_cpu_avx2(
                 const tenuon::core::Index r_end4 = r0 + ((r1 - r0) / 4) * 4;
                 for (tenuon::core::Index c = c0; c < c_end4; c += 4) {
                     for (tenuon::core::Index r = r0; r < r_end4; r += 4) {
-                        const std::size_t o0 = static_cast<std::size_t>(r + 0) * cols + c;
-                        const std::size_t o1 = static_cast<std::size_t>(r + 1) * cols + c;
-                        const std::size_t o2 = static_cast<std::size_t>(r + 2) * cols + c;
-                        const std::size_t o3 = static_cast<std::size_t>(r + 3) * cols + c;
-                        _mm256_store_pd(s0, _mm256_add_pd(_mm256_loadu_pd(a.ptr + o0), _mm256_loadu_pd(b.ptr + o0)));
-                        _mm256_store_pd(s1, _mm256_add_pd(_mm256_loadu_pd(a.ptr + o1), _mm256_loadu_pd(b.ptr + o1)));
-                        _mm256_store_pd(s2, _mm256_add_pd(_mm256_loadu_pd(a.ptr + o2), _mm256_loadu_pd(b.ptr + o2)));
-                        _mm256_store_pd(s3, _mm256_add_pd(_mm256_loadu_pd(a.ptr + o3), _mm256_loadu_pd(b.ptr + o3)));
+                        const std::size_t ald = static_cast<std::size_t>(a.ld);
+                        const std::size_t bld = static_cast<std::size_t>(b.ld);
+                        const std::size_t dld = static_cast<std::size_t>(dst.ld);
+                        const std::size_t ao0 = static_cast<std::size_t>(r + 0) * ald + c;
+                        const std::size_t ao1 = static_cast<std::size_t>(r + 1) * ald + c;
+                        const std::size_t ao2 = static_cast<std::size_t>(r + 2) * ald + c;
+                        const std::size_t ao3 = static_cast<std::size_t>(r + 3) * ald + c;
+                        const std::size_t bo0 = static_cast<std::size_t>(r + 0) * bld + c;
+                        const std::size_t bo1 = static_cast<std::size_t>(r + 1) * bld + c;
+                        const std::size_t bo2 = static_cast<std::size_t>(r + 2) * bld + c;
+                        const std::size_t bo3 = static_cast<std::size_t>(r + 3) * bld + c;
+                        _mm256_store_pd(s0, _mm256_add_pd(_mm256_loadu_pd(a.ptr + ao0), _mm256_loadu_pd(b.ptr + bo0)));
+                        _mm256_store_pd(s1, _mm256_add_pd(_mm256_loadu_pd(a.ptr + ao1), _mm256_loadu_pd(b.ptr + bo1)));
+                        _mm256_store_pd(s2, _mm256_add_pd(_mm256_loadu_pd(a.ptr + ao2), _mm256_loadu_pd(b.ptr + bo2)));
+                        _mm256_store_pd(s3, _mm256_add_pd(_mm256_loadu_pd(a.ptr + ao3), _mm256_loadu_pd(b.ptr + bo3)));
                         transpose_4x4_pd(
                             s0, s1, s2, s3,
-                            dst.ptr + static_cast<std::size_t>(c + 0) * rows + r,
-                            dst.ptr + static_cast<std::size_t>(c + 1) * rows + r,
-                            dst.ptr + static_cast<std::size_t>(c + 2) * rows + r,
-                            dst.ptr + static_cast<std::size_t>(c + 3) * rows + r);
+                            dst.ptr + static_cast<std::size_t>(c + 0) * dld + r,
+                            dst.ptr + static_cast<std::size_t>(c + 1) * dld + r,
+                            dst.ptr + static_cast<std::size_t>(c + 2) * dld + r,
+                            dst.ptr + static_cast<std::size_t>(c + 3) * dld + r);
                     }
                     for (tenuon::core::Index cc = c; cc < c + 4; ++cc) {
                         for (tenuon::core::Index r = r_end4; r < r1; ++r) {
@@ -294,20 +336,27 @@ void matrix_add_layout_cpu_avx2(
                 const tenuon::core::Index c_end4 = c0 + ((c1 - c0) / 4) * 4;
                 for (tenuon::core::Index r = r0; r < r_end4; r += 4) {
                     for (tenuon::core::Index c = c0; c < c_end4; c += 4) {
-                        const std::size_t o0 = static_cast<std::size_t>(c + 0) * rows + r;
-                        const std::size_t o1 = static_cast<std::size_t>(c + 1) * rows + r;
-                        const std::size_t o2 = static_cast<std::size_t>(c + 2) * rows + r;
-                        const std::size_t o3 = static_cast<std::size_t>(c + 3) * rows + r;
-                        _mm256_store_pd(s0, _mm256_add_pd(_mm256_loadu_pd(a.ptr + o0), _mm256_loadu_pd(b.ptr + o0)));
-                        _mm256_store_pd(s1, _mm256_add_pd(_mm256_loadu_pd(a.ptr + o1), _mm256_loadu_pd(b.ptr + o1)));
-                        _mm256_store_pd(s2, _mm256_add_pd(_mm256_loadu_pd(a.ptr + o2), _mm256_loadu_pd(b.ptr + o2)));
-                        _mm256_store_pd(s3, _mm256_add_pd(_mm256_loadu_pd(a.ptr + o3), _mm256_loadu_pd(b.ptr + o3)));
+                        const std::size_t ald = static_cast<std::size_t>(a.ld);
+                        const std::size_t bld = static_cast<std::size_t>(b.ld);
+                        const std::size_t dld = static_cast<std::size_t>(dst.ld);
+                        const std::size_t ao0 = static_cast<std::size_t>(c + 0) * ald + r;
+                        const std::size_t ao1 = static_cast<std::size_t>(c + 1) * ald + r;
+                        const std::size_t ao2 = static_cast<std::size_t>(c + 2) * ald + r;
+                        const std::size_t ao3 = static_cast<std::size_t>(c + 3) * ald + r;
+                        const std::size_t bo0 = static_cast<std::size_t>(c + 0) * bld + r;
+                        const std::size_t bo1 = static_cast<std::size_t>(c + 1) * bld + r;
+                        const std::size_t bo2 = static_cast<std::size_t>(c + 2) * bld + r;
+                        const std::size_t bo3 = static_cast<std::size_t>(c + 3) * bld + r;
+                        _mm256_store_pd(s0, _mm256_add_pd(_mm256_loadu_pd(a.ptr + ao0), _mm256_loadu_pd(b.ptr + bo0)));
+                        _mm256_store_pd(s1, _mm256_add_pd(_mm256_loadu_pd(a.ptr + ao1), _mm256_loadu_pd(b.ptr + bo1)));
+                        _mm256_store_pd(s2, _mm256_add_pd(_mm256_loadu_pd(a.ptr + ao2), _mm256_loadu_pd(b.ptr + bo2)));
+                        _mm256_store_pd(s3, _mm256_add_pd(_mm256_loadu_pd(a.ptr + ao3), _mm256_loadu_pd(b.ptr + bo3)));
                         transpose_4x4_pd(
                             s0, s1, s2, s3,
-                            dst.ptr + static_cast<std::size_t>(r + 0) * cols + c,
-                            dst.ptr + static_cast<std::size_t>(r + 1) * cols + c,
-                            dst.ptr + static_cast<std::size_t>(r + 2) * cols + c,
-                            dst.ptr + static_cast<std::size_t>(r + 3) * cols + c);
+                            dst.ptr + static_cast<std::size_t>(r + 0) * dld + c,
+                            dst.ptr + static_cast<std::size_t>(r + 1) * dld + c,
+                            dst.ptr + static_cast<std::size_t>(r + 2) * dld + c,
+                            dst.ptr + static_cast<std::size_t>(r + 3) * dld + c);
                     }
                     for (tenuon::core::Index rr = r; rr < r + 4; ++rr) {
                         for (tenuon::core::Index c = c_end4; c < c1; ++c) {

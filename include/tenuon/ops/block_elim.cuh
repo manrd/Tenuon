@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "tenuon/core/config.hpp"
@@ -82,11 +83,11 @@ TENUON_HD TENUON_FORCEINLINE void block3_init_rhs_with_parents(
     const Real* jk,
     const Real* rk,
     const Real* b,
-    tenuon::core::Index k,
-    tenuon::core::Index n,
-    tenuon::core::Index n3,
-    tenuon::core::Index b_plane,
-    tenuon::core::Index g,
+    std::int64_t k,
+    std::int64_t n,
+    std::int64_t n3,
+    std::int64_t b_plane,
+    std::int64_t g,
     std::int64_t p_u,
     std::int64_t q_u,
     Real& w0,
@@ -100,26 +101,24 @@ TENUON_HD TENUON_FORCEINLINE void block3_init_rhs_with_parents(
     const Real* jrow2 = jk + (3 * g + 2) * n3;
 
     if (p_u >= 0) {
-        const auto ux = static_cast<tenuon::core::Index>(p_u);
-        const Real b0u = b[k * n + ux];
-        const Real b1u = b[b_plane + k * n + ux];
-        w0 -= jrow0[3 * ux] * b0u;
-        w0 -= jrow0[3 * ux + 2] * b1u;
-        w1 -= jrow1[3 * ux] * b0u;
-        w1 -= jrow1[3 * ux + 2] * b1u;
-        w2 -= jrow2[3 * ux] * b0u;
-        w2 -= jrow2[3 * ux + 2] * b1u;
+        const Real b0u = b[k * n + p_u];
+        const Real b1u = b[b_plane + k * n + p_u];
+        w0 -= jrow0[3 * p_u] * b0u;
+        w0 -= jrow0[3 * p_u + 2] * b1u;
+        w1 -= jrow1[3 * p_u] * b0u;
+        w1 -= jrow1[3 * p_u + 2] * b1u;
+        w2 -= jrow2[3 * p_u] * b0u;
+        w2 -= jrow2[3 * p_u + 2] * b1u;
     }
     if (q_u >= 0) {
-        const auto ux = static_cast<tenuon::core::Index>(q_u);
-        const Real b0u = b[k * n + ux];
-        const Real b1u = b[b_plane + k * n + ux];
-        w0 -= jrow0[3 * ux] * b0u;
-        w0 -= jrow0[3 * ux + 2] * b1u;
-        w1 -= jrow1[3 * ux] * b0u;
-        w1 -= jrow1[3 * ux + 2] * b1u;
-        w2 -= jrow2[3 * ux] * b0u;
-        w2 -= jrow2[3 * ux + 2] * b1u;
+        const Real b0u = b[k * n + q_u];
+        const Real b1u = b[b_plane + k * n + q_u];
+        w0 -= jrow0[3 * q_u] * b0u;
+        w0 -= jrow0[3 * q_u + 2] * b1u;
+        w1 -= jrow1[3 * q_u] * b0u;
+        w1 -= jrow1[3 * q_u + 2] * b1u;
+        w2 -= jrow2[3 * q_u] * b0u;
+        w2 -= jrow2[3 * q_u + 2] * b1u;
     }
 }
 
@@ -160,11 +159,11 @@ void block3_reduce_node_rhs_scalar(
     const Real* jk,
     const Real* rk,
     Real* b,
-    tenuon::core::Index k,
-    tenuon::core::Index n,
-    tenuon::core::Index n3,
-    tenuon::core::Index b_plane,
-    tenuon::core::Index g,
+    std::int64_t k,
+    std::int64_t n,
+    std::int64_t n3,
+    std::int64_t b_plane,
+    std::int64_t g,
     std::int64_t p_u,
     std::int64_t q_u,
     std::int64_t p0,
@@ -188,16 +187,42 @@ TENUON_HD TENUON_FORCEINLINE bool block3_check_row(
     const Real* jac_row,
     Real rhs_val,
     const Real* step_row,
-    tenuon::core::Index n3) noexcept {
+    std::int64_t n3) noexcept {
     Real err = -rhs_val;
     Real scl = std::abs(err);
-    for (tenuon::core::Index j = 0; j < n3; ++j) {
+    for (std::int64_t j = 0; j < n3; ++j) {
         const Real term = jac_row[j] * step_row[j];
         err += term;
         scl += std::abs(term);
     }
     const Real bound = Real(8) * static_cast<Real>(n3 + 1) * std::numeric_limits<Real>::epsilon();
     return tenuon::core::Math<Real>::isfinite(err) && tenuon::core::Math<Real>::isfinite(scl) && std::abs(err) <= bound * scl;
+}
+
+inline void validate_block3_indices_cpu(
+    const std::int64_t* order,
+    const std::int64_t* parents,
+    const bool* bad,
+    std::int64_t batch,
+    std::int64_t n) {
+    for (std::int64_t k = 0; k < batch; ++k) {
+        if (bad != nullptr && bad[k]) {
+            continue;
+        }
+        const std::int64_t* ok = order + k * n;
+        const std::int64_t* pk = parents + k * n * 2;
+        for (std::int64_t i = 0; i < n; ++i) {
+            const std::int64_t g = ok[i];
+            if (g < 0 || g >= n) {
+                throw std::out_of_range("block3 order index is out of range [0, n).");
+            }
+            const std::int64_t p_u = pk[2 * g];
+            const std::int64_t q_u = pk[2 * g + 1];
+            if (p_u < -1 || p_u >= n || q_u < -1 || q_u >= n) {
+                throw std::out_of_range("block3 parent index is out of range [-1, n).");
+            }
+        }
+    }
 }
 
 }  // namespace detail
@@ -219,32 +244,41 @@ inline void block3_schur_reduce_cpu(
     std::int64_t* pivots,
     Real* scale,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    if (batch < 0 || n < 0) {
+        throw std::invalid_argument("block3_schur_reduce_cpu requires non-negative batch and n.");
+    }
     if (batch == 0 || n == 0) {
         return;
     }
-    const tenuon::core::Index n3 = 3 * n;
-    const tenuon::core::Index w_stride = n + 3;
-    const tenuon::core::Index a_plane = batch * n * n;
-    const tenuon::core::Index b_plane = batch * n;
-    const tenuon::core::Index jac_batch = n3 * n3;
-    std::vector<Real> w_all(static_cast<std::size_t>(batch) * 3U * static_cast<std::size_t>(w_stride));
+    const std::int64_t b64 = batch;
+    const std::int64_t n64 = n;
+    const std::int64_t nn = n64 * n64;
+    const std::int64_t n3 = 3 * n64;
+    const std::int64_t w_stride = n64 + 3;
+    const std::int64_t a_plane = b64 * nn;
+    const std::int64_t b_plane = b64 * n64;
+    const std::int64_t jac_batch = n3 * n3;
+    detail::validate_block3_indices_cpu(order, parents, nullptr, b64, n64);
+    std::vector<Real> w_all(static_cast<std::size_t>(b64) * 3U * static_cast<std::size_t>(w_stride));
     const int nt = (batch == 1) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         batch,
         nt,
-        [&](tenuon::core::Index k) {
+        [&](tenuon::core::Index k_idx) {
+            const std::int64_t k = k_idx;
             bad[k] = false;
             Real* w = w_all.data() + static_cast<std::size_t>(k) * 3U * static_cast<std::size_t>(w_stride);
             const Real* jk = jac + k * jac_batch;
             const Real* rk = rhs + k * n3;
-            const std::int64_t* ok = order + k * n;
-            const std::int64_t* pk = parents + k * n * 2;
-            std::int64_t* pivk = pivots + k * n * 2;
-            Real* sclk = scale + k * n * 6;
+            const std::int64_t* ok = order + k * n64;
+            const std::int64_t* pk = parents + k * n64 * 2;
+            std::int64_t* pivk = pivots + k * n64 * 2;
+            Real* sclk = scale + k * n64 * 6;
 
-            for (tenuon::core::Index i = 0; i < n; ++i) {
-                const auto g = static_cast<tenuon::core::Index>(ok[i]);
+            for (std::int64_t i = 0; i < n64; ++i) {
+                const std::int64_t g = ok[i];
                 const std::int64_t p_u = pk[2 * g];
                 const std::int64_t q_u = pk[2 * g + 1];
                 // Zero pivots/scale slots for node g.
@@ -255,12 +289,12 @@ inline void block3_schur_reduce_cpu(
                 }
 
                 for (int r = 0; r < 3; ++r) {
-                    const tenuon::core::Index row = 3 * g + r;
+                    const std::int64_t row = 3 * g + r;
                     const Real* jrow = jk + row * n3;
-                    Real* wr = w + r * w_stride;
+                    Real* wr = w + static_cast<std::int64_t>(r) * w_stride;
                     wr[0] = jrow[3 * g];
                     wr[1] = jrow[3 * g + 2];
-                    for (tenuon::core::Index j = 0; j < n; ++j) {
+                    for (std::int64_t j = 0; j < n64; ++j) {
                         wr[j + 3] = jrow[3 * j + 1];
                     }
                     const std::int64_t u_pair[2] = {p_u, q_u};
@@ -269,12 +303,11 @@ inline void block3_schur_reduce_cpu(
                         if (u < 0) {
                             continue;
                         }
-                        const auto ux = static_cast<tenuon::core::Index>(u);
                         for (int v = 0; v < 2; ++v) {
-                            const Real f = jrow[3 * ux + 2 * v];
+                            const Real f = jrow[3 * u + 2 * v];
                             if (f != Real(0)) {
-                                const Real* a_row = a + v * a_plane + k * n * n + ux * n;
-                                for (tenuon::core::Index j = 0; j < n; ++j) {
+                                const Real* a_row = a + static_cast<std::int64_t>(v) * a_plane + k * nn + u * n64;
+                                for (std::int64_t j = 0; j < n64; ++j) {
                                     wr[j + 3] -= f * a_row[j];
                                 }
                             }
@@ -284,23 +317,23 @@ inline void block3_schur_reduce_cpu(
 
                 for (int v = 0; v < 2; ++v) {
                     int pivot = v;
-                    Real max_abs = std::abs(w[v * w_stride + v]);
+                    Real max_abs = std::abs(w[static_cast<std::int64_t>(v) * w_stride + v]);
                     for (int r = v + 1; r < 3; ++r) {
-                        const Real cand = std::abs(w[r * w_stride + v]);
+                        const Real cand = std::abs(w[static_cast<std::int64_t>(r) * w_stride + v]);
                         if (cand > max_abs) {
                             max_abs = cand;
                             pivot = r;
                         }
                     }
-                    const Real d = w[pivot * w_stride + v];
+                    const Real d = w[static_cast<std::int64_t>(pivot) * w_stride + v];
                     if (d == Real(0) || !tenuon::core::Math<Real>::isfinite(d)) {
                         bad[k] = true;
                         break;
                     }
                     pivk[2 * g + v] = static_cast<std::int64_t>(pivot);
                     sclk[6 * g + 3 * v + v] = d;
-                    Real* wpiv = w + pivot * w_stride;
-                    Real* wv = w + v * w_stride;
+                    Real* wpiv = w + static_cast<std::int64_t>(pivot) * w_stride;
+                    Real* wv = w + static_cast<std::int64_t>(v) * w_stride;
                     wpiv[v] = wv[v];
                     if (v == 0) {
                         const Real x1 = wpiv[1];
@@ -310,20 +343,20 @@ inline void block3_schur_reduce_cpu(
                     // Column 2 (RHS) is reduced by detail::block3_apply_rhs_step
                     // after pivoting so RHS replay matches bit for bit.
                     const Real inv_d = Real(1) / d;
-                    for (tenuon::core::Index j = 3; j < w_stride; ++j) {
+                    for (std::int64_t j = 3; j < w_stride; ++j) {
                         const Real x = wpiv[j];
                         wpiv[j] = wv[j];
                         wv[j] = x * inv_d;
                     }
                     for (int r = 0; r < 3; ++r) {
                         if (r != v) {
-                            Real* wr = w + r * w_stride;
+                            Real* wr = w + static_cast<std::int64_t>(r) * w_stride;
                             const Real f = wr[v];
                             sclk[6 * g + 3 * v + r] = f;
                             if (v == 0) {
                                 wr[1] -= f * wv[1];
                             }
-                            for (tenuon::core::Index jj = 3; jj < w_stride; ++jj) {
+                            for (std::int64_t jj = 3; jj < w_stride; ++jj) {
                                 wr[jj] -= f * wv[jj];
                             }
                         }
@@ -331,26 +364,26 @@ inline void block3_schur_reduce_cpu(
                 }
 
                 if (bad[k]) {
-                    Real* a2 = a + 2 * a_plane + k * n * n;
-                    Real* b2 = b + 2 * b_plane + k * n;
-                    for (tenuon::core::Index idx = 0; idx < n * n; ++idx) {
+                    Real* a2 = a + 2 * a_plane + k * nn;
+                    Real* b2 = b + 2 * b_plane + k * n64;
+                    for (std::int64_t idx = 0; idx < nn; ++idx) {
                         a2[idx] = Real(0);
                     }
-                    for (tenuon::core::Index j = 0; j < n; ++j) {
-                        a2[j * n + j] = Real(1);
+                    for (std::int64_t j = 0; j < n64; ++j) {
+                        a2[j * n64 + j] = Real(1);
                         b2[j] = Real(0);
                     }
                     break;
                 }
 
                 detail::block3_reduce_node_rhs_scalar<Real>(
-                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u,
+                    jk, rk, b, k, n64, n3, b_plane, g, p_u, q_u,
                     pivk[2 * g], pivk[2 * g + 1], sclk + 6 * g);
 
                 for (int r = 0; r < 3; ++r) {
-                    const Real* wr = w + r * w_stride;
-                    Real* a_dst = a + r * a_plane + k * n * n + g * n;
-                    for (tenuon::core::Index j = 0; j < n; ++j) {
+                    const Real* wr = w + static_cast<std::int64_t>(r) * w_stride;
+                    Real* a_dst = a + static_cast<std::int64_t>(r) * a_plane + k * nn + g * n64;
+                    for (std::int64_t j = 0; j < n64; ++j) {
                         a_dst[j] = wr[j + 3];
                     }
                 }
@@ -373,39 +406,47 @@ inline void block3_schur_rhs_reduce_cpu(
     tenuon::core::Index n,
     Real* b,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    if (batch < 0 || n < 0) {
+        throw std::invalid_argument("block3_schur_rhs_reduce_cpu requires non-negative batch and n.");
+    }
     if (batch == 0 || n == 0) {
         return;
     }
-    const tenuon::core::Index n3 = 3 * n;
-    const tenuon::core::Index b_plane = batch * n;
-    const tenuon::core::Index jac_batch = n3 * n3;
-    const int nt = (batch * n < 4096) ? 1 : num_threads;
+    const std::int64_t b64 = batch;
+    const std::int64_t n64 = n;
+    const std::int64_t n3 = 3 * n64;
+    const std::int64_t b_plane = b64 * n64;
+    const std::int64_t jac_batch = n3 * n3;
+    detail::validate_block3_indices_cpu(order, parents, bad, b64, n64);
+    const int nt = (b64 * n64 < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         batch,
         nt,
-        [&](tenuon::core::Index k) {
+        [&](tenuon::core::Index k_idx) {
+            const std::int64_t k = k_idx;
             if (bad[k]) {
-                for (int r = 0; r < 3; ++r) {
-                    for (tenuon::core::Index g = 0; g < n; ++g) {
-                        b[r * b_plane + k * n + g] = b0[r * b_plane + k * n + g];
+                for (std::int64_t r = 0; r < 3; ++r) {
+                    for (std::int64_t g = 0; g < n64; ++g) {
+                        b[r * b_plane + k * n64 + g] = b0[r * b_plane + k * n64 + g];
                     }
                 }
                 return;
             }
             const Real* jk = jac + k * jac_batch;
             const Real* rk = rhs + k * n3;
-            const std::int64_t* ok = order + k * n;
-            const std::int64_t* pk = parents + k * n * 2;
-            const std::int64_t* pivk = pivots + k * n * 2;
-            const Real* sclk = scale + k * n * 6;
+            const std::int64_t* ok = order + k * n64;
+            const std::int64_t* pk = parents + k * n64 * 2;
+            const std::int64_t* pivk = pivots + k * n64 * 2;
+            const Real* sclk = scale + k * n64 * 6;
 
-            for (tenuon::core::Index i = 0; i < n; ++i) {
-                const auto g = static_cast<tenuon::core::Index>(ok[i]);
+            for (std::int64_t i = 0; i < n64; ++i) {
+                const std::int64_t g = ok[i];
                 const std::int64_t p_u = pk[2 * g];
                 const std::int64_t q_u = pk[2 * g + 1];
                 detail::block3_reduce_node_rhs_scalar<Real>(
-                    jk, rk, b, k, n, n3, b_plane, g, p_u, q_u,
+                    jk, rk, b, k, n64, n3, b_plane, g, p_u, q_u,
                     pivk[2 * g], pivk[2 * g + 1], sclk + 6 * g);
             }
         },
@@ -422,37 +463,45 @@ inline void block3_schur_recover_cpu(
     tenuon::core::Index n,
     Real* out,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    if (batch < 0 || n < 0) {
+        throw std::invalid_argument("block3_schur_recover_cpu requires non-negative batch and n.");
+    }
     if (batch == 0 || n == 0) {
         return;
     }
-    const tenuon::core::Index n3 = 3 * n;
-    const tenuon::core::Index a_plane = batch * n * n;
-    const tenuon::core::Index b_plane = batch * n;
-    const int nt = (batch * n * n < 16384) ? 1 : num_threads;
+    const std::int64_t b64 = batch;
+    const std::int64_t n64 = n;
+    const std::int64_t nn = n64 * n64;
+    const std::int64_t n3 = 3 * n64;
+    const std::int64_t a_plane = b64 * nn;
+    const std::int64_t b_plane = b64 * n64;
+    const int nt = (b64 * nn < 16384) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         batch,
         nt,
-        [&](tenuon::core::Index k) {
+        [&](tenuon::core::Index k_idx) {
+            const std::int64_t k = k_idx;
             Real* ok = out + k * n3;
             if (bad[k]) {
-                for (tenuon::core::Index i = 0; i < n3; ++i) {
+                for (std::int64_t i = 0; i < n3; ++i) {
                     ok[i] = Real(0);
                 }
                 return;
             }
-            const Real* xk = x1 + k * n;
-            const Real* a0k = a + k * n * n;
-            const Real* a1k = a + a_plane + k * n * n;
-            const Real* b0k = b + k * n;
-            const Real* b1k = b + b_plane + k * n;
-            for (tenuon::core::Index g = 0; g < n; ++g) {
+            const Real* xk = x1 + k * n64;
+            const Real* a0k = a + k * nn;
+            const Real* a1k = a + a_plane + k * nn;
+            const Real* b0k = b + k * n64;
+            const Real* b1k = b + b_plane + k * n64;
+            for (std::int64_t g = 0; g < n64; ++g) {
                 ok[3 * g + 1] = xk[g];
                 Real v0 = b0k[g];
                 Real v1 = b1k[g];
-                const Real* r0 = a0k + g * n;
-                const Real* r1 = a1k + g * n;
-                for (tenuon::core::Index j = 0; j < n; ++j) {
+                const Real* r0 = a0k + g * n64;
+                const Real* r1 = a1k + g * n64;
+                for (std::int64_t j = 0; j < n64; ++j) {
                     const Real xj = xk[j];
                     v0 -= r0[j] * xj;
                     v1 -= r1[j] * xj;
@@ -474,42 +523,57 @@ inline void sparse_dense_chain_update_cpu(
     tenuon::core::Index batch,
     tenuon::core::Index n,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    if (batch < 0 || n < 0) {
+        throw std::invalid_argument("sparse_dense_chain_update_cpu requires non-negative batch and n.");
+    }
     if (batch == 0 || n == 0) {
         return;
     }
-    const tenuon::core::Index n3 = 3 * n;
-    const tenuon::core::Index total_rows = batch * n3;
-    const int nt = (total_rows * n < 65536) ? 1 : num_threads;
+    const std::int64_t b64 = batch;
+    const std::int64_t n64 = n;
+    const std::int64_t nn = n64 * n64;
+    const std::int64_t n3 = 3 * n64;
+    const std::int64_t total_rows = b64 * n3;
+    const int base_nt = (num_threads > 0) ? num_threads : tenuon::core::default_cpu_threads();
+    const int nt = (total_rows * n64 < 65536) ? 1 : base_nt;
+    const std::int64_t n_chunks64 =
+        (nt == 1) ? 1 : ((total_rows < static_cast<std::int64_t>(nt) * 4) ? total_rows : (static_cast<std::int64_t>(nt) * 4));
+    const std::int64_t chunk_rows = (total_rows + n_chunks64 - 1) / n_chunks64;
 
     tenuon::core::parallel_for(
-        total_rows,
+        static_cast<tenuon::core::Index>(n_chunks64),
         nt,
-        [&](tenuon::core::Index br) {
-            const tenuon::core::Index k_batch = br / n3;
-            Real* jrow = jac + br * n3;
-            const Real* ju_row = ju + br * n;
-            const Real* dx_b = dd_dx + k_batch * n;
-            const Real* du_b = dd_du + k_batch * n;
-            const Real* m_b = mat_m + k_batch * n * n;
-
+        [&](tenuon::core::Index chunk_idx) {
+            const std::int64_t r_start = static_cast<std::int64_t>(chunk_idx) * chunk_rows;
+            const std::int64_t r_end = (r_start + chunk_rows < total_rows) ? (r_start + chunk_rows) : total_rows;
             thread_local std::vector<Real> p;
-            if (p.size() < static_cast<std::size_t>(n)) {
-                p.resize(static_cast<std::size_t>(n));
+            if (p.size() < static_cast<std::size_t>(n64)) {
+                p.resize(static_cast<std::size_t>(n64));
             }
-            for (tenuon::core::Index j = 0; j < n; ++j) {
-                p[static_cast<std::size_t>(j)] = Real(0);
-            }
-            for (tenuon::core::Index k = 0; k < n; ++k) {
-                const Real g = ju_row[k] + jrow[3 * k + 1] * du_b[k];
-                if (g != Real(0)) {
-                    const Real* mk = m_b + k * n;
-                    for (tenuon::core::Index j = 0; j < n; ++j) {
-                        p[static_cast<std::size_t>(j)] += g * mk[j];
+            for (std::int64_t br = r_start; br < r_end; ++br) {
+                const std::int64_t k_batch = br / n3;
+                Real* jrow = jac + br * n3;
+                const Real* ju_row = ju + br * n64;
+                const Real* dx_b = dd_dx + k_batch * n64;
+                const Real* du_b = dd_du + k_batch * n64;
+                const Real* m_b = mat_m + k_batch * nn;
+
+                for (std::int64_t j = 0; j < n64; ++j) {
+                    p[static_cast<std::size_t>(j)] = Real(0);
+                }
+                for (std::int64_t k = 0; k < n64; ++k) {
+                    const Real g = ju_row[k] + jrow[3 * k + 1] * du_b[k];
+                    if (g != Real(0)) {
+                        const Real* mk = m_b + k * n64;
+                        for (std::int64_t j = 0; j < n64; ++j) {
+                            p[static_cast<std::size_t>(j)] += g * mk[j];
+                        }
                     }
                 }
-            }
-            for (tenuon::core::Index j = 0; j < n; ++j) {
-                jrow[3 * j + 1] = jrow[3 * j + 1] * dx_b[j] + p[static_cast<std::size_t>(j)];
+                for (std::int64_t j = 0; j < n64; ++j) {
+                    jrow[3 * j + 1] = jrow[3 * j + 1] * dx_b[j] + p[static_cast<std::size_t>(j)];
+                }
             }
         },
         tenuon::core::CpuSchedule::Static);
@@ -524,24 +588,32 @@ inline void linear_residual_check_cpu(
     tenuon::core::Index n3,
     bool* ok,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
+    if (batch < 0 || n3 < 0) {
+        throw std::invalid_argument("linear_residual_check_cpu requires non-negative batch and n3.");
+    }
     if (batch == 0) {
         return;
     }
-    if (n3 == 0) {
-        for (tenuon::core::Index k = 0; k < batch; ++k) {
+    const std::int64_t b64 = batch;
+    const std::int64_t n3_64 = n3;
+    const std::int64_t n3_sq = n3_64 * n3_64;
+    if (n3_64 == 0) {
+        for (std::int64_t k = 0; k < b64; ++k) {
             ok[k] = true;
         }
         return;
     }
-    const int nt = (batch * n3 * n3 < 65536) ? 1 : num_threads;
+    const int base_nt = (num_threads > 0) ? num_threads : tenuon::core::default_cpu_threads();
+    const int nt = (b64 * n3_sq < 65536) ? 1 : base_nt;
     if (nt == 1) {
-        for (tenuon::core::Index k = 0; k < batch; ++k) {
+        for (std::int64_t k = 0; k < b64; ++k) {
             bool all_ok = true;
-            const Real* jk = jac + k * n3 * n3;
-            const Real* rk = rhs + k * n3;
-            const Real* sk = step + k * n3;
-            for (tenuon::core::Index r = 0; r < n3; ++r) {
-                if (!detail::block3_check_row(jk + r * n3, rk[r], sk, n3)) {
+            const Real* jk = jac + k * n3_sq;
+            const Real* rk = rhs + k * n3_64;
+            const Real* sk = step + k * n3_64;
+            for (std::int64_t r = 0; r < n3_64; ++r) {
+                if (!detail::block3_check_row(jk + r * n3_64, rk[r], sk, n3_64)) {
                     all_ok = false;
                     break;
                 }
@@ -550,22 +622,29 @@ inline void linear_residual_check_cpu(
         }
         return;
     }
-    std::vector<std::uint8_t> row_ok(static_cast<std::size_t>(batch) * static_cast<std::size_t>(n3), 0);
-    const tenuon::core::Index total_rows = batch * n3;
+    const std::int64_t total_rows = b64 * n3_64;
+    std::vector<std::uint8_t> row_ok(static_cast<std::size_t>(total_rows), 0);
+    const std::int64_t n_chunks64 =
+        (total_rows < static_cast<std::int64_t>(nt) * 4) ? total_rows : (static_cast<std::int64_t>(nt) * 4);
+    const std::int64_t chunk_rows = (total_rows + n_chunks64 - 1) / n_chunks64;
     tenuon::core::parallel_for(
-        total_rows,
+        static_cast<tenuon::core::Index>(n_chunks64),
         nt,
-        [&](tenuon::core::Index br) {
-            const tenuon::core::Index k = br / n3;
-            const Real* jrow = jac + br * n3;
-            row_ok[static_cast<std::size_t>(br)] =
-                detail::block3_check_row(jrow, rhs[br], step + k * n3, n3) ? 1U : 0U;
+        [&](tenuon::core::Index chunk_idx) {
+            const std::int64_t r_start = static_cast<std::int64_t>(chunk_idx) * chunk_rows;
+            const std::int64_t r_end = (r_start + chunk_rows < total_rows) ? (r_start + chunk_rows) : total_rows;
+            for (std::int64_t br = r_start; br < r_end; ++br) {
+                const std::int64_t k = br / n3_64;
+                const Real* jrow = jac + br * n3_64;
+                row_ok[static_cast<std::size_t>(br)] =
+                    detail::block3_check_row(jrow, rhs[br], step + k * n3_64, n3_64) ? 1U : 0U;
+            }
         },
         tenuon::core::CpuSchedule::Static);
-    for (tenuon::core::Index k = 0; k < batch; ++k) {
+    for (std::int64_t k = 0; k < b64; ++k) {
         bool all_ok = true;
-        const std::size_t base = static_cast<std::size_t>(k) * static_cast<std::size_t>(n3);
-        for (tenuon::core::Index r = 0; r < n3; ++r) {
+        const std::size_t base = static_cast<std::size_t>(k) * static_cast<std::size_t>(n3_64);
+        for (std::int64_t r = 0; r < n3_64; ++r) {
             if (row_ok[base + static_cast<std::size_t>(r)] == 0U) {
                 all_ok = false;
                 break;
@@ -596,25 +675,28 @@ __global__ void block3_schur_reduce_kernel(
     bool* __restrict__ bad,
     std::int64_t* __restrict__ pivots,
     Real* __restrict__ scale) {
-    const auto k = static_cast<tenuon::core::Index>(blockIdx.x);
-    if (k >= batch) {
+    const std::int64_t k = static_cast<std::int64_t>(blockIdx.x);
+    const std::int64_t b64 = batch;
+    if (k >= b64) {
         return;
     }
-    const tenuon::core::Index n3 = 3 * n;
-    const tenuon::core::Index w_stride = n + 3;
-    const tenuon::core::Index a_plane = batch * n * n;
-    const tenuon::core::Index b_plane = batch * n;
-    const tenuon::core::Index jac_batch = n3 * n3;
-    const auto tid = static_cast<tenuon::core::Index>(threadIdx.x);
-    const auto bdim = static_cast<tenuon::core::Index>(blockDim.x);
+    const std::int64_t n64 = n;
+    const std::int64_t nn = n64 * n64;
+    const std::int64_t n3 = 3 * n64;
+    const std::int64_t w_stride = n64 + 3;
+    const std::int64_t a_plane = b64 * nn;
+    const std::int64_t b_plane = b64 * n64;
+    const std::int64_t jac_batch = n3 * n3;
+    const std::int64_t tid = static_cast<std::int64_t>(threadIdx.x);
+    const std::int64_t bdim = static_cast<std::int64_t>(blockDim.x);
 
     Real* w = workspace + k * 3 * w_stride;
     const Real* jk = jac + k * jac_batch;
     const Real* rk = rhs + k * n3;
-    const std::int64_t* ok = order + k * n;
-    const std::int64_t* pk = parents + k * n * 2;
-    std::int64_t* pivk = pivots + k * n * 2;
-    Real* sclk = scale + k * n * 6;
+    const std::int64_t* ok = order + k * n64;
+    const std::int64_t* pk = parents + k * n64 * 2;
+    std::int64_t* pivk = pivots + k * n64 * 2;
+    Real* sclk = scale + k * n64 * 6;
 
     __shared__ int s_pivot;
     __shared__ int s_bad;
@@ -629,10 +711,34 @@ __global__ void block3_schur_reduce_kernel(
     }
     __syncthreads();
 
-    for (tenuon::core::Index i = 0; i < n; ++i) {
-        const auto g = static_cast<tenuon::core::Index>(ok[i]);
-        const std::int64_t p_u = pk[2 * g];
-        const std::int64_t q_u = pk[2 * g + 1];
+    for (std::int64_t i = 0; i < n64; ++i) {
+        const std::int64_t g = ok[i];
+        std::int64_t p_u = -1;
+        std::int64_t q_u = -1;
+        const bool g_valid = (g >= 0 && g < n64);
+        if (g_valid) {
+            p_u = pk[2 * g];
+            q_u = pk[2 * g + 1];
+        }
+        const bool idx_valid = g_valid && (p_u >= -1 && p_u < n64) && (q_u >= -1 && q_u < n64);
+        if (!idx_valid) {
+            if (tid == 0) {
+                s_bad = 1;
+                bad[k] = true;
+            }
+            __syncthreads();
+            Real* a2 = a + 2 * a_plane + k * nn;
+            Real* b2 = b + 2 * b_plane + k * n64;
+            for (std::int64_t idx = tid; idx < nn; idx += bdim) {
+                a2[idx] = Real(0);
+            }
+            __syncthreads();
+            for (std::int64_t j = tid; j < n64; j += bdim) {
+                a2[j * n64 + j] = Real(1);
+                b2[j] = Real(0);
+            }
+            break;
+        }
 
         if (tid == 0) {
             pivk[2 * g] = 0;
@@ -646,44 +752,40 @@ __global__ void block3_schur_reduce_kernel(
         }
 
         for (int r = 0; r < 3; ++r) {
-            const tenuon::core::Index row = 3 * g + r;
+            const std::int64_t row = 3 * g + r;
             const Real* jrow = jk + row * n3;
-            Real* wr = w + r * w_stride;
+            Real* wr = w + static_cast<std::int64_t>(r) * w_stride;
             if (tid == 0) {
                 wr[0] = jrow[3 * g];
                 wr[1] = jrow[3 * g + 2];
                 Real rhs_v = rk[row];
                 if (p_u >= 0) {
-                    const auto ux = static_cast<tenuon::core::Index>(p_u);
-                    const Real fp0 = jrow[3 * ux];
-                    const Real fp1 = jrow[3 * ux + 2];
-                    if (fp0 != Real(0)) rhs_v -= fp0 * b[k * n + ux];
-                    if (fp1 != Real(0)) rhs_v -= fp1 * b[b_plane + k * n + ux];
+                    const Real fp0 = jrow[3 * p_u];
+                    const Real fp1 = jrow[3 * p_u + 2];
+                    if (fp0 != Real(0)) rhs_v -= fp0 * b[k * n64 + p_u];
+                    if (fp1 != Real(0)) rhs_v -= fp1 * b[b_plane + k * n64 + p_u];
                 }
                 if (q_u >= 0) {
-                    const auto ux = static_cast<tenuon::core::Index>(q_u);
-                    const Real fq0 = jrow[3 * ux];
-                    const Real fq1 = jrow[3 * ux + 2];
-                    if (fq0 != Real(0)) rhs_v -= fq0 * b[k * n + ux];
-                    if (fq1 != Real(0)) rhs_v -= fq1 * b[b_plane + k * n + ux];
+                    const Real fq0 = jrow[3 * q_u];
+                    const Real fq1 = jrow[3 * q_u + 2];
+                    if (fq0 != Real(0)) rhs_v -= fq0 * b[k * n64 + q_u];
+                    if (fq1 != Real(0)) rhs_v -= fq1 * b[b_plane + k * n64 + q_u];
                 }
                 wr[2] = rhs_v;
             }
-            const Real fp0 = (p_u >= 0) ? jrow[3 * static_cast<tenuon::core::Index>(p_u)] : Real(0);
-            const Real fp1 = (p_u >= 0) ? jrow[3 * static_cast<tenuon::core::Index>(p_u) + 2] : Real(0);
-            const Real fq0 = (q_u >= 0) ? jrow[3 * static_cast<tenuon::core::Index>(q_u)] : Real(0);
-            const Real fq1 = (q_u >= 0) ? jrow[3 * static_cast<tenuon::core::Index>(q_u) + 2] : Real(0);
-            for (tenuon::core::Index j = tid; j < n; j += bdim) {
+            const Real fp0 = (p_u >= 0) ? jrow[3 * p_u] : Real(0);
+            const Real fp1 = (p_u >= 0) ? jrow[3 * p_u + 2] : Real(0);
+            const Real fq0 = (q_u >= 0) ? jrow[3 * q_u] : Real(0);
+            const Real fq1 = (q_u >= 0) ? jrow[3 * q_u + 2] : Real(0);
+            for (std::int64_t j = tid; j < n64; j += bdim) {
                 Real val = jrow[3 * j + 1];
                 if (p_u >= 0) {
-                    const auto ux = static_cast<tenuon::core::Index>(p_u);
-                    if (fp0 != Real(0)) val -= fp0 * a[k * n * n + ux * n + j];
-                    if (fp1 != Real(0)) val -= fp1 * a[a_plane + k * n * n + ux * n + j];
+                    if (fp0 != Real(0)) val -= fp0 * a[k * nn + p_u * n64 + j];
+                    if (fp1 != Real(0)) val -= fp1 * a[a_plane + k * nn + p_u * n64 + j];
                 }
                 if (q_u >= 0) {
-                    const auto ux = static_cast<tenuon::core::Index>(q_u);
-                    if (fq0 != Real(0)) val -= fq0 * a[k * n * n + ux * n + j];
-                    if (fq1 != Real(0)) val -= fq1 * a[a_plane + k * n * n + ux * n + j];
+                    if (fq0 != Real(0)) val -= fq0 * a[k * nn + q_u * n64 + j];
+                    if (fq1 != Real(0)) val -= fq1 * a[a_plane + k * nn + q_u * n64 + j];
                 }
                 wr[j + 3] = val;
             }
@@ -693,15 +795,15 @@ __global__ void block3_schur_reduce_kernel(
         for (int v = 0; v < 2; ++v) {
             if (tid == 0) {
                 int piv = v;
-                Real max_abs = std::abs(w[v * w_stride + v]);
+                Real max_abs = std::abs(w[static_cast<std::int64_t>(v) * w_stride + v]);
                 for (int r = v + 1; r < 3; ++r) {
-                    const Real cand = std::abs(w[r * w_stride + v]);
+                    const Real cand = std::abs(w[static_cast<std::int64_t>(r) * w_stride + v]);
                     if (cand > max_abs) {
                         max_abs = cand;
                         piv = r;
                     }
                 }
-                const Real d = w[piv * w_stride + v];
+                const Real d = w[static_cast<std::int64_t>(piv) * w_stride + v];
                 s_pivot = piv;
                 s_d = d;
                 if (d == Real(0) || !tenuon::core::Math<Real>::isfinite(d)) {
@@ -710,7 +812,7 @@ __global__ void block3_schur_reduce_kernel(
                 } else {
                     pivk[2 * g + v] = static_cast<std::int64_t>(piv);
                     sclk[6 * g + 3 * v + v] = d;
-                    w[piv * w_stride + v] = w[v * w_stride + v];
+                    w[static_cast<std::int64_t>(piv) * w_stride + v] = w[static_cast<std::int64_t>(v) * w_stride + v];
                 }
             }
             __syncthreads();
@@ -720,9 +822,9 @@ __global__ void block3_schur_reduce_kernel(
             const int piv = s_pivot;
             const Real d_piv = s_d;
             const Real inv_d = Real(1) / d_piv;
-            Real* wpiv = w + piv * w_stride;
-            Real* wv = w + v * w_stride;
-            for (tenuon::core::Index j = static_cast<tenuon::core::Index>(v + 1) + tid; j < w_stride; j += bdim) {
+            Real* wpiv = w + static_cast<std::int64_t>(piv) * w_stride;
+            Real* wv = w + static_cast<std::int64_t>(v) * w_stride;
+            for (std::int64_t j = static_cast<std::int64_t>(v + 1) + tid; j < w_stride; j += bdim) {
                 const Real x = wpiv[j];
                 wpiv[j] = wv[j];
                 wv[j] = (j < 3) ? (x / d_piv) : (x * inv_d);
@@ -737,7 +839,7 @@ __global__ void block3_schur_reduce_kernel(
                 sclk[6 * g + 3 * v + 2] = s_f2;
             }
             __syncthreads();
-            for (tenuon::core::Index j = static_cast<tenuon::core::Index>(v + 1) + tid; j < w_stride; j += bdim) {
+            for (std::int64_t j = static_cast<std::int64_t>(v + 1) + tid; j < w_stride; j += bdim) {
                 const Real wvj = wv[j];
                 if (v != 0) w[j] -= s_f0 * wvj;
                 if (v != 1) w[w_stride + j] -= s_f1 * wvj;
@@ -747,28 +849,28 @@ __global__ void block3_schur_reduce_kernel(
         }
 
         if (s_bad != 0) {
-            Real* a2 = a + 2 * a_plane + k * n * n;
-            Real* b2 = b + 2 * b_plane + k * n;
-            for (tenuon::core::Index idx = tid; idx < n * n; idx += bdim) {
+            Real* a2 = a + 2 * a_plane + k * nn;
+            Real* b2 = b + 2 * b_plane + k * n64;
+            for (std::int64_t idx = tid; idx < nn; idx += bdim) {
                 a2[idx] = Real(0);
             }
             __syncthreads();
-            for (tenuon::core::Index j = tid; j < n; j += bdim) {
-                a2[j * n + j] = Real(1);
+            for (std::int64_t j = tid; j < n64; j += bdim) {
+                a2[j * n64 + j] = Real(1);
                 b2[j] = Real(0);
             }
             break;
         }
 
         if (tid == 0) {
-            b[k * n + g] = w[2];
-            b[b_plane + k * n + g] = w[w_stride + 2];
-            b[2 * b_plane + k * n + g] = w[2 * w_stride + 2];
+            b[k * n64 + g] = w[2];
+            b[b_plane + k * n64 + g] = w[w_stride + 2];
+            b[2 * b_plane + k * n64 + g] = w[2 * w_stride + 2];
         }
-        for (tenuon::core::Index j = tid; j < n; j += bdim) {
-            a[k * n * n + g * n + j] = w[j + 3];
-            a[a_plane + k * n * n + g * n + j] = w[w_stride + j + 3];
-            a[2 * a_plane + k * n * n + g * n + j] = w[2 * w_stride + j + 3];
+        for (std::int64_t j = tid; j < n64; j += bdim) {
+            a[k * nn + g * n64 + j] = w[j + 3];
+            a[a_plane + k * nn + g * n64 + j] = w[w_stride + j + 3];
+            a[2 * a_plane + k * nn + g * n64 + j] = w[2 * w_stride + j + 3];
         }
         __syncthreads();
     }
@@ -787,31 +889,50 @@ __global__ void block3_schur_rhs_reduce_kernel(
     tenuon::core::Index batch,
     tenuon::core::Index n,
     Real* __restrict__ b) {
-    const auto k = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (k >= batch) {
+    const std::int64_t k = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t b64 = batch;
+    if (k >= b64) {
         return;
     }
-    const tenuon::core::Index n3 = 3 * n;
-    const tenuon::core::Index b_plane = batch * n;
+    const std::int64_t n64 = n;
+    const std::int64_t n3 = 3 * n64;
+    const std::int64_t b_plane = b64 * n64;
+    const std::int64_t jac_batch = n3 * n3;
     if (bad[k]) {
-        for (int r = 0; r < 3; ++r) {
-            for (tenuon::core::Index g = 0; g < n; ++g) {
-                b[r * b_plane + k * n + g] = b0[r * b_plane + k * n + g];
+        for (std::int64_t r = 0; r < 3; ++r) {
+            for (std::int64_t g = 0; g < n64; ++g) {
+                b[r * b_plane + k * n64 + g] = b0[r * b_plane + k * n64 + g];
             }
         }
         return;
     }
-    const Real* jk = jac + k * n3 * n3;
+    const Real* jk = jac + k * jac_batch;
     const Real* rk = rhs + k * n3;
-    const std::int64_t* ok = order + k * n;
-    const std::int64_t* pk = parents + k * n * 2;
-    const std::int64_t* pivk = pivots + k * n * 2;
-    const Real* sclk = scale + k * n * 6;
+    const std::int64_t* ok = order + k * n64;
+    const std::int64_t* pk = parents + k * n64 * 2;
+    const std::int64_t* pivk = pivots + k * n64 * 2;
+    const Real* sclk = scale + k * n64 * 6;
 
-    for (tenuon::core::Index i = 0; i < n; ++i) {
-        const auto g = static_cast<tenuon::core::Index>(ok[i]);
+    for (std::int64_t i = 0; i < n64; ++i) {
+        const std::int64_t g = ok[i];
+        if (g < 0 || g >= n64) {
+            for (std::int64_t r = 0; r < 3; ++r) {
+                for (std::int64_t j = 0; j < n64; ++j) {
+                    b[r * b_plane + k * n64 + j] = b0[r * b_plane + k * n64 + j];
+                }
+            }
+            return;
+        }
         const std::int64_t p_u = pk[2 * g];
         const std::int64_t q_u = pk[2 * g + 1];
+        if (p_u < -1 || p_u >= n64 || q_u < -1 || q_u >= n64) {
+            for (std::int64_t r = 0; r < 3; ++r) {
+                for (std::int64_t j = 0; j < n64; ++j) {
+                    b[r * b_plane + k * n64 + j] = b0[r * b_plane + k * n64 + j];
+                }
+            }
+            return;
+        }
         Real w0 = rk[3 * g];
         Real w1 = rk[3 * g + 1];
         Real w2 = rk[3 * g + 2];
@@ -819,15 +940,14 @@ __global__ void block3_schur_rhs_reduce_kernel(
         const Real* jrow1 = jk + (3 * g + 1) * n3;
         const Real* jrow2 = jk + (3 * g + 2) * n3;
         if (p_u >= 0) {
-            const auto ux = static_cast<tenuon::core::Index>(p_u);
-            const Real b0u = b[k * n + ux];
-            const Real b1u = b[b_plane + k * n + ux];
-            const Real f00 = jrow0[3 * ux];
-            const Real f01 = jrow0[3 * ux + 2];
-            const Real f10 = jrow1[3 * ux];
-            const Real f11 = jrow1[3 * ux + 2];
-            const Real f20 = jrow2[3 * ux];
-            const Real f21 = jrow2[3 * ux + 2];
+            const Real b0u = b[k * n64 + p_u];
+            const Real b1u = b[b_plane + k * n64 + p_u];
+            const Real f00 = jrow0[3 * p_u];
+            const Real f01 = jrow0[3 * p_u + 2];
+            const Real f10 = jrow1[3 * p_u];
+            const Real f11 = jrow1[3 * p_u + 2];
+            const Real f20 = jrow2[3 * p_u];
+            const Real f21 = jrow2[3 * p_u + 2];
             if (f00 != Real(0)) w0 -= f00 * b0u;
             if (f01 != Real(0)) w0 -= f01 * b1u;
             if (f10 != Real(0)) w1 -= f10 * b0u;
@@ -836,15 +956,14 @@ __global__ void block3_schur_rhs_reduce_kernel(
             if (f21 != Real(0)) w2 -= f21 * b1u;
         }
         if (q_u >= 0) {
-            const auto ux = static_cast<tenuon::core::Index>(q_u);
-            const Real b0u = b[k * n + ux];
-            const Real b1u = b[b_plane + k * n + ux];
-            const Real f00 = jrow0[3 * ux];
-            const Real f01 = jrow0[3 * ux + 2];
-            const Real f10 = jrow1[3 * ux];
-            const Real f11 = jrow1[3 * ux + 2];
-            const Real f20 = jrow2[3 * ux];
-            const Real f21 = jrow2[3 * ux + 2];
+            const Real b0u = b[k * n64 + q_u];
+            const Real b1u = b[b_plane + k * n64 + q_u];
+            const Real f00 = jrow0[3 * q_u];
+            const Real f01 = jrow0[3 * q_u + 2];
+            const Real f10 = jrow1[3 * q_u];
+            const Real f11 = jrow1[3 * q_u + 2];
+            const Real f20 = jrow2[3 * q_u];
+            const Real f21 = jrow2[3 * q_u + 2];
             if (f00 != Real(0)) w0 -= f00 * b0u;
             if (f01 != Real(0)) w0 -= f01 * b1u;
             if (f10 != Real(0)) w1 -= f10 * b0u;
@@ -856,9 +975,9 @@ __global__ void block3_schur_rhs_reduce_kernel(
         block3_apply_rhs_step(
             w0, w1, w2, pivk[2 * g], pivk[2 * g + 1],
             sg[0], sg[1], sg[2], sg[3], sg[4], sg[5]);
-        b[k * n + g] = w0;
-        b[b_plane + k * n + g] = w1;
-        b[2 * b_plane + k * n + g] = w2;
+        b[k * n64 + g] = w0;
+        b[b_plane + k * n64 + g] = w1;
+        b[2 * b_plane + k * n64 + g] = w2;
     }
 }
 
@@ -871,35 +990,39 @@ __global__ void block3_schur_recover_kernel(
     tenuon::core::Index batch,
     tenuon::core::Index n,
     Real* __restrict__ out) {
-    const auto bg = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
-    const tenuon::core::Index total = batch * n;
-    if (bg >= total) {
-        return;
+    const std::int64_t b64 = batch;
+    const std::int64_t n64 = n;
+    const std::int64_t nn = n64 * n64;
+    const std::int64_t total = b64 * n64;
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t bg = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         bg < total;
+         bg += stride) {
+        const std::int64_t k = bg / n64;
+        const std::int64_t g = bg % n64;
+        Real* ok = out + k * 3 * n64;
+        if (bad[k]) {
+            ok[3 * g] = Real(0);
+            ok[3 * g + 1] = Real(0);
+            ok[3 * g + 2] = Real(0);
+            continue;
+        }
+        const std::int64_t a_plane = b64 * nn;
+        const std::int64_t b_plane = b64 * n64;
+        const Real* xk = x1 + k * n64;
+        const Real* r0 = a + k * nn + g * n64;
+        const Real* r1 = a + a_plane + k * nn + g * n64;
+        Real v0 = b[k * n64 + g];
+        Real v1 = b[b_plane + k * n64 + g];
+        for (std::int64_t j = 0; j < n64; ++j) {
+            const Real xj = xk[j];
+            v0 -= r0[j] * xj;
+            v1 -= r1[j] * xj;
+        }
+        ok[3 * g] = v0;
+        ok[3 * g + 1] = xk[g];
+        ok[3 * g + 2] = v1;
     }
-    const tenuon::core::Index k = bg / n;
-    const tenuon::core::Index g = bg % n;
-    Real* ok = out + k * 3 * n;
-    if (bad[k]) {
-        ok[3 * g] = Real(0);
-        ok[3 * g + 1] = Real(0);
-        ok[3 * g + 2] = Real(0);
-        return;
-    }
-    const tenuon::core::Index a_plane = batch * n * n;
-    const tenuon::core::Index b_plane = batch * n;
-    const Real* xk = x1 + k * n;
-    const Real* r0 = a + k * n * n + g * n;
-    const Real* r1 = a + a_plane + k * n * n + g * n;
-    Real v0 = b[k * n + g];
-    Real v1 = b[b_plane + k * n + g];
-    for (tenuon::core::Index j = 0; j < n; ++j) {
-        const Real xj = xk[j];
-        v0 -= r0[j] * xj;
-        v1 -= r1[j] * xj;
-    }
-    ok[3 * g] = v0;
-    ok[3 * g + 1] = xk[g];
-    ok[3 * g + 2] = v1;
 }
 
 template <typename Real>
@@ -910,20 +1033,23 @@ __global__ void sparse_dense_chain_gather_kernel(
     tenuon::core::Index batch,
     tenuon::core::Index n,
     Real* __restrict__ g_out) {
-    const auto br = static_cast<tenuon::core::Index>(blockIdx.x);
-    const tenuon::core::Index n3 = 3 * n;
-    if (br >= batch * n3) {
-        return;
-    }
-    const tenuon::core::Index k_batch = br / n3;
-    const Real* jrow = jac + br * n3;
-    const Real* ju_row = ju + br * n;
-    const Real* du_b = dd_du + k_batch * n;
-    Real* g_row = g_out + br * n;
-    for (tenuon::core::Index k = static_cast<tenuon::core::Index>(threadIdx.x);
-         k < n;
-         k += static_cast<tenuon::core::Index>(blockDim.x)) {
-        g_row[k] = ju_row[k] + jrow[3 * k + 1] * du_b[k];
+    const std::int64_t b64 = batch;
+    const std::int64_t n64 = n;
+    const std::int64_t n3 = 3 * n64;
+    const std::int64_t total_rows = b64 * n3;
+    for (std::int64_t br = static_cast<std::int64_t>(blockIdx.x);
+         br < total_rows;
+         br += static_cast<std::int64_t>(gridDim.x)) {
+        const std::int64_t k_batch = br / n3;
+        const Real* jrow = jac + br * n3;
+        const Real* ju_row = ju + br * n64;
+        const Real* du_b = dd_du + k_batch * n64;
+        Real* g_row = g_out + br * n64;
+        for (std::int64_t k = static_cast<std::int64_t>(threadIdx.x);
+             k < n64;
+             k += static_cast<std::int64_t>(blockDim.x)) {
+            g_row[k] = ju_row[k] + jrow[3 * k + 1] * du_b[k];
+        }
     }
 }
 
@@ -935,52 +1061,57 @@ __global__ void sparse_dense_chain_update_kernel(
     const Real* __restrict__ mat_m,
     tenuon::core::Index batch,
     tenuon::core::Index n) {
-    const auto br = static_cast<tenuon::core::Index>(blockIdx.x);
-    const tenuon::core::Index n3 = 3 * n;
-    if (br >= batch * n3) {
-        return;
-    }
-    const tenuon::core::Index k_batch = br / n3;
-    Real* jrow = jac + br * n3;
-    const Real* g_row = g_buf + br * n;
-    const Real* dx_b = dd_dx + k_batch * n;
-    const Real* m_b = mat_m + k_batch * n * n;
-    const auto tid = static_cast<tenuon::core::Index>(threadIdx.x);
-    const auto bdim = static_cast<tenuon::core::Index>(blockDim.x);
+    const std::int64_t b64 = batch;
+    const std::int64_t n64 = n;
+    const std::int64_t nn = n64 * n64;
+    const std::int64_t n3 = 3 * n64;
+    const std::int64_t total_rows = b64 * n3;
+    const std::int64_t tid = static_cast<std::int64_t>(threadIdx.x);
+    const std::int64_t bdim = static_cast<std::int64_t>(blockDim.x);
 
     __shared__ tenuon::core::Index s_k[32];
     __shared__ Real s_g[32];
     __shared__ int s_cnt;
 
-    for (tenuon::core::Index j_base = 0; j_base < n; j_base += bdim) {
-        const tenuon::core::Index j = j_base + tid;
-        const bool valid = (j < n);
-        Real acc = valid ? (jrow[3 * j + 1] * dx_b[j]) : Real(0);
-        for (tenuon::core::Index base = 0; base < n; base += 32) {
-            if (tid == 0) {
-                int cnt = 0;
-                const tenuon::core::Index lim = (base + 32 < n) ? (base + 32) : n;
-                for (tenuon::core::Index k = base; k < lim; ++k) {
-                    const Real g = g_row[k];
-                    if (g != Real(0)) {
-                        s_k[cnt] = k;
-                        s_g[cnt] = g;
-                        ++cnt;
+    for (std::int64_t br = static_cast<std::int64_t>(blockIdx.x);
+         br < total_rows;
+         br += static_cast<std::int64_t>(gridDim.x)) {
+        const std::int64_t k_batch = br / n3;
+        Real* jrow = jac + br * n3;
+        const Real* g_row = g_buf + br * n64;
+        const Real* dx_b = dd_dx + k_batch * n64;
+        const Real* m_b = mat_m + k_batch * nn;
+
+        for (std::int64_t j_base = 0; j_base < n64; j_base += bdim) {
+            const std::int64_t j = j_base + tid;
+            const bool valid = (j < n64);
+            Real acc = valid ? (jrow[3 * j + 1] * dx_b[j]) : Real(0);
+            for (std::int64_t base = 0; base < n64; base += 32) {
+                if (tid == 0) {
+                    int cnt = 0;
+                    const std::int64_t lim = (base + 32 < n64) ? (base + 32) : n64;
+                    for (std::int64_t k = base; k < lim; ++k) {
+                        const Real g = g_row[k];
+                        if (g != Real(0)) {
+                            s_k[cnt] = static_cast<tenuon::core::Index>(k);
+                            s_g[cnt] = g;
+                            ++cnt;
+                        }
+                    }
+                    s_cnt = cnt;
+                }
+                __syncthreads();
+                if (valid) {
+                    const int cnt = s_cnt;
+                    for (int t = 0; t < cnt; ++t) {
+                        acc += s_g[t] * m_b[static_cast<std::int64_t>(s_k[t]) * n64 + j];
                     }
                 }
-                s_cnt = cnt;
+                __syncthreads();
             }
-            __syncthreads();
             if (valid) {
-                const int cnt = s_cnt;
-                for (int t = 0; t < cnt; ++t) {
-                    acc += s_g[t] * m_b[s_k[t] * n + j];
-                }
+                jrow[3 * j + 1] = acc;
             }
-            __syncthreads();
-        }
-        if (valid) {
-            jrow[3 * j + 1] = acc;
         }
     }
 }
@@ -993,23 +1124,26 @@ __global__ void linear_residual_check_kernel(
     tenuon::core::Index batch,
     tenuon::core::Index n3,
     bool* __restrict__ ok) {
-    const auto k = static_cast<tenuon::core::Index>(blockIdx.x);
-    if (k >= batch) {
+    const std::int64_t k = static_cast<std::int64_t>(blockIdx.x);
+    const std::int64_t b64 = batch;
+    if (k >= b64) {
         return;
     }
+    const std::int64_t n3_64 = n3;
+    const std::int64_t n3_sq = n3_64 * n3_64;
     __shared__ int s_fail;
     if (threadIdx.x == 0) {
         s_fail = 0;
     }
     __syncthreads();
-    const Real* jk = jac + k * n3 * n3;
-    const Real* rk = rhs + k * n3;
-    const Real* sk = step + k * n3;
+    const Real* jk = jac + k * n3_sq;
+    const Real* rk = rhs + k * n3_64;
+    const Real* sk = step + k * n3_64;
     int local_fail = 0;
-    for (tenuon::core::Index r = static_cast<tenuon::core::Index>(threadIdx.x);
-         r < n3;
-         r += static_cast<tenuon::core::Index>(blockDim.x)) {
-        if (!block3_check_row(jk + r * n3, rk[r], sk, n3)) {
+    for (std::int64_t r = static_cast<std::int64_t>(threadIdx.x);
+         r < n3_64;
+         r += static_cast<std::int64_t>(blockDim.x)) {
+        if (!block3_check_row(jk + r * n3_64, rk[r], sk, n3_64)) {
             local_fail = 1;
             break;
         }
@@ -1039,6 +1173,10 @@ inline void block3_schur_reduce_cuda(
     std::int64_t* pivots,
     Real* scale,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "block3_schur_reduce_cuda");
+    if (batch < 0 || n < 0) {
+        throw std::invalid_argument("block3_schur_reduce_cuda requires non-negative batch and n.");
+    }
     if (batch == 0 || n == 0) {
         return;
     }
@@ -1047,7 +1185,7 @@ inline void block3_schur_reduce_cuda(
         {jac, rhs, order, parents, batch, n, a, b, nullptr, bad, pivots, scale}, stream);
 #else
     const std::size_t ws_count =
-        static_cast<std::size_t>(batch) * 3U * static_cast<std::size_t>(n + 3);
+        static_cast<std::size_t>(batch) * 3U * (static_cast<std::size_t>(n) + 3U);
     tenuon::core::ScratchArena arena(stream.backend());
     auto ws = arena.allocate<Real>(ws_count, stream);
     detail::block3_schur_reduce_kernel<Real>
@@ -1071,6 +1209,10 @@ inline void block3_schur_rhs_reduce_cuda(
     tenuon::core::Index n,
     Real* b,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "block3_schur_rhs_reduce_cuda");
+    if (batch < 0 || n < 0) {
+        throw std::invalid_argument("block3_schur_rhs_reduce_cuda requires non-negative batch and n.");
+    }
     if (batch == 0 || n == 0) {
         return;
     }
@@ -1078,10 +1220,10 @@ inline void block3_schur_rhs_reduce_cuda(
     detail::launch_block3_columns<Real, true>(
         {jac, rhs, order, parents, batch, n, nullptr, b, b0, bad, pivots, scale}, stream);
 #else
-    constexpr int kBlock = 64;
-    const unsigned int grid = static_cast<unsigned int>((batch + kBlock - 1) / kBlock);
+    constexpr std::int64_t kBlock = 64;
+    const unsigned int grid = static_cast<unsigned int>((static_cast<std::int64_t>(batch) + kBlock - 1) / kBlock);
     detail::block3_schur_rhs_reduce_kernel<Real>
-        <<<grid, kBlock, 0, stream.native_handle()>>>(
+        <<<grid, static_cast<unsigned int>(kBlock), 0, stream.native_handle()>>>(
             jac, rhs, order, parents, b0, bad, pivots, scale, batch, n, b);
     TENUON_GPU_CHECK(cudaGetLastError());
 #endif
@@ -1097,14 +1239,21 @@ inline void block3_schur_recover_cuda(
     tenuon::core::Index n,
     Real* out,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "block3_schur_recover_cuda");
+    if (batch < 0 || n < 0) {
+        throw std::invalid_argument("block3_schur_recover_cuda requires non-negative batch and n.");
+    }
     if (batch == 0 || n == 0) {
         return;
     }
-    const tenuon::core::Index total = batch * n;
-    constexpr int kBlock = 128;
-    const unsigned int grid = static_cast<unsigned int>((total + kBlock - 1) / kBlock);
+    constexpr std::int64_t kBlock = 128;
+    constexpr std::int64_t kMaxGridX = 2147483647LL;
+    const std::int64_t total = static_cast<std::int64_t>(batch) * static_cast<std::int64_t>(n);
+    const std::int64_t raw_grid = (total + kBlock - 1) / kBlock;
+    const unsigned int grid = static_cast<unsigned int>((raw_grid < kMaxGridX) ? raw_grid : kMaxGridX);
     detail::block3_schur_recover_kernel<Real>
-        <<<grid, kBlock, 0, stream.native_handle()>>>(a, b, x1, bad, batch, n, out);
+        <<<grid, static_cast<unsigned int>(kBlock), 0, stream.native_handle()>>>(
+            a, b, x1, bad, batch, n, out);
     TENUON_GPU_CHECK(cudaGetLastError());
 }
 
@@ -1118,12 +1267,20 @@ inline void sparse_dense_chain_update_cuda(
     tenuon::core::Index batch,
     tenuon::core::Index n,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "sparse_dense_chain_update_cuda");
+    if (batch < 0 || n < 0) {
+        throw std::invalid_argument("sparse_dense_chain_update_cuda requires non-negative batch and n.");
+    }
     if (batch == 0 || n == 0) {
         return;
     }
-    const unsigned int grid = static_cast<unsigned int>(batch * 3 * n);
+    constexpr std::int64_t kMaxGridX = 2147483647LL;
+    const std::int64_t b64 = batch;
+    const std::int64_t n64 = n;
+    const std::int64_t total_rows = b64 * 3 * n64;
+    const unsigned int grid = static_cast<unsigned int>((total_rows < kMaxGridX) ? total_rows : kMaxGridX);
     const std::size_t g_count =
-        static_cast<std::size_t>(batch) * static_cast<std::size_t>(3 * n) * static_cast<std::size_t>(n);
+        static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(n64);
     tenuon::core::ScratchArena arena(stream.backend());
     auto g_buf = arena.allocate<Real>(g_count, stream);
     detail::sparse_dense_chain_gather_kernel<Real>
@@ -1143,6 +1300,10 @@ inline void linear_residual_check_cuda(
     tenuon::core::Index n3,
     bool* ok,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "linear_residual_check_cuda");
+    if (batch < 0 || n3 < 0) {
+        throw std::invalid_argument("linear_residual_check_cuda requires non-negative batch and n3.");
+    }
     if (batch == 0) {
         return;
     }

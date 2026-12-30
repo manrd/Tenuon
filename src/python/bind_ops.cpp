@@ -3771,6 +3771,7 @@ void bind_ops(nb::module_& m) {
             require_2d_points(seg_end, "seg_end");
             require_c_contiguous(out_1, "out_1");
             require_c_contiguous(out_2, "out_2");
+            tenuon::core::validate_num_threads(num_threads);
             const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
             const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
             if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
@@ -3856,6 +3857,7 @@ void bind_ops(nb::module_& m) {
             require_2d_points(seg_start, "seg_start");
             require_2d_points(seg_end, "seg_end");
             require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
             const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
             const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
             if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
@@ -3935,6 +3937,7 @@ void bind_ops(nb::module_& m) {
             require_2d_points(seg_end, "seg_end");
             require_c_contiguous(out_1, "out_1");
             require_c_contiguous(out_2, "out_2");
+            tenuon::core::validate_num_threads(num_threads);
             const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
             const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
             if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
@@ -4017,6 +4020,7 @@ void bind_ops(nb::module_& m) {
             require_2d_points(seg_start, "seg_start");
             require_2d_points(seg_end, "seg_end");
             require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
             const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
             const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
             if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
@@ -4094,6 +4098,7 @@ void bind_ops(nb::module_& m) {
             require_2d_points(seg_start, "seg_start");
             require_2d_points(seg_end, "seg_end");
             require_2d_points(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
             const auto nt = tenuon::core::checked_index(targets.shape(0), "targets");
             const auto ns = tenuon::core::checked_index(seg_start.shape(0), "seg_start");
             if (static_cast<tenuon::core::Index>(seg_end.shape(0)) != ns) {
@@ -4203,6 +4208,7 @@ void bind_ops(nb::module_& m) {
             require_bool_arr(bad, "bad");
             require_int64_arr(pivots, "pivots");
             require_c_contiguous(scale, "scale");
+            tenuon::core::validate_num_threads(num_threads);
             if (jac.ndim() != 3U || rhs.ndim() != 2U || order.ndim() != 2U || parents.ndim() != 3U) {
                 throw nb::value_error("Invalid ranks for block3_schur_reduce");
             }
@@ -4324,6 +4330,7 @@ void bind_ops(nb::module_& m) {
             require_int64_arr(pivots, "pivots");
             require_c_contiguous(scale, "scale");
             require_c_contiguous(b, "b");
+            tenuon::core::validate_num_threads(num_threads);
             if (rhs.ndim() != 2U) {
                 throw nb::value_error("rhs must have shape (B, 3*N)");
             }
@@ -4438,6 +4445,7 @@ void bind_ops(nb::module_& m) {
             require_c_contiguous(x1, "x1");
             require_bool_arr(bad, "bad");
             require_c_contiguous(out, "out");
+            tenuon::core::validate_num_threads(num_threads);
             if (x1.ndim() != 2U) {
                 throw nb::value_error("x1 must have shape (B, N)");
             }
@@ -4525,6 +4533,7 @@ void bind_ops(nb::module_& m) {
             require_c_contiguous(dd_dx, "dd_dx");
             require_c_contiguous(dd_du, "dd_du");
             require_c_contiguous(mat_m, "mat_m");
+            tenuon::core::validate_num_threads(num_threads);
             if (jac.ndim() != 3U) {
                 throw nb::value_error("jac must have shape (B, 3*N, 3*N)");
             }
@@ -4616,6 +4625,7 @@ void bind_ops(nb::module_& m) {
             require_c_contiguous(rhs, "rhs");
             require_c_contiguous(step, "step");
             require_bool_arr(ok, "ok");
+            tenuon::core::validate_num_threads(num_threads);
             if (rhs.ndim() != 2U) {
                 throw nb::value_error("rhs must have shape (B, M)");
             }

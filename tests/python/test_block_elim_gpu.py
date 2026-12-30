@@ -167,3 +167,19 @@ def test_chain_update_and_residual_gpu_match_cpu(dtype, batch, n):
         guess = guess.astype(dtype)
         ok = ops.linear_residual_check(*_to_gpu(torch, jac, rhs, guess))
         assert np.array_equal(ok.cpu().numpy(), ops.linear_residual_check(jac, rhs, guess))
+
+
+def test_block3_out_of_range_indices_flagged_bad_on_gpu():
+    """Out-of-range order or parent indices set bad[k] without crashing on GPU."""
+    torch = _torch_gpu()
+    jac, rhs, order, parents = _case("chain", 3, 4, "float64")
+    order_bad = order.copy()
+    order_bad[1, 1] = 4
+    parents_bad = parents.copy()
+    parents_bad[2, 1, 0] = -2
+    a, b, bad, _piv, _scl = ops.block3_schur_reduce(*_to_gpu(torch, jac, rhs, order_bad, parents_bad))
+    assert bad.cpu().tolist() == [False, True, True]
+    assert np.array_equal(a[2, 1].cpu().numpy(), np.eye(4))
+    assert np.array_equal(a[2, 2].cpu().numpy(), np.eye(4))
+    assert not np.any(b[2, 1].cpu().numpy())
+    assert not np.any(b[2, 2].cpu().numpy())

@@ -154,3 +154,100 @@ def test_block3_and_residual_reject_low_rank_inputs(bad_shape):
             dummy_2d,
             dummy_bad,
         )
+
+
+def test_matrix_layout_overlap_and_inplace():
+    from tenuon import ops
+
+    rng = np.random.default_rng(11)
+    a = rng.standard_normal((5, 5)).astype(np.float64)
+    b = rng.standard_normal((5, 5)).astype(np.float64)
+    a_orig = a.copy()
+
+    # Same-layout identical pointer copy is a safe no-op.
+    ops.matrix_copy_layout(a, out=a)
+    assert np.array_equal(a, a_orig)
+
+    # Same-layout identical pointer add works safely for out=a and out=b.
+    ops.matrix_add_layout(a, b, out=a)
+    assert np.array_equal(a, a_orig + b)
+    b_orig = b.copy()
+    ops.matrix_add_layout(a, b, out=b)
+    assert np.array_equal(b, a + b_orig)
+
+    # Cross-layout overlapping out=a.T must raise ValueError.
+    with pytest.raises(ValueError, match="overlapping"):
+        ops.matrix_copy_layout(a, out=a.T)
+    with pytest.raises(ValueError, match="overlapping"):
+        ops.matrix_add_layout(a, b, out=a.T)
+    with pytest.raises(ValueError, match="overlapping"):
+        ops.matrix_add_layout(a, b, out=b.T)
+
+
+def test_block3_and_laplace_2d_reject_negative_num_threads_and_oob_indices():
+    targets = np.zeros((2, 2), dtype=np.float64)
+    seg_s = np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.float64)
+    seg_e = np.array([[1.0, 0.0], [2.0, 0.0]], dtype=np.float64)
+    out2 = np.zeros((2, 2), dtype=np.float64)
+    out3 = np.zeros((2, 2, 2), dtype=np.float64)
+    out_vel = np.zeros((2, 2), dtype=np.float64)
+
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.laplace_2d_segment_stream_linear_into(
+            targets, seg_s, seg_e, 0.0, 1.0e-12, out2, out2, None, -1
+        )
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.laplace_2d_segment_stream_const_into(
+            targets, seg_s, seg_e, "neg_normal", False, 0.0, 1.0e-12, out2, None, -1
+        )
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.laplace_2d_segment_velocity_linear_into(
+            targets, seg_s, seg_e, 0.0, out3, out3, None, -1, 1.0e-12
+        )
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.laplace_2d_segment_velocity_const_into(
+            targets, seg_s, seg_e, 0.0, 1.0e-12, out3, None, -1
+        )
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.laplace_2d_segment_velocity_eval_into(
+            targets, seg_s, seg_e, None, None, None, 0.0, 0.0, 1.0e-12, out_vel, None, -1
+        )
+
+    jac = np.zeros((1, 6, 6), dtype=np.float64)
+    rhs = np.zeros((1, 6), dtype=np.float64)
+    order = np.array([[0, 1]], dtype=np.int64)
+    parents = np.array([[[-1, -1], [0, -1]]], dtype=np.int64)
+    a = np.zeros((3, 1, 2, 2), dtype=np.float64)
+    b = np.zeros((3, 1, 2), dtype=np.float64)
+    bad = np.zeros((1,), dtype=np.bool_)
+    pivots = np.zeros((1, 2, 2), dtype=np.int64)
+    scale = np.zeros((1, 2, 2, 3), dtype=np.float64)
+    x1 = np.zeros((1, 2), dtype=np.float64)
+    rec = np.zeros((1, 6), dtype=np.float64)
+    ju = np.zeros((1, 6, 2), dtype=np.float64)
+    dd = np.zeros((1, 2), dtype=np.float64)
+    mat_m = np.zeros((1, 2, 2), dtype=np.float64)
+
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.block3_schur_reduce_into(
+            jac, rhs, order, parents, a, b, bad, pivots, scale, None, -1
+        )
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.block3_schur_rhs_reduce_into(
+            jac, rhs, order, parents, b, bad, pivots, scale, b, None, -1
+        )
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.block3_schur_recover_into(a, b, x1, bad, rec, None, -1)
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.sparse_dense_chain_update_into(jac, ju, dd, dd, mat_m, None, -1)
+    with pytest.raises(ValueError, match="num_threads"):
+        _tenuon.linear_residual_check_into(jac, rhs, rec, bad, None, -1)
+
+    with pytest.raises(IndexError):
+        _tenuon.block3_schur_reduce_into(
+            jac, rhs, np.array([[0, 2]], dtype=np.int64), parents, a, b, bad, pivots, scale
+        )
+    with pytest.raises(IndexError):
+        _tenuon.block3_schur_reduce_into(
+            jac, rhs, order, np.array([[[-2, -1], [0, -1]]], dtype=np.int64), a, b, bad, pivots, scale
+        )

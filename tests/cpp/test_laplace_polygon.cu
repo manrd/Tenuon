@@ -4,6 +4,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "tenuon/core/config.hpp"
@@ -1087,6 +1088,275 @@ void test_matrix_layout_ops() {
     }
 }
 
+void test_matrix_layout_padded_overlap_and_tall_grid() {
+    using namespace tenuon::core;
+    using namespace tenuon::ops;
+
+    const Index rows = 37;
+    const Index cols = 43;
+    const Index pad_a = 5;
+    const Index pad_b = 9;
+    const Index pad_o = 3;
+    const double kSentinel = -9999.25;
+
+    auto make_padded = [&](Layout l, Index pad, int seed) {
+        const Index inner = (l == Layout::RowMajor) ? cols : rows;
+        const Index outer = (l == Layout::RowMajor) ? rows : cols;
+        const Index ld = inner + pad;
+        std::vector<double> buf(static_cast<std::size_t>(outer) * static_cast<std::size_t>(ld), kSentinel);
+        for (Index r = 0; r < rows; ++r) {
+            for (Index c = 0; c < cols; ++c) {
+                const double val = std::sin(0.11 * static_cast<double>(r + seed) + 0.07 * static_cast<double>(c));
+                const std::size_t off = (l == Layout::RowMajor)
+                    ? (static_cast<std::size_t>(r) * static_cast<std::size_t>(ld) + static_cast<std::size_t>(c))
+                    : (static_cast<std::size_t>(c) * static_cast<std::size_t>(ld) + static_cast<std::size_t>(r));
+                buf[off] = val;
+            }
+        }
+        return std::pair<std::vector<double>, Index>(std::move(buf), ld);
+    };
+
+    auto check_padded = [&](const std::vector<double>& buf, Index ld, Layout l, auto expected_fn) {
+        const Index inner = (l == Layout::RowMajor) ? cols : rows;
+        const Index outer = (l == Layout::RowMajor) ? rows : cols;
+        for (Index o = 0; o < outer; ++o) {
+            for (Index i = 0; i < ld; ++i) {
+                const std::size_t off = static_cast<std::size_t>(o) * static_cast<std::size_t>(ld) + static_cast<std::size_t>(i);
+                if (i >= inner) {
+                    TENUON_TEST_CHECK(std::memcmp(&buf[off], &kSentinel, sizeof(double)) == 0);
+                } else {
+                    const Index r = (l == Layout::RowMajor) ? o : i;
+                    const Index c = (l == Layout::RowMajor) ? i : o;
+                    const double exp_v = expected_fn(r, c);
+                    TENUON_TEST_CHECK(std::memcmp(&buf[off], &exp_v, sizeof(double)) == 0);
+                }
+            }
+        }
+    };
+
+    const Layout layouts[2] = {Layout::RowMajor, Layout::ColMajor};
+    for (Layout la : layouts) {
+        auto [a_buf, a_ld] = make_padded(la, pad_a, 1);
+        const MatrixView<const double> va{a_buf.data(), rows, cols, a_ld, la};
+        auto val_a = [&](Index r, Index c) {
+            return std::sin(0.11 * static_cast<double>(r + 1) + 0.07 * static_cast<double>(c));
+        };
+        auto val_b = [&](Index r, Index c) {
+            return std::sin(0.11 * static_cast<double>(r + 17) + 0.07 * static_cast<double>(c));
+        };
+        for (Layout lo : layouts) {
+            const Index out_inner = (lo == Layout::RowMajor) ? cols : rows;
+            const Index out_outer = (lo == Layout::RowMajor) ? rows : cols;
+            const Index out_ld = out_inner + pad_o;
+            std::vector<double> out_buf(static_cast<std::size_t>(out_outer) * static_cast<std::size_t>(out_ld), kSentinel);
+            MatrixView<double> vo{out_buf.data(), rows, cols, out_ld, lo};
+            matrix_copy_layout_cpu<double>(va, vo, 0);
+            check_padded(out_buf, out_ld, lo, val_a);
+
+            if (cpu_avx2_enabled()) {
+                std::fill(out_buf.begin(), out_buf.end(), kSentinel);
+                tenuon::ops::detail::matrix_copy_layout_cpu_avx2(va, vo, 0);
+                check_padded(out_buf, out_ld, lo, val_a);
+            }
+
+            for (Layout lb : layouts) {
+                auto [b_buf, b_ld] = make_padded(lb, pad_b, 17);
+                const MatrixView<const double> vb{b_buf.data(), rows, cols, b_ld, lb};
+                std::fill(out_buf.begin(), out_buf.end(), kSentinel);
+                matrix_add_layout_cpu<double>(va, vb, vo, 0);
+                check_padded(out_buf, out_ld, lo, [&](Index r, Index c) { return val_a(r, c) + val_b(r, c); });
+
+                if (cpu_avx2_enabled()) {
+                    std::fill(out_buf.begin(), out_buf.end(), kSentinel);
+                    tenuon::ops::detail::matrix_add_layout_cpu_avx2(va, vb, vo, 0);
+                    check_padded(out_buf, out_ld, lo, [&](Index r, Index c) { return val_a(r, c) + val_b(r, c); });
+                }
+            }
+        }
+    }
+
+    // Identical same-layout in-place copy is a safe no-op; add with out == a works safely.
+    const Index n = 16;
+    std::vector<double> sq_a(static_cast<std::size_t>(n * n));
+    std::vector<double> sq_b(static_cast<std::size_t>(n * n));
+    for (std::size_t i = 0; i < sq_a.size(); ++i) {
+        sq_a[i] = static_cast<double>(i) * 0.5;
+        sq_b[i] = static_cast<double>(i) * -0.25 + 1.0;
+    }
+    const std::vector<double> sq_a_orig = sq_a;
+    matrix_copy_layout_cpu<double>(
+        MatrixView<const double>::make(sq_a.data(), n, n, Layout::RowMajor),
+        MatrixView<double>::make(sq_a.data(), n, n, Layout::RowMajor), 0);
+    TENUON_TEST_CHECK(std::memcmp(sq_a.data(), sq_a_orig.data(), sq_a.size() * sizeof(double)) == 0);
+
+    matrix_add_layout_cpu<double>(
+        MatrixView<const double>::make(sq_a.data(), n, n, Layout::RowMajor),
+        MatrixView<const double>::make(sq_b.data(), n, n, Layout::RowMajor),
+        MatrixView<double>::make(sq_a.data(), n, n, Layout::RowMajor), 0);
+    for (std::size_t i = 0; i < sq_a.size(); ++i) {
+        const double exact = sq_a_orig[i] + sq_b[i];
+        TENUON_TEST_CHECK(std::memcmp(&sq_a[i], &exact, sizeof(double)) == 0);
+    }
+
+    // Overlapping cross-layout and shifted padded views must throw std::invalid_argument.
+    auto expect_invalid = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        TENUON_TEST_CHECK(threw);
+    };
+    expect_invalid([&]() {
+        matrix_copy_layout_cpu<double>(
+            MatrixView<const double>::make(sq_a.data(), n, n, Layout::RowMajor),
+            MatrixView<double>::make(sq_a.data(), n, n, Layout::ColMajor), 0);
+    });
+    expect_invalid([&]() {
+        matrix_add_layout_cpu<double>(
+            MatrixView<const double>::make(sq_a.data(), n, n, Layout::RowMajor),
+            MatrixView<const double>::make(sq_b.data(), n, n, Layout::RowMajor),
+            MatrixView<double>::make(sq_a.data(), n, n, Layout::ColMajor), 0);
+    });
+    expect_invalid([&]() {
+        matrix_copy_layout_cpu<double>(
+            MatrixView<const double>{sq_a.data(), 4, 4, 6, Layout::RowMajor},
+            MatrixView<double>{sq_a.data() + 1, 4, 4, 6, Layout::RowMajor}, 0);
+    });
+    expect_invalid([&]() {
+        matrix_add_layout_cpu<double>(
+            MatrixView<const double>{sq_a.data(), 4, 4, 6, Layout::RowMajor},
+            MatrixView<const double>{sq_b.data(), 4, 4, 6, Layout::RowMajor},
+            MatrixView<double>{sq_a.data() + 1, 4, 4, 6, Layout::RowMajor}, 0);
+    });
+    if (cpu_avx2_enabled()) {
+        expect_invalid([&]() {
+            tenuon::ops::detail::matrix_copy_layout_cpu_avx2(
+                MatrixView<const double>::make(sq_a.data(), n, n, Layout::RowMajor),
+                MatrixView<double>::make(sq_a.data(), n, n, Layout::ColMajor), 0);
+        });
+        expect_invalid([&]() {
+            tenuon::ops::detail::matrix_add_layout_cpu_avx2(
+                MatrixView<const double>::make(sq_a.data(), n, n, Layout::RowMajor),
+                MatrixView<const double>::make(sq_b.data(), n, n, Layout::RowMajor),
+                MatrixView<double>::make(sq_a.data(), n, n, Layout::ColMajor), 0);
+        });
+    }
+
+    if (tenuon::test::has_gpu()) {
+#if TENUON_GPU_ENABLED
+        Stream gpu_st(tenuon::test::gpu_backend());
+        // Test padded same-layout and cross-layout copy/add on GPU.
+        auto [h_a_pad, ld_a_pad] = make_padded(Layout::RowMajor, pad_a, 1);
+        auto [h_b_pad, ld_b_pad] = make_padded(Layout::RowMajor, pad_b, 17);
+        const Index out_rm_ld = cols + pad_o;
+        const Index out_cm_ld = rows + pad_o;
+        std::vector<double> h_out_rm(static_cast<std::size_t>(rows) * static_cast<std::size_t>(out_rm_ld), kSentinel);
+        std::vector<double> h_out_cm(static_cast<std::size_t>(cols) * static_cast<std::size_t>(out_cm_ld), kSentinel);
+        DeviceBuffer<double> d_a_pad(h_a_pad.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_b_pad(h_b_pad.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_out_rm(h_out_rm.size(), gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<double> d_out_cm(h_out_cm.size(), gpu_st, tenuon::test::gpu_backend());
+        d_a_pad.copy_from_host(h_a_pad.data(), h_a_pad.size(), gpu_st);
+        d_b_pad.copy_from_host(h_b_pad.data(), h_b_pad.size(), gpu_st);
+        d_out_rm.copy_from_host(h_out_rm.data(), h_out_rm.size(), gpu_st);
+        d_out_cm.copy_from_host(h_out_cm.data(), h_out_cm.size(), gpu_st);
+
+        const MatrixView<const double> da_v{d_a_pad.data(), rows, cols, ld_a_pad, Layout::RowMajor};
+        const MatrixView<const double> db_v{d_b_pad.data(), rows, cols, ld_b_pad, Layout::RowMajor};
+        const MatrixView<double> do_rm{d_out_rm.data(), rows, cols, out_rm_ld, Layout::RowMajor};
+        const MatrixView<double> do_cm{d_out_cm.data(), rows, cols, out_cm_ld, Layout::ColMajor};
+
+        matrix_copy_layout_cuda<double>(da_v, do_rm, gpu_st);
+        matrix_copy_layout_cuda<double>(da_v, do_cm, gpu_st);
+        d_out_rm.copy_to_host(h_out_rm.data(), h_out_rm.size(), gpu_st);
+        d_out_cm.copy_to_host(h_out_cm.data(), h_out_cm.size(), gpu_st);
+        gpu_st.synchronize();
+        auto val_a = [&](Index r, Index c) {
+            return std::sin(0.11 * static_cast<double>(r + 1) + 0.07 * static_cast<double>(c));
+        };
+        auto val_b = [&](Index r, Index c) {
+            return std::sin(0.11 * static_cast<double>(r + 17) + 0.07 * static_cast<double>(c));
+        };
+        check_padded(h_out_rm, out_rm_ld, Layout::RowMajor, val_a);
+        check_padded(h_out_cm, out_cm_ld, Layout::ColMajor, val_a);
+
+        std::fill(h_out_rm.begin(), h_out_rm.end(), kSentinel);
+        std::fill(h_out_cm.begin(), h_out_cm.end(), kSentinel);
+        d_out_rm.copy_from_host(h_out_rm.data(), h_out_rm.size(), gpu_st);
+        d_out_cm.copy_from_host(h_out_cm.data(), h_out_cm.size(), gpu_st);
+        matrix_add_layout_cuda<double>(da_v, db_v, do_rm, gpu_st);
+        matrix_add_layout_cuda<double>(da_v, db_v, do_cm, gpu_st);
+        d_out_rm.copy_to_host(h_out_rm.data(), h_out_rm.size(), gpu_st);
+        d_out_cm.copy_to_host(h_out_cm.data(), h_out_cm.size(), gpu_st);
+        gpu_st.synchronize();
+        check_padded(h_out_rm, out_rm_ld, Layout::RowMajor, [&](Index r, Index c) { return val_a(r, c) + val_b(r, c); });
+        check_padded(h_out_cm, out_cm_ld, Layout::ColMajor, [&](Index r, Index c) { return val_a(r, c) + val_b(r, c); });
+
+        // Overlap rejection on GPU.
+        expect_invalid([&]() {
+            matrix_copy_layout_cuda<double>(
+                MatrixView<const double>::make(d_out_rm.data(), n, n, Layout::RowMajor),
+                MatrixView<double>::make(d_out_rm.data(), n, n, Layout::ColMajor), gpu_st);
+        });
+        expect_invalid([&]() {
+            matrix_add_layout_cuda<double>(
+                MatrixView<const double>::make(d_out_rm.data(), n, n, Layout::RowMajor),
+                MatrixView<const double>::make(d_b_pad.data(), n, n, Layout::RowMajor),
+                MatrixView<double>::make(d_out_rm.data(), n, n, Layout::ColMajor), gpu_st);
+        });
+
+        // Tall narrow matrix exceeding grid.y limit (65535 tiles of 32 rows).
+        const Index tall_rows = 65536 * 32 + 32;
+        const Index tall_cols = 2;
+        const std::size_t tall_total = static_cast<std::size_t>(tall_rows) * static_cast<std::size_t>(tall_cols);
+        std::vector<float> h_tall_rm(tall_total);
+        std::vector<float> h_tall_cm_b(tall_total);
+        for (Index r = 0; r < tall_rows; ++r) {
+            const float f0 = static_cast<float>(r & 1023) * 0.25f + 1.0f;
+            const float f1 = static_cast<float>((r + 7) & 1023) * -0.5f + 3.0f;
+            h_tall_rm[static_cast<std::size_t>(r) * 2U + 0U] = f0;
+            h_tall_rm[static_cast<std::size_t>(r) * 2U + 1U] = f1;
+            h_tall_cm_b[static_cast<std::size_t>(r)] = 2.0f;
+            h_tall_cm_b[static_cast<std::size_t>(tall_rows) + static_cast<std::size_t>(r)] = -1.5f;
+        }
+        DeviceBuffer<float> d_tall_rm(tall_total, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<float> d_tall_cm(tall_total, gpu_st, tenuon::test::gpu_backend());
+        DeviceBuffer<float> d_tall_b(tall_total, gpu_st, tenuon::test::gpu_backend());
+        d_tall_rm.copy_from_host(h_tall_rm.data(), tall_total, gpu_st);
+        d_tall_b.copy_from_host(h_tall_cm_b.data(), tall_total, gpu_st);
+
+        matrix_copy_layout_cuda<float>(
+            MatrixView<const float>::make(d_tall_rm.data(), tall_rows, tall_cols, Layout::RowMajor),
+            MatrixView<float>::make(d_tall_cm.data(), tall_rows, tall_cols, Layout::ColMajor),
+            gpu_st);
+        std::vector<float> h_tall_out(tall_total, 0.0f);
+        d_tall_cm.copy_to_host(h_tall_out.data(), tall_total, gpu_st);
+        gpu_st.synchronize();
+        for (Index r : {0, 1, 65535 * 32 - 1, 65535 * 32, tall_rows - 1}) {
+            TENUON_TEST_CHECK(h_tall_out[static_cast<std::size_t>(r)] == h_tall_rm[static_cast<std::size_t>(r) * 2U]);
+            TENUON_TEST_CHECK(h_tall_out[static_cast<std::size_t>(tall_rows) + static_cast<std::size_t>(r)] ==
+                              h_tall_rm[static_cast<std::size_t>(r) * 2U + 1U]);
+        }
+
+        matrix_add_layout_cuda<float>(
+            MatrixView<const float>::make(d_tall_rm.data(), tall_rows, tall_cols, Layout::RowMajor),
+            MatrixView<const float>::make(d_tall_b.data(), tall_rows, tall_cols, Layout::ColMajor),
+            MatrixView<float>::make(d_tall_cm.data(), tall_rows, tall_cols, Layout::ColMajor),
+            gpu_st);
+        d_tall_cm.copy_to_host(h_tall_out.data(), tall_total, gpu_st);
+        gpu_st.synchronize();
+        for (Index r : {0, 1, 65535 * 32 - 1, 65535 * 32, tall_rows - 1}) {
+            TENUON_TEST_CHECK(h_tall_out[static_cast<std::size_t>(r)] ==
+                              h_tall_rm[static_cast<std::size_t>(r) * 2U] + 2.0f);
+            TENUON_TEST_CHECK(h_tall_out[static_cast<std::size_t>(tall_rows) + static_cast<std::size_t>(r)] ==
+                              h_tall_rm[static_cast<std::size_t>(r) * 2U + 1U] - 1.5f);
+        }
+#endif
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1098,6 +1368,7 @@ int main() {
     test_laplace_avx2_matches_scalar();
     test_double_sets_and_velocities();
     test_matrix_layout_ops();
+    test_matrix_layout_padded_overlap_and_tall_grid();
     std::cout << "test_laplace_polygon: passed\n";
     return 0;
 }

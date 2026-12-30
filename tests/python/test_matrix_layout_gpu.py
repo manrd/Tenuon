@@ -51,3 +51,25 @@ def test_matrix_layout_gpu_is_bit_exact(dtype, rows, cols):
             for lay_b in _LAYOUTS:
                 out = ops.matrix_add_layout(on_device(a, lay_a), on_device(b, lay_b), layout=lay_out)
                 check(out, lay_out, a + b)
+
+
+def test_matrix_layout_gpu_overlap_and_inplace():
+    """GPU copy and add accept identical in-place views and reject cross-layout overlap."""
+    torch = _torch_gpu()
+    rng = np.random.default_rng(31)
+    a_np = rng.normal(size=(8, 8)).astype(np.float64)
+    b_np = rng.normal(size=(8, 8)).astype(np.float64)
+    a = torch.as_tensor(a_np, device="cuda")
+    b = torch.as_tensor(b_np, device="cuda")
+
+    ops.matrix_copy_layout(a, out=a)
+    assert np.array_equal(a.cpu().numpy(), a_np)
+    ops.matrix_add_layout(a, b, out=a)
+    assert np.array_equal(a.cpu().numpy(), a_np + b_np)
+
+    with pytest.raises(ValueError, match="overlapping"):
+        ops.matrix_copy_layout(a, out=a.T)
+    with pytest.raises(ValueError, match="overlapping"):
+        ops.matrix_add_layout(a, b, out=a.T)
+    with pytest.raises(ValueError, match="overlapping"):
+        ops.matrix_add_layout(a, b, out=b.T)
