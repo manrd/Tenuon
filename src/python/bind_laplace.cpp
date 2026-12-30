@@ -50,11 +50,22 @@ struct PyDenseLU {
         }
     }
 
+    nb::object matrix_keepalive_ = nb::none();
+
+    ~PyDenseLU() noexcept {
+        matrix_keepalive_.reset();
+    }
+
+    void set_matrix_keepalive(nb::object obj) {
+        matrix_keepalive_ = std::move(obj);
+    }
+
     void factorize(
         const nb::ndarray<>& mat,
         const tenuon::core::Stream* stream_ptr,
         bool check_singular = true,
-        bool sync_info = true) {
+        bool sync_info = true,
+        nb::object keepalive = nb::none()) {
         const auto layout = require_2d_contiguous_layout(mat, "matrix");
         const auto rows = tenuon::core::checked_index(mat.shape(0), "matrix.rows");
         const auto cols = tenuon::core::checked_index(mat.shape(1), "matrix.cols");
@@ -74,18 +85,30 @@ struct PyDenseLU {
             }
             auto view = tenuon::core::MatrixView<double>::make(
                 static_cast<double*>(mat.data()), rows, cols, eff_layout);
-            nb::gil_scoped_release release;
-            std::get<tenuon::ops::DenseLU<double>>(solver).factorize(
-                view, st, check_singular, sync_info);
+            matrix_keepalive_ = std::move(keepalive);
+            try {
+                nb::gil_scoped_release release;
+                std::get<tenuon::ops::DenseLU<double>>(solver).factorize(
+                    view, st, check_singular, sync_info);
+            } catch (...) {
+                matrix_keepalive_.reset();
+                throw;
+            }
         } else {
             if (!is_float32(mat.dtype())) {
                 throw nb::value_error("DenseLU(float32) requires a float32 matrix");
             }
             auto view = tenuon::core::MatrixView<float>::make(
                 static_cast<float*>(mat.data()), rows, cols, eff_layout);
-            nb::gil_scoped_release release;
-            std::get<tenuon::ops::DenseLU<float>>(solver).factorize(
-                view, st, check_singular, sync_info);
+            matrix_keepalive_ = std::move(keepalive);
+            try {
+                nb::gil_scoped_release release;
+                std::get<tenuon::ops::DenseLU<float>>(solver).factorize(
+                    view, st, check_singular, sync_info);
+            } catch (...) {
+                matrix_keepalive_.reset();
+                throw;
+            }
         }
     }
 
@@ -291,7 +314,14 @@ void bind_laplace(nb::module_& m) {
         "``refinement_fallback`` is True.")
         .def(nb::init<const std::string&, bool>(), nb::arg("dtype") = "float64",
              nb::kw_only(), nb::arg("mixed_precision") = false)
-        .def("factorize", &PyDenseLU::factorize,
+        .def("factorize", [](PyDenseLU& self,
+                             nb::object mat_obj,
+                             const tenuon::core::Stream* stream_ptr,
+                             bool check_singular,
+                             bool sync_info) {
+                nb::ndarray<> mat = nb::cast<nb::ndarray<>>(mat_obj);
+                self.factorize(mat, stream_ptr, check_singular, sync_info, std::move(mat_obj));
+            },
              nb::arg("matrix"),
              nb::arg("stream") = nullptr,
              nb::arg("check_singular") = true,
@@ -301,6 +331,8 @@ void bind_laplace(nb::module_& m) {
              "Set ``check_singular=False`` to suppress exceptions on zero pivots and inspect\n"
              "``last_info`` / ``is_singular``. Set ``sync_info=False`` to skip host\n"
              "synchronization; call ``sync_info()`` later to read the status code.")
+        .def("_set_matrix_keepalive", &PyDenseLU::set_matrix_keepalive,
+             nb::arg("matrix"))
         .def("solve", &PyDenseLU::solve,
              nb::arg("rhs"),
              nb::arg("stream") = nullptr,

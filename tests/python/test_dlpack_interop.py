@@ -140,3 +140,101 @@ def test_rocm_dlpack_interop_torch():
     tenuon.ops.axpby(2.5, x_gpu, -0.75, y_gpu)
     tenuon.ops.axpby(2.5, x_cpu, -0.75, y_cpu)
     np.testing.assert_allclose(y_gpu.cpu().numpy(), y_cpu, rtol=1e-13, atol=1e-13)
+
+
+def test_device_buffer_dlpack_view_survives_reallocation():
+    buf = tenuon.DeviceBuffer((8,), dtype="float64", capacity=8, backend="cpu")
+    src = np.arange(8, dtype=np.float64)
+    buf.copy_from(src)
+    view = np.from_dlpack(buf)
+    old_ptr = buf.data_ptr()
+
+    # Growing beyond capacity allocates new storage and leaves the live view valid.
+    buf.reserve(64)
+    assert buf.data_ptr() != old_ptr
+    assert view.ctypes.data == old_ptr
+    np.testing.assert_array_equal(view, src)
+    # Existing elements are preserved in the new backing buffer.
+    new_view = np.from_dlpack(buf)
+    np.testing.assert_array_equal(new_view, src)
+
+    # resize beyond capacity also keeps prior DLPack views intact.
+    buf2 = tenuon.DeviceBuffer((4,), dtype="float64", capacity=4, backend="cpu")
+    src2 = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    buf2.copy_from(src2)
+    view2 = np.from_dlpack(buf2)
+    old_ptr2 = buf2.data_ptr()
+    buf2.resize((32,))
+    assert buf2.data_ptr() != old_ptr2
+    assert view2.ctypes.data == old_ptr2
+    np.testing.assert_array_equal(view2, src2)
+
+
+def test_device_buffer_zero_d_scalar_and_self_copy():
+    buf = tenuon.DeviceBuffer((), dtype="float64", backend="cpu")
+    assert buf.shape == ()
+    assert buf.size == 1
+    assert buf.capacity >= 1
+
+    scalar = np.array(42.5, dtype=np.float64)
+    buf.copy_from(scalar)
+    assert buf.shape == ()
+    assert buf.size == 1
+    assert float(np.from_dlpack(buf)) == 42.5
+
+    # CPU self-copy must be safe (no overlapping memcpy UB).
+    vec_buf = tenuon.DeviceBuffer((16,), dtype="float64", backend="cpu")
+    data = np.arange(16, dtype=np.float64)
+    vec_buf.copy_from(data)
+    vec_view = np.from_dlpack(vec_buf)
+    vec_buf.copy_from(vec_view)
+    np.testing.assert_array_equal(np.from_dlpack(vec_buf), data)
+
+
+@pytest.mark.cuda
+def test_dense_lu_batch_solve_with_device_buffer_default_info():
+    if "cuda" not in tenuon.available_backends() or not tenuon.cusolver_compiled():
+        pytest.skip("CUDA + cuSOLVER backend not available")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("No CUDA GPU available")
+
+    batch, n, nrhs = 3, 4, 2
+    rng = np.random.default_rng(123)
+    mats = np.stack([np.eye(n) * 4.0 + 0.1 * rng.standard_normal((n, n)) for _ in range(batch)])
+    rhs = rng.standard_normal((batch, n, nrhs))
+
+    # ColMajor per slice: shape (batch, n, n) with strides (n*n, 1, n).
+    mats_buf = tenuon.DeviceBuffer((batch, n, n), dtype="float64", backend="cuda")
+    rhs_buf = tenuon.DeviceBuffer((batch, n, nrhs), dtype="float64", backend="cuda")
+    mats_cm = torch.from_numpy(np.ascontiguousarray(np.swapaxes(mats, 1, 2))).cuda().transpose(1, 2)
+    rhs_cm = torch.from_numpy(np.ascontiguousarray(np.swapaxes(rhs, 1, 2))).cuda().transpose(1, 2)
+
+    out_rhs, info = tenuon.ops.dense_lu_batch_solve(mats_cm, rhs_cm, info_out=None)
+    torch.cuda.synchronize()
+    assert torch.all(info == 0)
+
+    # Now exercise DeviceBuffer path directly for _alloc_typed_like(..., "int32").
+    info_buf = tenuon.ops._alloc_typed_like(mats_buf, (batch,), "int32")
+    assert isinstance(info_buf, tenuon.DeviceBuffer)
+    assert info_buf.backend == "cuda"
+    assert info_buf.dtype == "int32"
+    assert info_buf.shape == (batch,)
+    # Verify non-int32 temporary dtype raises TypeError for DeviceBuffer.
+    with pytest.raises(TypeError, match="DeviceBuffer"):
+        tenuon.ops._alloc_typed_like(mats_buf, (batch,), "bool")
+    # End-to-end dense_lu_batch_solve with GPU DeviceBuffer inputs and info_out=None.
+    m1_buf = tenuon.DeviceBuffer((batch, 1, 1), dtype="float64", backend="cuda")
+    r1_buf = tenuon.DeviceBuffer((batch, 1, 1), dtype="float64", backend="cuda")
+    m1_np = np.array([[[2.0]], [[4.0]], [[5.0]]], dtype=np.float64)
+    r1_np = np.array([[[6.0]], [[12.0]], [[20.0]]], dtype=np.float64)
+    m1_buf.copy_from(m1_np)
+    r1_buf.copy_from(r1_np)
+    x1_buf, info1_buf = tenuon.ops.dense_lu_batch_solve(m1_buf, r1_buf, info_out=None)
+    assert isinstance(info1_buf, tenuon.DeviceBuffer)
+    assert info1_buf.backend == "cuda"
+    assert info1_buf.dtype == "int32"
+    torch.cuda.synchronize()
+    np.testing.assert_array_equal(torch.from_dlpack(info1_buf).cpu().numpy(), np.zeros(batch, dtype=np.int32))
+    np.testing.assert_allclose(torch.from_dlpack(x1_buf).cpu().numpy(), r1_np / m1_np, rtol=1e-14, atol=1e-14)
+    del out_rhs, rhs_buf

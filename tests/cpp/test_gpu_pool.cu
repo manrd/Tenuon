@@ -449,6 +449,35 @@ void test_threads_with_own_streams() {
     }
 }
 
+// Stress concurrent gpu_free() and Stream destruction on the same stream handle.
+void test_concurrent_free_and_stream_destroy() {
+    using namespace tenuon::core;
+    const Backend gpu = tenuon::test::gpu_backend();
+    constexpr std::size_t kBytes = 4096U;
+    for (int round = 0; round < 200; ++round) {
+        auto stream = std::make_unique<Stream>(gpu, /*blocking=*/false);
+        const Stream::NativeHandle raw = stream->native_handle();
+        void* p1 = detail::gpu_allocate(kBytes, raw);
+        void* p2 = detail::gpu_allocate(kBytes, raw);
+        write_value_kernel<<<1, 1, 0, raw>>>(round, static_cast<int*>(p1));
+        write_value_kernel<<<1, 1, 0, raw>>>(round + 1, static_cast<int*>(p2));
+        TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+
+        std::thread freer([p1, p2, raw] {
+            detail::gpu_free(p1, raw);
+            detail::gpu_free(p2, raw);
+        });
+        std::thread destroyer([&stream] {
+            stream.reset();
+        });
+        freer.join();
+        destroyer.join();
+        TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+    }
+    wait_for_device();
+    gpu_pool_trim();
+}
+
 }  // namespace
 #endif
 
@@ -464,6 +493,7 @@ int main() {
             test_free_without_stream_waits();
             test_blocks_of_ended_streams();
             test_per_thread_stream_handle();
+            test_concurrent_free_and_stream_destroy();
         }
         test_threads_with_own_streams();
         std::cout << "test_gpu_pool: " << tenuon::test::gpu_label() << " "

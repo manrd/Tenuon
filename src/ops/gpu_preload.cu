@@ -22,8 +22,17 @@ void gpu_preload(const tenuon::core::Stream& stream) {
     if (tenuon::core::gpu_allocator() == tenuon::core::GpuAllocator::Pool) {
         constexpr std::size_t kBytes = std::size_t{2} << 20U;
         void* blocks[3] = {};
-        for (void*& block : blocks) {
-            block = tenuon::core::detail::gpu_allocate(kBytes, stream.native_handle());
+        std::size_t allocated = 0U;
+        try {
+            for (void*& block : blocks) {
+                block = tenuon::core::detail::gpu_allocate(kBytes, stream.native_handle());
+                ++allocated;
+            }
+        } catch (...) {
+            for (std::size_t i = 0U; i < allocated; ++i) {
+                tenuon::core::detail::gpu_free(blocks[i], stream.native_handle());
+            }
+            throw;
         }
         for (void* block : blocks) {
             tenuon::core::detail::gpu_free(block, stream.native_handle());

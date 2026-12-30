@@ -255,6 +255,45 @@ void test_cpu_pool() {
     shutdown_cpu_pool();
 }
 
+#if TENUON_GPU_DEVICE_COMPILATION
+__global__ void buffer_lifetime_delay_kernel(int iters, float* out, std::size_t n) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && n > 0U) {
+        double x = 1.0;
+        for (int i = 0; i < iters; ++i) {
+            x = x * 1.0000000001 + 1.0e-12;
+        }
+        out[0] = static_cast<float>(x);
+    }
+}
+
+void test_buffer_outlives_nonblocking_stream() {
+    using namespace tenuon::core;
+    const Backend gpu = tenuon::test::gpu_backend();
+    constexpr std::size_t kCount = 4096U;
+    std::vector<float> h_out(kCount, 0.0f);
+    for (int it = 0; it < 16; ++it) {
+        DeviceBuffer<float> buf(gpu);
+        {
+            Stream stream(gpu, /*blocking=*/false);
+            buf.resize(kCount, stream);
+            buf.zero(stream);
+            buffer_lifetime_delay_kernel<<<1, 1, 0, stream.native_handle()>>>(
+                200000, buf.data(), buf.size());
+            TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+            // stream goes out of scope while the kernel is still queued.
+        }
+        // buf goes out of scope after its allocating non-blocking stream ended.
+    }
+    Stream check_stream(gpu, /*blocking=*/false);
+    DeviceBuffer<float> verify(kCount, check_stream, gpu);
+    verify.zero(check_stream);
+    verify.copy_to_host(h_out.data(), kCount, check_stream);
+    check_stream.synchronize();
+    TENUON_TEST_CHECK(cudaGetLastError() == cudaSuccess);
+    TENUON_TEST_CHECK(h_out[0] == 0.0f);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -273,6 +312,9 @@ int main() {
         test_buffer_invariants<double>(tenuon::test::gpu_backend());
         test_async_buffer_release<float>(tenuon::test::gpu_backend());
         test_async_buffer_release<double>(tenuon::test::gpu_backend());
+#if TENUON_GPU_DEVICE_COMPILATION
+        test_buffer_outlives_nonblocking_stream();
+#endif
         std::cout << "test_core_buffers: CPU + " << tenuon::test::gpu_label() << " passed\n";
     } else {
         std::cout << "test_core_buffers: CPU passed (GPU unavailable)\n";

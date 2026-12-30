@@ -17,6 +17,28 @@ namespace tenuon::core {
 #if TENUON_CUDA_ENABLED
 namespace {
 
+struct ScopedCudaDevice {
+    int prev = 0;
+    bool switched = false;
+
+    explicit ScopedCudaDevice(int target) noexcept {
+        if (cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) {
+                switched = true;
+            }
+        }
+    }
+
+    ~ScopedCudaDevice() noexcept {
+        if (switched) {
+            (void)cudaSetDevice(prev);
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
+
 // Pool of retired per-thread blocking CUDA streams, keyed by device ID.
 // Never call cudaStreamDestroy() inside a thread_local destructor on Windows:
 // the MSVC CRT runs thread_local destructors under the loader lock during
@@ -33,17 +55,85 @@ CudaBlockingFreelist& cuda_blocking_freelist() {
     return *fl;
 }
 
+// Pool of retired stream-end events, keyed by device ID.
+// Control block destructors append to pending_events without calling CUDA APIs
+// so teardown under the Windows loader lock cannot deadlock. Completed events
+// are recycled into free_events by acquire_end_event().
+struct CudaEventFreelist {
+    std::mutex mutex;
+    std::unordered_map<int, std::vector<cudaEvent_t>> free_events;
+    std::unordered_map<int, std::vector<cudaEvent_t>> pending_events;
+};
+
+CudaEventFreelist& cuda_event_freelist() {
+    static auto* fl = new CudaEventFreelist();
+    return *fl;
+}
+
+cudaEvent_t acquire_end_event(int device_id) noexcept {
+    ScopedCudaDevice guard(device_id);
+    CudaEventFreelist& fl = cuda_event_freelist();
+    {
+        std::lock_guard<std::mutex> lock(fl.mutex);
+        const auto pit = fl.pending_events.find(device_id);
+        if (pit != fl.pending_events.end() && !pit->second.empty()) {
+            std::vector<cudaEvent_t>& pending = pit->second;
+            std::vector<cudaEvent_t>& ready = fl.free_events[device_id];
+            std::size_t write = 0U;
+            for (std::size_t i = 0U; i < pending.size(); ++i) {
+                if (cudaEventQuery(pending[i]) == cudaSuccess) {
+                    ready.push_back(pending[i]);
+                } else {
+                    (void)cudaGetLastError();
+                    pending[write++] = pending[i];
+                }
+            }
+            pending.resize(write);
+        }
+        const auto fit = fl.free_events.find(device_id);
+        if (fit != fl.free_events.end() && !fit->second.empty()) {
+            cudaEvent_t ev = fit->second.back();
+            fit->second.pop_back();
+            return ev;
+        }
+    }
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return ev;
+}
+
 }  // namespace
 #endif
+
+StreamControlBlock::~StreamControlBlock() noexcept {
+#if TENUON_CUDA_ENABLED
+    cudaEvent_t ev = end_event.exchange(nullptr, std::memory_order_acq_rel);
+    if (ev != nullptr) {
+        try {
+            CudaEventFreelist& fl = cuda_event_freelist();
+            std::lock_guard<std::mutex> lock(fl.mutex);
+            fl.pending_events[device_id].push_back(ev);
+        } catch (const std::bad_alloc&) {
+            // Keep the event alive instead of destroying it during teardown.
+        }
+    }
+#endif
+}
 
 Stream::Stream(Backend backend, bool blocking)
     : handle_(nullptr), backend_(resolve_backend(backend)), owned_(false) {
     if (backend_ == Backend::Cuda) {
 #if TENUON_CUDA_ENABLED
+        int dev = 0;
+        TENUON_GPU_CHECK(cudaGetDevice(&dev));
         const unsigned int flags = blocking ? cudaStreamDefault : cudaStreamNonBlocking;
         TENUON_GPU_CHECK(cudaStreamCreateWithFlags(&handle_, flags));
         owned_ = true;
-        alive_ = std::make_shared<std::atomic<bool>>(true);
+        alive_ = std::make_shared<StreamControlBlock>();
+        alive_->device_id = dev;
         detail::gpu_pool_add_stream(handle_);
 #else
         (void)blocking;
@@ -51,10 +141,13 @@ Stream::Stream(Backend backend, bool blocking)
 #endif
     } else if (backend_ == Backend::Rocm) {
 #if TENUON_ROCM_ENABLED
+        int dev = 0;
+        TENUON_GPU_CHECK(hipGetDevice(&dev));
         const unsigned int flags = blocking ? hipStreamDefault : hipStreamNonBlocking;
         TENUON_GPU_CHECK(hipStreamCreateWithFlags(&handle_, flags));
         owned_ = true;
-        alive_ = std::make_shared<std::atomic<bool>>(true);
+        alive_ = std::make_shared<StreamControlBlock>();
+        alive_->device_id = dev;
         detail::gpu_pool_add_stream(handle_);
 #else
         (void)blocking;
@@ -79,13 +172,14 @@ const Stream& Stream::thread_blocking_cuda() {
 #if TENUON_CUDA_ENABLED
     struct CachedCudaBlockingStream {
         int device_id = 0;
-        std::shared_ptr<std::atomic<bool>> alive;
+        std::shared_ptr<StreamControlBlock> alive;
         Stream stream;
 
-        CachedCudaBlockingStream()
-            : alive(std::make_shared<std::atomic<bool>>(true)),
+        explicit CachedCudaBlockingStream(int dev)
+            : device_id(dev),
+              alive(std::make_shared<StreamControlBlock>()),
               stream(Backend::Cpu) {
-            TENUON_GPU_CHECK(cudaGetDevice(&device_id));
+            alive->device_id = device_id;
             NativeHandle handle = nullptr;
             {
                 CudaBlockingFreelist& fl = cuda_blocking_freelist();
@@ -105,7 +199,7 @@ const Stream& Stream::thread_blocking_cuda() {
 
         ~CachedCudaBlockingStream() noexcept {
             if (alive != nullptr) {
-                alive->store(false, std::memory_order_release);
+                alive->alive.store(false, std::memory_order_release);
             }
             const NativeHandle handle = stream.native_handle();
             if (handle == nullptr) {
@@ -121,8 +215,15 @@ const Stream& Stream::thread_blocking_cuda() {
         }
     };
 
-    thread_local CachedCudaBlockingStream cached;
-    return cached.stream;
+    int dev = 0;
+    TENUON_GPU_CHECK(cudaGetDevice(&dev));
+    thread_local std::unordered_map<int, std::unique_ptr<CachedCudaBlockingStream>> cached;
+    auto it = cached.find(dev);
+    if (it == cached.end()) {
+        auto entry = std::make_unique<CachedCudaBlockingStream>(dev);
+        it = cached.emplace(dev, std::move(entry)).first;
+    }
+    return it->second->stream;
 #else
     throw std::runtime_error("CUDA backend is not enabled in this build");
 #endif
@@ -130,8 +231,15 @@ const Stream& Stream::thread_blocking_cuda() {
 
 const Stream& Stream::thread_blocking_rocm() {
 #if TENUON_ROCM_ENABLED
-    thread_local Stream cached(Backend::Rocm, /*blocking=*/true);
-    return cached;
+    int dev = 0;
+    TENUON_GPU_CHECK(hipGetDevice(&dev));
+    thread_local std::unordered_map<int, std::unique_ptr<Stream>> cached;
+    auto it = cached.find(dev);
+    if (it == cached.end()) {
+        auto entry = std::make_unique<Stream>(Backend::Rocm, /*blocking=*/true);
+        it = cached.emplace(dev, std::move(entry)).first;
+    }
+    return *it->second;
 #else
     throw std::runtime_error("ROCm backend is not enabled in this build");
 #endif
@@ -187,14 +295,38 @@ void Stream::synchronize() const {
 }
 
 void Stream::release() noexcept {
-    if (alive_ != nullptr) {
-        alive_->store(false, std::memory_order_release);
-        alive_.reset();
-    }
     if (owned_ && is_gpu_backend(backend_) && handle_ != nullptr) {
+#if TENUON_CUDA_ENABLED
+        if (backend_ == Backend::Cuda && alive_ != nullptr) {
+            const int dev = alive_->device_id;
+            ScopedCudaDevice guard(dev);
+            cudaEvent_t ev = acquire_end_event(dev);
+            if (ev != nullptr) {
+                if (detail::gpu_record_event(ev, handle_) == cudaSuccess) {
+                    alive_->end_event.store(ev, std::memory_order_release);
+                } else {
+                    (void)cudaGetLastError();
+                    try {
+                        CudaEventFreelist& fl = cuda_event_freelist();
+                        std::lock_guard<std::mutex> lock(fl.mutex);
+                        fl.free_events[dev].push_back(ev);
+                    } catch (const std::bad_alloc&) {
+                        // Keep the event alive instead of destroying it.
+                    }
+                }
+            }
+        }
+#endif
+        if (alive_ != nullptr) {
+            alive_->alive.store(false, std::memory_order_release);
+            alive_.reset();
+        }
 #if TENUON_GPU_ENABLED
         detail::gpu_destroy_stream(handle_);
 #endif
+    } else if (alive_ != nullptr) {
+        alive_->alive.store(false, std::memory_order_release);
+        alive_.reset();
     }
     handle_ = nullptr;
     backend_ = Backend::Cpu;

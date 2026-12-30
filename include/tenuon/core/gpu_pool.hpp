@@ -73,6 +73,13 @@ namespace detail {
 /// Free ptr, ordered on stream. A null stream frees synchronously (cudaFree semantics).
 void gpu_free(void* ptr, Stream::NativeHandle stream) noexcept;
 
+#if TENUON_GPU_ENABLED
+/// Free ptr after event completes, without synchronizing the host thread.
+/// Under the async allocator, enqueues a wait on legacy stream 0 followed by
+/// cudaFreeAsync on stream 0. Under the pool allocator, falls back to gpu_free(ptr, nullptr).
+void gpu_free_after_event(void* ptr, int device_id, cudaEvent_t event) noexcept;
+#endif
+
 /// Tell the pool that Tenuon created stream. Stream calls this function.
 void gpu_pool_add_stream(Stream::NativeHandle stream) noexcept;
 

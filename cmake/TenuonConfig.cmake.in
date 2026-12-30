@@ -2,7 +2,11 @@
 
 include(CMakeFindDependencyMacro)
 
-find_dependency(OpenMP)
+find_dependency(Threads)
+
+if("@OpenMP_CXX_FOUND@")
+    find_dependency(OpenMP)
+endif()
 
 if(@TENUON_CUDA_ACTIVE@)
     find_dependency(CUDAToolkit)

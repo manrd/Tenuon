@@ -41,10 +41,12 @@ struct PyDeviceBuffer {
     std::string dtype_name;
     tenuon::core::Backend backend;
     int device_id = 0;
+    tenuon::core::Stream::NativeHandle last_stream = nullptr;
+    std::shared_ptr<tenuon::core::StreamControlBlock> last_stream_control;
 
     static std::size_t compute_numel(const std::vector<std::size_t>& shp) {
         if (shp.empty()) {
-            return 0U;
+            return 1U;
         }
         std::size_t n = 1U;
         for (std::size_t d : shp) {
@@ -54,6 +56,44 @@ struct PyDeviceBuffer {
             n *= d;
         }
         return n;
+    }
+
+    void record_stream(const tenuon::core::Stream& st) noexcept {
+        if (tenuon::core::is_gpu_backend(backend) && st.is_valid_gpu()) {
+            last_stream = st.native_handle();
+            last_stream_control = st.alive_token();
+        }
+    }
+
+    void ensure_unique_for_realloc(
+        std::size_t new_cap,
+        bool preserve,
+        const tenuon::core::Stream& st) {
+        if (new_cap <= capacity() || storage.use_count() <= 1) {
+            return;
+        }
+        // Live DLPack views hold a reference to storage. Allocate a new backing
+        // buffer so existing views keep their original memory valid.
+        std::shared_ptr<BufferVariant> next;
+        std::visit([&](const auto& old_buf) {
+            using T = typename std::decay_t<decltype(old_buf)>::value_type;
+            tenuon::core::DeviceBuffer<T> fresh(backend);
+            fresh.reserve(new_cap, st);
+            if (preserve && old_buf.size() > 0U && old_buf.data() != nullptr) {
+                fresh.resize(old_buf.size(), st);
+                if (backend == tenuon::core::Backend::Cpu) {
+                    std::memcpy(fresh.data(), old_buf.data(), old_buf.nbytes());
+                } else {
+#if TENUON_GPU_ENABLED
+                    TENUON_GPU_CHECK(cudaMemcpyAsync(
+                        fresh.data(), old_buf.data(), old_buf.nbytes(),
+                        cudaMemcpyDeviceToDevice, st.native_handle()));
+#endif
+                }
+            }
+            next = std::make_shared<BufferVariant>(std::move(fresh));
+        }, *storage);
+        storage = std::move(next);
     }
 
     PyDeviceBuffer(
@@ -107,6 +147,7 @@ struct PyDeviceBuffer {
             throw nb::value_error(
                 ("Unsupported dtype '" + dtype + "'; expected 'float32', 'float64', or 'int32'").c_str());
         }
+        record_stream(st);
     }
 
     [[nodiscard]] void* raw_data() const noexcept {
@@ -154,7 +195,9 @@ struct PyDeviceBuffer {
         const tenuon::core::Stream& st = tenuon::core::is_gpu_backend(backend)
             ? resolve_gpu_stream_for_py(stream_ptr, backend, "DeviceBuffer::reserve")
             : cpu_st;
+        ensure_unique_for_realloc(new_cap, /*preserve=*/true, st);
         std::visit([&](auto& buf) { buf.reserve(new_cap, st); }, *storage);
+        record_stream(st);
     }
 
     void resize(const std::vector<std::size_t>& new_shape, const tenuon::core::Stream* stream_ptr) {
@@ -163,24 +206,30 @@ struct PyDeviceBuffer {
         const tenuon::core::Stream& st = tenuon::core::is_gpu_backend(backend)
             ? resolve_gpu_stream_for_py(stream_ptr, backend, "DeviceBuffer::resize")
             : cpu_st;
+        ensure_unique_for_realloc(new_numel, /*preserve=*/true, st);
         std::visit([&](auto& buf) { buf.resize(new_numel, st); }, *storage);
+        record_stream(st);
         shape = new_shape;
     }
 
-    void copy_from(const nb::ndarray<>& src, const tenuon::core::Stream* stream_ptr) {
+    void copy_from(const nb::ndarray<nb::ro>& src, const tenuon::core::Stream* stream_ptr) {
         require_c_contiguous(src, "src");
         const auto src_backend = backend_from_dlpack(src, "src");
         if (src.dtype() != dlpack_dtype()) {
             throw nb::value_error("Source array dtype does not match DeviceBuffer dtype");
+        }
+        const bool dst_gpu = tenuon::core::is_gpu_backend(backend);
+        const bool src_gpu = tenuon::core::is_gpu_backend(src_backend);
+        if (dst_gpu && src_gpu && src.device_id() != device_id) {
+            throw nb::value_error("Source array device_id does not match DeviceBuffer device_id");
         }
         std::vector<std::size_t> new_shape(src.ndim());
         for (std::size_t i = 0; i < src.ndim(); ++i) {
             new_shape[i] = src.shape(i);
         }
         const std::size_t numel = src.size();
+        const void* src_ptr = src.data();
 
-        const bool dst_gpu = tenuon::core::is_gpu_backend(backend);
-        const bool src_gpu = tenuon::core::is_gpu_backend(src_backend);
         const bool involves_gpu = dst_gpu || src_gpu;
         const auto gpu_backend = dst_gpu ? backend : src_backend;
         tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
@@ -188,35 +237,51 @@ struct PyDeviceBuffer {
             ? resolve_gpu_stream_for_py(stream_ptr, gpu_backend, "DeviceBuffer::copy_from")
             : cpu_st;
 
-        if (src_backend == tenuon::core::Backend::Cpu) {
-            std::visit([&](auto& buf) {
-                using T = typename std::decay_t<decltype(buf)>::value_type;
-                buf.copy_from_host(static_cast<const T*>(src.data()), numel, st);
-            }, *storage);
-        } else {
-            std::visit([&](auto& buf) {
-                buf.resize(numel, st);
+        {
+            nb::gil_scoped_release release;
+            const bool cpu_self_copy =
+                (src_backend == tenuon::core::Backend::Cpu) &&
+                (backend == tenuon::core::Backend::Cpu) &&
+                (src_ptr != nullptr && src_ptr == raw_data()) &&
+                (numel <= capacity());
+            if (cpu_self_copy) {
+                std::visit([&](auto& buf) { buf.resize(numel, st); }, *storage);
+            } else {
+                ensure_unique_for_realloc(numel, /*preserve=*/false, st);
+                if (src_backend == tenuon::core::Backend::Cpu) {
+                    std::visit([&](auto& buf) {
+                        using T = typename std::decay_t<decltype(buf)>::value_type;
+                        buf.copy_from_host(static_cast<const T*>(src_ptr), numel, st);
+                    }, *storage);
+                } else {
+                    std::visit([&](auto& buf) {
+                        buf.resize(numel, st);
 #if TENUON_GPU_ENABLED
-                using T = typename std::decay_t<decltype(buf)>::value_type;
-                const cudaMemcpyKind kind = dst_gpu
-                    ? cudaMemcpyDeviceToDevice
-                    : cudaMemcpyDeviceToHost;
-                if (numel > 0U) {
-                    const std::size_t bytes = tenuon::core::checked_byte_size(numel, sizeof(T));
-                    TENUON_GPU_CHECK(cudaMemcpyAsync(
-                        buf.data(), src.data(), bytes, kind, st.native_handle()));
-                }
+                        using T = typename std::decay_t<decltype(buf)>::value_type;
+                        const cudaMemcpyKind kind = dst_gpu
+                            ? cudaMemcpyDeviceToDevice
+                            : cudaMemcpyDeviceToHost;
+                        if (numel > 0U) {
+                            const std::size_t bytes =
+                                tenuon::core::checked_byte_size(numel, sizeof(T));
+                            TENUON_GPU_CHECK(cudaMemcpyAsync(
+                                buf.data(), src_ptr, bytes, kind, st.native_handle()));
+                        }
 #else
-                throw std::runtime_error("GPU backend (CUDA or ROCm) is not enabled in this build");
+                        throw std::runtime_error(
+                            "GPU backend (CUDA or ROCm) is not enabled in this build");
 #endif
-            }, *storage);
+                    }, *storage);
+                }
+            }
+            // When copying into a CPU buffer from GPU without an explicit stream, synchronize so
+            // host reads observe completed transfer data.
+            if (backend == tenuon::core::Backend::Cpu && src_gpu && stream_ptr == nullptr) {
+                st.synchronize();
+            }
         }
+        record_stream(st);
         shape = std::move(new_shape);
-        // When copying into a CPU buffer from GPU without an explicit stream, synchronize so host
-        // reads observe completed transfer data.
-        if (backend == tenuon::core::Backend::Cpu && src_gpu && stream_ptr == nullptr) {
-            st.synchronize();
-        }
     }
 
     void sync_for_dlpack_consumer(nb::object stream_obj) const {
@@ -229,9 +294,22 @@ struct PyDeviceBuffer {
             // DLPack sentinel: no synchronization requested.
             return;
         }
-        const auto& prod_stream = tenuon::core::Stream::thread_blocking_gpu(backend);
+        cudaStream_t prod_handle = nullptr;
+        if (last_stream != nullptr &&
+            (!last_stream_control ||
+             last_stream_control->alive.load(std::memory_order_acquire))) {
+            prod_handle = last_stream;
+        } else {
+            prod_handle = tenuon::core::Stream::thread_blocking_gpu(backend).native_handle();
+        }
         cudaStream_t consumer_stream = nullptr;
-        if (raw_val == 1) {
+        if (raw_val == 0) {
+            if (backend == tenuon::core::Backend::Rocm) {
+                consumer_stream = nullptr;
+            } else {
+                return;
+            }
+        } else if (raw_val == 1) {
             consumer_stream = cudaStreamLegacy;
         } else if (raw_val == 2) {
             consumer_stream = cudaStreamPerThread;
@@ -240,11 +318,11 @@ struct PyDeviceBuffer {
         } else {
             return;
         }
-        if (consumer_stream != prod_stream.native_handle()) {
+        if (consumer_stream != prod_handle) {
             cudaEvent_t ev = nullptr;
             TENUON_GPU_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             const cudaError_t rec_err =
-                tenuon::core::detail::gpu_record_event(ev, prod_stream.native_handle());
+                tenuon::core::detail::gpu_record_event(ev, prod_handle);
             const cudaError_t wait_err =
                 (rec_err == cudaSuccess) ? cudaStreamWaitEvent(consumer_stream, ev, 0) : rec_err;
             (void)cudaEventDestroy(ev);

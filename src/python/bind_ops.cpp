@@ -3330,6 +3330,10 @@ void bind_ops(nb::module_& m) {
                 }
                 require_vec3_array(*g_node_a, "g_node_a");
                 require_vec3_array(*g_node_b, "g_node_b");
+                if (static_cast<tenuon::core::Index>(g_node_a->shape(0)) != ns ||
+                    static_cast<tenuon::core::Index>(g_node_b->shape(0)) != ns) {
+                    throw nb::value_error("g_node_a and g_node_b must have shape (N_s, 3)");
+                }
                 require_matching_backend(backend, *g_node_a, "g_node_a");
                 require_matching_backend(backend, *g_node_b, "g_node_b");
                 require_matching_dtype(dt, *g_node_a, "g_node_a");
@@ -3355,16 +3359,34 @@ void bind_ops(nb::module_& m) {
                 }
                 require_vec3_array(*g_chain_end_a, "g_chain_end_a");
                 require_vec3_array(*g_chain_end_b, "g_chain_end_b");
+                if (static_cast<tenuon::core::Index>(g_chain_end_a->shape(0)) != ns ||
+                    static_cast<tenuon::core::Index>(g_chain_end_b->shape(0)) != ns) {
+                    throw nb::value_error("g_chain_end_a and g_chain_end_b must have shape (N_s, 3)");
+                }
                 require_matching_backend(backend, *g_chain_end_a, "g_chain_end_a");
                 require_matching_backend(backend, *g_chain_end_b, "g_chain_end_b");
                 require_matching_dtype(dt, *g_chain_end_a, "g_chain_end_a");
                 require_matching_dtype(dt, *g_chain_end_b, "g_chain_end_b");
             }
+            auto require_vec3_len = [](const auto& arr, tenuon::core::Index expected, const char* name) {
+                require_vec3_array(arr, name);
+                if (static_cast<tenuon::core::Index>(arr.shape(0)) != expected) {
+                    throw nb::value_error(
+                        (std::string(name) + " must have shape (" +
+                         std::to_string(expected) + ", 3)").c_str());
+                }
+            };
+            require_vec3_len(g_targets, nt, "g_targets");
+            require_vec3_len(g_vec, nt, "g_vec");
+            require_vec3_len(g_seg_a, ns, "g_seg_a");
+            require_vec3_len(g_seg_b, ns, "g_seg_b");
+            require_vec3_len(g_end_a, ns, "g_end_a");
+            require_vec3_len(g_end_b, ns, "g_end_b");
+            require_vec3_len(g_ray_dir, ns, "g_ray_dir");
             for (const auto& pair : {std::pair{&g_targets, "g_targets"}, std::pair{&g_vec, "g_vec"},
                                      std::pair{&g_seg_a, "g_seg_a"}, std::pair{&g_seg_b, "g_seg_b"},
                                      std::pair{&g_end_a, "g_end_a"}, std::pair{&g_end_b, "g_end_b"},
                                      std::pair{&g_ray_dir, "g_ray_dir"}}) {
-                require_vec3_array(*pair.first, pair.second);
                 require_matching_backend(backend, *pair.first, pair.second);
                 require_matching_dtype(dt, *pair.first, pair.second);
             }
@@ -3589,9 +3611,17 @@ void bind_ops(nb::module_& m) {
             validate_optional_group_arrays(
                 backend, dt, nt, ns, src_group, target_group, target_rc2, use_cross_group,
                 sg_ptr, tg_ptr, tr_ptr);
-            require_vec3_array(g_targets, "g_targets");
-            require_vec3_array(g_normals, "g_normals");
-            require_vec3_array(g_sources, "g_sources");
+            auto require_vec3_len = [](const auto& arr, tenuon::core::Index expected, const char* name) {
+                require_vec3_array(arr, name);
+                if (static_cast<tenuon::core::Index>(arr.shape(0)) != expected) {
+                    throw nb::value_error(
+                        (std::string(name) + " must have shape (" +
+                         std::to_string(expected) + ", 3)").c_str());
+                }
+            };
+            require_vec3_len(g_targets, nt, "g_targets");
+            require_vec3_len(g_normals, nt, "g_normals");
+            require_vec3_len(g_sources, ns, "g_sources");
             require_1d_len(g_target_rc2, nt, "g_target_rc2");
             require_1d_len(g_weight, ns, "g_weight");
             require_1d_len(g_src_rc2, ns, "g_src_rc2");
@@ -4294,6 +4324,9 @@ void bind_ops(nb::module_& m) {
             require_int64_arr(pivots, "pivots");
             require_c_contiguous(scale, "scale");
             require_c_contiguous(b, "b");
+            if (rhs.ndim() != 2U) {
+                throw nb::value_error("rhs must have shape (B, 3*N)");
+            }
             const auto batch = tenuon::core::checked_index(rhs.shape(0), "rhs");
             const auto n3 = tenuon::core::checked_index(rhs.shape(1), "rhs");
             if (n3 % 3 != 0) {
@@ -4405,11 +4438,11 @@ void bind_ops(nb::module_& m) {
             require_c_contiguous(x1, "x1");
             require_bool_arr(bad, "bad");
             require_c_contiguous(out, "out");
-            const auto batch = tenuon::core::checked_index(x1.shape(0), "x1");
-            const auto n = tenuon::core::checked_index(x1.shape(1), "x1");
             if (x1.ndim() != 2U) {
                 throw nb::value_error("x1 must have shape (B, N)");
             }
+            const auto batch = tenuon::core::checked_index(x1.shape(0), "x1");
+            const auto n = tenuon::core::checked_index(x1.shape(1), "x1");
             const auto bu = static_cast<std::size_t>(batch);
             const auto nu = static_cast<std::size_t>(n);
             auto check_shape = [](const auto& arr, const char* name, std::initializer_list<std::size_t> expected) {
@@ -4492,6 +4525,9 @@ void bind_ops(nb::module_& m) {
             require_c_contiguous(dd_dx, "dd_dx");
             require_c_contiguous(dd_du, "dd_du");
             require_c_contiguous(mat_m, "mat_m");
+            if (jac.ndim() != 3U) {
+                throw nb::value_error("jac must have shape (B, 3*N, 3*N)");
+            }
             const auto batch = tenuon::core::checked_index(jac.shape(0), "jac");
             const auto n3 = tenuon::core::checked_index(jac.shape(1), "jac");
             if (n3 % 3 != 0) {
@@ -4580,11 +4616,11 @@ void bind_ops(nb::module_& m) {
             require_c_contiguous(rhs, "rhs");
             require_c_contiguous(step, "step");
             require_bool_arr(ok, "ok");
-            const auto batch = tenuon::core::checked_index(rhs.shape(0), "rhs");
-            const auto n3 = tenuon::core::checked_index(rhs.shape(1), "rhs");
             if (rhs.ndim() != 2U) {
                 throw nb::value_error("rhs must have shape (B, M)");
             }
+            const auto batch = tenuon::core::checked_index(rhs.shape(0), "rhs");
+            const auto n3 = tenuon::core::checked_index(rhs.shape(1), "rhs");
             const auto bu = static_cast<std::size_t>(batch);
             const auto n3u = static_cast<std::size_t>(n3);
             if (jac.ndim() != 3U || jac.shape(0) != bu || jac.shape(1) != n3u || jac.shape(2) != n3u) {

@@ -37,18 +37,19 @@ def _dlpack_fast_call(fn):
         tensor_type = getattr(torch, "Tensor", None)
         if tensor_type is None:
             return fn(*args, **kwargs)
-        device = -1
+        devices: set[int] = set()
         for value in args:
             if type(value) is tensor_type and value.is_cuda:
-                device = value.get_device()
-                break
-        if device < 0:
+                devices.add(value.get_device())
+        if kwargs:
             for value in kwargs.values():
                 if type(value) is tensor_type and value.is_cuda:
-                    device = value.get_device()
-                    break
-        if device < 0 or not _torch_on_default_stream(torch, device):
+                    devices.add(value.get_device())
+        if not devices:
             return fn(*args, **kwargs)
+        for device in devices:
+            if not _torch_on_default_stream(torch, device):
+                return fn(*args, **kwargs)
         torch_utils = getattr(torch, "utils", None)
         dlpack_mod = getattr(torch_utils, "dlpack", None) if torch_utils is not None else None
         to_capsule = getattr(dlpack_mod, "to_dlpack", None) if dlpack_mod is not None else None
@@ -87,13 +88,15 @@ class DenseLU(_ExtensionDenseLU):
         sync_info: bool = True,
     ):
         """Factorize a square ColMajor GPU matrix in place."""
-        return _dlpack_lu_factorize(
+        result = _dlpack_lu_factorize(
             self,
             matrix,
             stream=_coerce_stream(stream),
             check_singular=check_singular,
             sync_info=sync_info,
         )
+        self._set_matrix_keepalive(matrix)
+        return result
 
     def solve(self, rhs, stream=None, trans: bool = False):
         """Solve ``op(A) * X = B`` in place for a ColMajor GPU rhs matrix."""
@@ -2992,6 +2995,10 @@ def _alloc_typed_like(ref, shape: tuple[int, ...], kind: str):
         return np.empty(shape, dtype=np_dt, order="C")
     if isinstance(ref, np.ndarray):
         return np.empty(shape, dtype=np_dt, order="C")
+    if isinstance(ref, _tenuon_ext.DeviceBuffer):
+        if kind == "int32":
+            return _tenuon_ext.DeviceBuffer(shape, dtype="int32", backend=ref.backend)
+        raise TypeError(f"DeviceBuffer does not support temporary dtype '{kind}'")
     if hasattr(ref, "new_empty"):
         import torch
 

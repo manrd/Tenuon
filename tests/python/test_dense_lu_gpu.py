@@ -256,6 +256,33 @@ def test_solve_before_factorize_and_wrong_arguments():
         lu.solve(_colmajor(np.ones((5, 1)), "float64"))
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_factorize_keeps_matrix_alive_after_drop(mixed):
+    import gc
+
+    rng = np.random.default_rng(77)
+    n = 300 if mixed else 16
+    a_np = _matrix(rng, n, "dominant")
+    b_np = rng.standard_normal((n, 2))
+    lu = ops.DenseLU("float64", mixed_precision=mixed)
+
+    a_tmp = _colmajor(a_np, "float64")
+    lu.factorize(a_tmp.clone())
+    gc.collect()
+    rhs_g = _colmajor(b_np, "float64")
+    lu.solve(rhs_g)
+    torch.cuda.synchronize()
+    assert _backward_error(a_np, rhs_g.cpu().numpy(), b_np) <= np.sqrt(n) + 2.0
+
+    lu.factorize(a_tmp)
+    del a_tmp
+    gc.collect()
+    rhs_g2 = _colmajor(b_np, "float64")
+    lu.solve(rhs_g2)
+    torch.cuda.synchronize()
+    assert _backward_error(a_np, rhs_g2.cpu().numpy(), b_np) <= np.sqrt(n) + 2.0
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("trans", [False, True])
 @pytest.mark.parametrize(("batch", "n", "nrhs"), [(0, 8, 2), (1, 5, 1), (8, 64, 3), (3, 130, 2), (40, 17, 1)])

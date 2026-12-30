@@ -10,8 +10,21 @@
 
 #include "gpu_preload.hpp"
 
-#if defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
+#if defined(TENUON_ENABLE_CUSOLVER) && (TENUON_ENABLE_CUSOLVER != 0)
+    #include <cstdint>
+    #include <functional>
+    #include <memory>
     #include <mutex>
+    #include <unordered_map>
+    #include <vector>
+#endif
+
+#if defined(TENUON_ENABLE_ROCSOLVER) && (TENUON_ENABLE_ROCSOLVER != 0)
+    #include <cstdint>
+    #include <functional>
+    #include <memory>
+    #include <mutex>
+    #include <unordered_map>
     #include <vector>
 
     #include "tenuon/ops/dense_lu_blocked.cuh"
@@ -352,7 +365,13 @@ DenseLU<Real>::DenseLU()
       dev_workspace_(tenuon::core::Backend::Cuda),
       dev_info_(tenuon::core::Backend::Cuda) {
     check_cusolver(cusolverDnCreate(&handle_), "cusolverDnCreate");
-    check_cusolver(cusolverDnCreateParams(&params_), "cusolverDnCreateParams");
+    try {
+        check_cusolver(cusolverDnCreateParams(&params_), "cusolverDnCreateParams");
+    } catch (...) {
+        (void)cusolverDnDestroy(handle_);
+        handle_ = nullptr;
+        throw;
+    }
 }
 
 template <typename Real>
@@ -816,11 +835,31 @@ void DenseLU<Real>::solve(
 
 namespace {
 
-struct CusolverBatchContext {
+struct CusolverStreamKey {
+    int device_id = 0;
+    cudaStream_t stream = nullptr;
+
+    bool operator==(const CusolverStreamKey& other) const noexcept {
+        return device_id == other.device_id && stream == other.stream;
+    }
+};
+
+struct CusolverStreamKeyHash {
+    std::size_t operator()(const CusolverStreamKey& k) const noexcept {
+        const std::size_t h1 = std::hash<int>{}(k.device_id);
+        const std::size_t h2 =
+            std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(k.stream));
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+    }
+};
+
+struct CusolverBatchEntry {
+    std::mutex mutex;
     cusolverDnHandle_t handle = nullptr;
     cusolverDnParams_t params = nullptr;
+    std::vector<std::uint8_t> host_workspace;
 
-    CusolverBatchContext() {
+    CusolverBatchEntry() {
         check_cusolver(cusolverDnCreate(&handle), "cusolverDnCreate");
         try {
             check_cusolver(cusolverDnCreateParams(&params), "cusolverDnCreateParams");
@@ -831,7 +870,7 @@ struct CusolverBatchContext {
         }
     }
 
-    ~CusolverBatchContext() noexcept {
+    ~CusolverBatchEntry() noexcept {
         if (params != nullptr) {
             (void)cusolverDnDestroyParams(params);
         }
@@ -840,9 +879,35 @@ struct CusolverBatchContext {
         }
     }
 
-    CusolverBatchContext(const CusolverBatchContext&) = delete;
-    CusolverBatchContext& operator=(const CusolverBatchContext&) = delete;
+    CusolverBatchEntry(const CusolverBatchEntry&) = delete;
+    CusolverBatchEntry& operator=(const CusolverBatchEntry&) = delete;
 };
+
+struct CusolverBatchCache {
+    std::mutex map_mutex;
+    std::unordered_map<CusolverStreamKey, std::unique_ptr<CusolverBatchEntry>, CusolverStreamKeyHash>
+        entries;
+};
+
+CusolverBatchCache& cusolver_batch_cache() {
+    // Immortal heap cache: handles must never be destroyed while async work may
+    // still be in flight or during thread or process teardown.
+    static auto* cache = new CusolverBatchCache();
+    return *cache;
+}
+
+CusolverBatchEntry& get_cusolver_batch_entry(int device_id, cudaStream_t stream) {
+    CusolverBatchCache& cache = cusolver_batch_cache();
+    const CusolverStreamKey key{device_id, stream};
+    std::lock_guard<std::mutex> lock(cache.map_mutex);
+    auto& slot = cache.entries[key];
+    if (!slot) {
+        auto created = std::make_unique<CusolverBatchEntry>();
+        check_cusolver(cusolverDnSetStream(created->handle, stream), "cusolverDnSetStream");
+        slot = std::move(created);
+    }
+    return *slot;
+}
 
 }  // namespace
 
@@ -867,8 +932,10 @@ void dense_lu_batch_solve(
         throw std::invalid_argument("dense_lu_batch_solve received a null device pointer");
     }
 
-    CusolverBatchContext ctx;
-    check_cusolver(cusolverDnSetStream(ctx.handle, stream.native_handle()), "cusolverDnSetStream");
+    int device_id = 0;
+    TENUON_GPU_CHECK(cudaGetDevice(&device_id));
+    CusolverBatchEntry& ctx = get_cusolver_batch_entry(device_id, stream.native_handle());
+    std::lock_guard<std::mutex> entry_lock(ctx.mutex);
 
     const std::int64_t n64 = static_cast<std::int64_t>(n);
     const std::int64_t nrhs64 = static_cast<std::int64_t>(nrhs);
@@ -890,8 +957,10 @@ void dense_lu_batch_solve(
         d_bytes, stream, tenuon::core::Backend::Cuda);
     tenuon::core::DeviceBuffer<int> dev_solve_info(
         1U, stream, tenuon::core::Backend::Cuda);
-    std::vector<std::uint8_t> host_workspace(h_bytes);
-    void* host_ptr = h_bytes > 0U ? host_workspace.data() : nullptr;
+    if (h_bytes > ctx.host_workspace.size()) {
+        ctx.host_workspace.resize(h_bytes);
+    }
+    void* host_ptr = h_bytes > 0U ? ctx.host_workspace.data() : nullptr;
 
     for (tenuon::core::Index k = 0; k < batch; ++k) {
         Real* a_k = matrices + static_cast<std::size_t>(k) * mat_stride;
@@ -1498,14 +1567,51 @@ void dense_lu_batch_solve(
         throw std::invalid_argument("dense_lu_batch_solve received a null device pointer");
     }
 
-    struct BatchHandle {
-        rocblas_handle handle = nullptr;
-        ~BatchHandle() noexcept {
-            if (handle != nullptr) {
-                (void)rocblas_destroy_handle(handle);
-            }
+    struct RocblasStreamKey {
+        int device_id = 0;
+        hipStream_t stream = nullptr;
+
+        bool operator==(const RocblasStreamKey& other) const noexcept {
+            return device_id == other.device_id && stream == other.stream;
         }
-    } context;
+    };
+
+    struct RocblasStreamKeyHash {
+        std::size_t operator()(const RocblasStreamKey& k) const noexcept {
+            const std::size_t h1 = std::hash<int>{}(k.device_id);
+            const std::size_t h2 =
+                std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(k.stream));
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+        }
+    };
+
+    struct RocblasBatchEntry {
+        std::mutex mutex;
+        rocblas_handle handle = nullptr;
+    };
+
+    struct RocblasBatchCache {
+        std::mutex map_mutex;
+        std::unordered_map<RocblasStreamKey, std::unique_ptr<RocblasBatchEntry>, RocblasStreamKeyHash>
+            entries;
+    };
+
+    // Immortal heap cache: handles must never be destroyed while async work may
+    // still be in flight or during thread or process teardown.
+    static auto* cache = new RocblasBatchCache();
+    int device_id = 0;
+    TENUON_GPU_CHECK(hipGetDevice(&device_id));
+    RocblasBatchEntry* context_ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> map_lock(cache->map_mutex);
+        auto& slot = cache->entries[RocblasStreamKey{device_id, stream.native_handle()}];
+        if (!slot) {
+            slot = std::make_unique<RocblasBatchEntry>();
+        }
+        context_ptr = slot.get();
+    }
+    RocblasBatchEntry& context = *context_ptr;
+    std::lock_guard<std::mutex> entry_lock(context.mutex);
     detail::LuBatch layout;
     layout.count = static_cast<int>(batch);
     layout.matrix = static_cast<long long>(n) * n;

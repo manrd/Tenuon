@@ -128,7 +128,12 @@ public:
         }
         T* new_ptr = allocate(new_capacity, stream);
         if (size_ > 0U && ptr_ != nullptr) {
-            copy_internal(new_ptr, ptr_, size_, stream);
+            try {
+                copy_internal(new_ptr, ptr_, size_, stream);
+            } catch (...) {
+                free_raw(new_ptr, &stream);
+                throw;
+            }
         }
         deallocate(&stream);
         ptr_ = new_ptr;
@@ -291,6 +296,25 @@ private:
         }
     }
 
+    void free_raw(T* ptr, const Stream* stream) const noexcept {
+        if (ptr == nullptr) {
+            return;
+        }
+        if (backend_ == Backend::Cpu) {
+            detail::aligned_host_free(ptr);
+        } else {
+#if TENUON_GPU_ENABLED
+            if (stream != nullptr && stream->is_valid_gpu() && stream->backend() == backend_) {
+                detail::gpu_free(ptr, stream->native_handle());
+            } else {
+                detail::gpu_free(ptr, nullptr);
+            }
+#else
+            (void)stream;
+#endif
+        }
+    }
+
     void deallocate(const Stream* stream) noexcept {
         if (ptr_ == nullptr) {
             return;
@@ -299,16 +323,31 @@ private:
             detail::aligned_host_free(ptr_);
         } else {
 #if TENUON_GPU_ENABLED
-            // Every GPU allocation is made with cudaMallocAsync. It must be
-            // released with cudaFreeAsync, on the stream that owns it, or the
-            // memory pool bookkeeping is corrupted. A plain cudaFree on pool
-            // memory is undefined behavior.
+            // Every GPU allocation is made with cudaMallocAsync (or the caching pool).
+            // Release it on a live ordered stream when possible.
             if (stream != nullptr && stream->is_valid_gpu() && stream->backend() == backend_) {
                 detail::gpu_free(ptr_, stream->native_handle());
             } else if (
                 alloc_stream_ != nullptr &&
-                (!alloc_stream_alive_ || alloc_stream_alive_->load(std::memory_order_acquire))) {
+                (!alloc_stream_alive_ ||
+                 alloc_stream_alive_->alive.load(std::memory_order_acquire))) {
                 detail::gpu_free(ptr_, alloc_stream_);
+            } else if (alloc_stream_alive_ != nullptr) {
+#if TENUON_CUDA_ENABLED
+                if (backend_ == Backend::Cuda && gpu_allocator() == GpuAllocator::Async) {
+                    cudaEvent_t ev =
+                        alloc_stream_alive_->end_event.load(std::memory_order_acquire);
+                    if (ev != nullptr) {
+                        detail::gpu_free_after_event(ptr_, alloc_stream_alive_->device_id, ev);
+                    } else {
+                        detail::gpu_free(ptr_, nullptr);
+                    }
+                } else {
+                    detail::gpu_free(ptr_, nullptr);
+                }
+#else
+                detail::gpu_free(ptr_, nullptr);
+#endif
             } else {
                 detail::gpu_free(ptr_, nullptr);
             }
@@ -326,10 +365,11 @@ private:
     std::size_t capacity_ = 0U;
     Backend backend_ = Backend::Cpu;
     int device_id_ = 0;
-    // Raw handle of the allocating stream, guarded by the stream liveness token.
-    // If an owned or thread-cached stream has ended, deallocate falls back to nullptr.
+    // Raw handle of the allocating stream, guarded by the stream control block.
+    // If an owned or thread-cached stream has ended, deallocate orders the free
+    // after the stream end event (when recorded in Async mode) or falls back to nullptr.
     Stream::NativeHandle alloc_stream_ = nullptr;
-    std::shared_ptr<std::atomic<bool>> alloc_stream_alive_;
+    std::shared_ptr<StreamControlBlock> alloc_stream_alive_;
 };
 
 }  // namespace tenuon::core

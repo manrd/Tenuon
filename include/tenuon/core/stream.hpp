@@ -14,6 +14,20 @@
 
 namespace tenuon::core {
 
+/// Shared liveness and completion state for an owned or thread-cached GPU stream.
+/// Allows DeviceBuffer objects that outlive their allocating stream to order
+/// stream-ordered frees after the last work queued on that stream.
+struct StreamControlBlock {
+    std::atomic<bool> alive{true};
+    int device_id = 0;
+#if TENUON_GPU_ENABLED
+    std::atomic<cudaEvent_t> end_event{nullptr};
+#else
+    std::atomic<void*> end_event{nullptr};
+#endif
+    ~StreamControlBlock() noexcept;
+};
+
 /// RAII wrapper around an explicit execution stream.
 /// Owns a GPU stream when constructed on CUDA or ROCm, or wraps an external stream
 /// handle without taking ownership. Acts as a lightweight no-op on CPU builds.
@@ -74,9 +88,9 @@ public:
     [[nodiscard]] std::uintptr_t raw_handle() const noexcept {
         return reinterpret_cast<std::uintptr_t>(handle_);
     }
-    /// Return the shared liveness token for an owned or thread-cached GPU stream.
-    /// Null for CPU streams and non-owning external streams.
-    [[nodiscard]] const std::shared_ptr<std::atomic<bool>>& alive_token() const noexcept {
+    /// Return the shared liveness and completion control block for an owned or
+    /// thread-cached GPU stream. Null for CPU streams and non-owning external streams.
+    [[nodiscard]] const std::shared_ptr<StreamControlBlock>& alive_token() const noexcept {
         return alive_;
     }
 
@@ -85,7 +99,7 @@ private:
         NativeHandle handle,
         Backend backend,
         bool owned,
-        std::shared_ptr<std::atomic<bool>> alive = nullptr) noexcept
+        std::shared_ptr<StreamControlBlock> alive = nullptr) noexcept
         : handle_(handle), backend_(backend), owned_(owned), alive_(std::move(alive)) {}
 
     void release() noexcept;
@@ -93,7 +107,7 @@ private:
     NativeHandle handle_ = nullptr;
     Backend backend_ = Backend::Cpu;
     bool owned_ = false;
-    std::shared_ptr<std::atomic<bool>> alive_;
+    std::shared_ptr<StreamControlBlock> alive_;
 };
 
 /// Verify that stream is a valid non-null CUDA stream before any CUDA operation.
