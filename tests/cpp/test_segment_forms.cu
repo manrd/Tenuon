@@ -411,6 +411,15 @@ int main() {
     const auto pairs32 = make_pairs<float>(60000);
     check_forms(pairs64, evaluate_on_host(pairs64), kLimit64, "host float64");
     check_forms(pairs32, evaluate_on_host(pairs32), kLimit32, "host float32");
+    {
+        td::SegmentFrame frame{};
+        TENUON_TEST_CHECK(td::make_segment_frame(0.0, 0.0, 1.0, 0.0, 1.0e-12, true, frame));
+        td::SegmentStreamConst form{};
+        form.setup(frame, 0.0, 0.0, 1.0, 0.0, static_cast<int>(StreamBranch2D::NegNormal), true);
+        double out[1] = {0.0};
+        TENUON_TEST_CHECK(!form.far(frame, std::ldexp(1.0, 62), 0.0, out));
+        TENUON_TEST_CHECK(!form.far(frame, 0.0, std::ldexp(1.0, 62), out));
+    }
 #if TENUON_GPU_DEVICE_COMPILATION
     if (tenuon::test::has_gpu()) {
         const tenuon::core::Stream stream(tenuon::test::gpu_backend());

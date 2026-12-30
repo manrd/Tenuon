@@ -124,8 +124,8 @@ struct SegmentStreamLinearOp {
     static constexpr int kMaxGroup = std::is_same_v<Real, double> ? 64 : 4;
 
     [[nodiscard]] static __device__ __forceinline__ Real tolerance(
-        const SegmentOptions<Real>& opt, bool mirrored) noexcept {
-        return mirrored ? Real(-1) : opt.clean_eta_tol;
+        const SegmentOptions<Real>& opt, bool) noexcept {
+        return opt.clean_eta_tol;
     }
 
     static __device__ __forceinline__ void setup(
@@ -185,8 +185,8 @@ struct SegmentVelocityLinearOp {
     static constexpr int kMaxGroup = std::is_same_v<Real, double> ? 64 : 2;
 
     [[nodiscard]] static __device__ __forceinline__ Real tolerance(
-        const SegmentOptions<Real>& opt, bool mirrored) noexcept {
-        return mirrored ? Real(-1) : opt.clean_eta_tol;
+        const SegmentOptions<Real>& opt, bool) noexcept {
+        return opt.clean_eta_tol;
     }
 
     static __device__ __forceinline__ void setup(
@@ -299,60 +299,67 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_2d_matrix_kernel(
     using Mask = std::conditional_t<(Op::kMaxGroup > 32), std::uint64_t, std::uint32_t>;
     constexpr int kValues = Op::kOutputs * Op::kRows;
     __shared__ SegmentTarget<Real> sh_target[Op::kMaxGroup];
-    const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
-    const int count = (n_t - first < group) ? static_cast<int>(n_t - first) : group;
-    load_segment_targets(targets, first, count, sh_target);
     const tenuon::core::Index j =
         static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE + static_cast<int>(threadIdx.x);
-    if (j >= segs.size) {
-        return;
-    }
-    const std::int64_t k = 2 * static_cast<std::int64_t>(j);
-    SegmentImage<Real> seg{segs.start[k], segs.start[k + 1], segs.end[k], segs.end[k + 1], false};
+    const bool active = j < segs.size;
+    const tenuon::core::Index stride = static_cast<tenuon::core::Index>(gridDim.y) * group;
     const int passes = (opt.mirror_linear != Real(0)) ? 2 : 1;
-    for (int pass = 0; pass < passes; ++pass) {
-        const Real tol = Op::tolerance(opt, seg.mirrored);
-        SegmentFrameOf<Real> frame;
-        const bool valid = make_segment_frame(
-            seg.ax, seg.ay, seg.bx, seg.by, (tol > Real(0)) ? tol : Real(0), tol >= Real(0), frame);
-        typename Op::Form form;
-        Op::setup(form, frame, seg, opt);
-        const auto store = [&](int t, const Real (&g)[kValues]) {
-            std::int64_t at = static_cast<std::int64_t>(first + t) * Op::kRows * segs.size + j;
-            for (int r = 0; r < Op::kRows; ++r) {
-                const bool add = seg.mirrored;
-                const Real w = opt.mirror_linear;
-                out_1[at] = add ? out_1[at] + w * g[r] : g[r];
-                if constexpr (Op::kOutputs == 2) {
-                    out_2[at] = add ? out_2[at] + w * g[Op::kRows + r] : g[Op::kRows + r];
-                }
-                at += segs.size;
+    for (tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
+         first < n_t;
+         first += stride) {
+        const int count = (n_t - first < group) ? static_cast<int>(n_t - first) : group;
+        load_segment_targets(targets, first, count, sh_target);
+        if (active) {
+            const std::int64_t k = 2 * static_cast<std::int64_t>(j);
+            SegmentImage<Real> seg{segs.start[k], segs.start[k + 1], segs.end[k], segs.end[k + 1], false};
+            for (int pass = 0; pass < passes; ++pass) {
+                const Real tol = Op::tolerance(opt, seg.mirrored);
+                SegmentFrameOf<Real> frame;
+                const bool valid = make_segment_frame(
+                    seg.ax, seg.ay, seg.bx, seg.by, (tol > Real(0)) ? tol : Real(0), tol >= Real(0), frame);
+                typename Op::Form form;
+                Op::setup(form, frame, seg, opt);
+                const auto store = [&](int t, const Real (&g)[kValues]) {
+                    std::int64_t at = static_cast<std::int64_t>(first + t) * Op::kRows * segs.size + j;
+                    for (int r = 0; r < Op::kRows; ++r) {
+                        const bool add = seg.mirrored;
+                        const Real w = opt.mirror_linear;
+                        out_1[at] = add ? out_1[at] + w * g[r] : g[r];
+                        if constexpr (Op::kOutputs == 2) {
+                            out_2[at] = add ? out_2[at] + w * g[Op::kRows + r] : g[Op::kRows + r];
+                        }
+                        at += segs.size;
+                    }
+                };
+                sweep_segment<Mask>(
+                    frame, valid, sh_target, count,
+                    [&](int t) {
+                        Real g[kValues];
+                        const bool ok = form.near(frame, sh_target[t].x, sh_target[t].y, g);
+                        if (ok) {
+                            store(t, g);
+                        }
+                        return ok;
+                    },
+                    [&](int t) {
+                        Real g[kValues];
+                        const bool ok = form.far(frame, sh_target[t].x, sh_target[t].y, g);
+                        if (ok) {
+                            store(t, g);
+                        }
+                        return ok;
+                    },
+                    [&](int t) {
+                        Real g[kValues];
+                        Op::reference(sh_target[t].x, sh_target[t].y, seg.geometry(), tol, opt, seg.mirrored, g);
+                        store(t, g);
+                    });
+                seg = SegmentImage<Real>{seg.ax, -seg.ay, seg.bx, -seg.by, true};
             }
-        };
-        sweep_segment<Mask>(
-            frame, valid, sh_target, count,
-            [&](int t) {
-                Real g[kValues];
-                const bool ok = form.near(frame, sh_target[t].x, sh_target[t].y, g);
-                if (ok) {
-                    store(t, g);
-                }
-                return ok;
-            },
-            [&](int t) {
-                Real g[kValues];
-                const bool ok = form.far(frame, sh_target[t].x, sh_target[t].y, g);
-                if (ok) {
-                    store(t, g);
-                }
-                return ok;
-            },
-            [&](int t) {
-                Real g[kValues];
-                Op::reference(sh_target[t].x, sh_target[t].y, seg.geometry(), tol, opt, seg.mirrored, g);
-                store(t, g);
-            });
-        seg = SegmentImage<Real>{seg.ax, -seg.ay, seg.bx, -seg.by, true};
+        }
+        if (first + stride < n_t) {
+            __syncthreads();
+        }
     }
 }
 
@@ -401,7 +408,7 @@ __device__ __forceinline__ void segment_velocity_reference(
     v[1] = Real(0);
     if ((w.s1 != Real(0)) | (w.s2 != Real(0))) {
         Real g[4];
-        eval_vel_linear_pair(px, py, geom, Real(0), g[0], g[1], g[2], g[3], w.image.mirrored ? Real(-1) : tol);
+        eval_vel_linear_pair(px, py, geom, Real(0), g[0], g[1], g[2], g[3], tol);
         v[0] = w.s1 * g[0] + w.s2 * g[2];
         v[1] = w.s1 * g[1] + w.s2 * g[3];
     }
@@ -494,12 +501,9 @@ template <typename Real>
 [[nodiscard]] __device__ __forceinline__ typename SegmentSumTypes<Real>::Source load_segment_source(
     const SegmentPoints<Real>& segs, const SegmentDensities<Real>& density, const SegmentOptions<Real>& opt,
     tenuon::core::Index j, bool mirrored) noexcept {
-    const bool has_linear = density.linear_1 != nullptr && density.linear_2 != nullptr;
     const bool has_const = density.constant != nullptr;
-    // The linear part of the image has no tolerance, but the constant part has one. Then
-    // targets near the line of the segment need the reference functions.
-    const Real tol = (mirrored & !has_const) ? Real(0) : opt.clean_eta_tol;
-    const bool snap = !(mirrored & has_linear) & (tol >= Real(0));
+    const Real tol = opt.clean_eta_tol;
+    const bool snap = tol >= Real(0);
     const WeightedSegment<Real> w = load_segment(segs, density, opt, j, mirrored);
     typename SegmentSumTypes<Real>::Source s;
     make_segment_source(w.image.ax, w.image.ay, w.image.bx, w.image.by, w.s1, w.s2, w.sc, has_const,
@@ -856,7 +860,7 @@ void launch_segment_matrix(
     constexpr int kBlock = 64;
     const int group = panel_target_group(static_cast<std::int64_t>(n_t) * segs.size, Op::kMaxGroup);
     const dim3 grid(static_cast<unsigned int>((segs.size + kBlock - 1) / kBlock),
-                    static_cast<unsigned int>((n_t + group - 1) / group));
+                    cap_grid_y((static_cast<std::int64_t>(n_t) + group - 1) / group));
     laplace_2d_matrix_kernel<Op, kBlock>
         <<<grid, kBlock, 0, stream.native_handle()>>>(targets, n_t, segs, group, opt, out_1, out_2);
     TENUON_GPU_CHECK(cudaGetLastError());

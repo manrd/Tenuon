@@ -30,6 +30,7 @@ void laplace_line_singularity_eval_cpu_avx2(
     tenuon::core::Index n_s,
     double* out,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t <= 0) {
         return;
     }

@@ -464,13 +464,46 @@ inline void avx512_eval_vel_const_global(
     const __m512d inv_4pi = _mm512_set1_pd(laplace2d_inv_4pi<double>());
     const __m512d inv_2pi = _mm512_set1_pd(laplace2d_inv_2pi<double>());
     const __m512d eta = avx512_clean_eta_pd(eta_raw, len, tol);
-    const __m512d t2 = _mm512_sub_pd(xi, len);
+    const __m512d half = _mm512_set1_pd(0.5);
     const __m512d e2 = _mm512_mul_pd(eta, eta);
-    const __m512d r1 = _mm512_fmadd_pd(xi, xi, e2);
-    const __m512d r2 = _mm512_fmadd_pd(t2, t2, e2);
-    const __m512d u = _mm512_mul_pd(avx512_log_pd(_mm512_div_pd(r1, r2)), inv_4pi);
-    const __m512d v = _mm512_mul_pd(
-        _mm512_sub_pd(avx512_atan2_pd(eta, t2), avx512_atan2_pd(eta, xi)), inv_2pi);
+    const __m512d xc = _mm512_fnmadd_pd(half, len, xi);
+    const __m512d rmid2 = _mm512_fmadd_pd(xc, xc, e2);
+    const __mmask8 series_mask = _mm512_cmp_pd_mask(
+        rmid2, _mm512_mul_pd(_mm512_set1_pd(laplace2d_far_radius2<double>()), _mm512_mul_pd(len, len)),
+        _CMP_GT_OQ);
+    __m512d s_u = _mm512_setzero_pd();
+    __m512d s_v = _mm512_setzero_pd();
+    if (series_mask != 0U) {
+        constexpr int nt = laplace2d_far_terms<double>();
+        __m512d wr, wi, qr, qi;
+        avx512_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+        __m512d br = _mm512_set1_pd(laplace2d_far_coef_s<double>(nt - 1));
+        __m512d bi = _mm512_setzero_pd();
+        for (int j = nt - 2; j >= 0; --j) {
+            avx512_far_horner_step(laplace2d_far_coef_s<double>(j), qr, qi, br, bi);
+        }
+        const __m512d sr = _mm512_fmsub_pd(br, qr, _mm512_mul_pd(bi, qi));
+        const __m512d si = _mm512_fmadd_pd(br, qi, _mm512_mul_pd(bi, qr));
+        const __m512d one_sr = _mm512_add_pd(_mm512_set1_pd(1.0), sr);
+        const __m512d i0h = _mm512_sub_pd(
+            _mm512_setzero_pd(), _mm512_fmadd_pd(wr, si, _mm512_mul_pd(wi, one_sr)));
+        const __m512d j0h = _mm512_fmsub_pd(wr, one_sr, _mm512_mul_pd(wi, si));
+        const __m512d inv_pi = _mm512_set1_pd(2.0 * laplace2d_inv_2pi<double>());
+        s_u = _mm512_mul_pd(j0h, inv_pi);
+        s_v = _mm512_mul_pd(i0h, inv_pi);
+    }
+    __m512d u = s_u;
+    __m512d v = s_v;
+    if (series_mask != 0xFFU) {
+        const __m512d t2 = _mm512_sub_pd(xi, len);
+        const __m512d r1 = _mm512_fmadd_pd(xi, xi, e2);
+        const __m512d r2 = _mm512_fmadd_pd(t2, t2, e2);
+        const __m512d u_near = _mm512_mul_pd(avx512_log_pd(_mm512_div_pd(r1, r2)), inv_4pi);
+        const __m512d v_near = _mm512_mul_pd(
+            _mm512_sub_pd(avx512_atan2_pd(eta, t2), avx512_atan2_pd(eta, xi)), inv_2pi);
+        u = _mm512_mask_blend_pd(series_mask, u_near, s_u);
+        v = _mm512_mask_blend_pd(series_mask, v_near, s_v);
+    }
     gx = _mm512_fnmadd_pd(v, ty, _mm512_mul_pd(u, tx));
     gy = _mm512_fmadd_pd(v, tx, _mm512_mul_pd(u, ty));
 }
@@ -495,6 +528,7 @@ void laplace_2d_segment_stream_linear_cpu_avx512(
     double* out_1,
     double* out_2,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -507,18 +541,22 @@ void laplace_2d_segment_stream_linear_cpu_avx512(
     const bool has_mirror = (mirror_y_sign != 0.0);
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
     const __m512d tol = _mm512_set1_pd(clean_eta_tol);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
 
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const double px_s = targets[2 * i];
-            const double py_s = targets[2 * i + 1];
+            const auto ii = static_cast<std::size_t>(i);
+            const double px_s = targets[2U * ii];
+            const double py_s = targets[2U * ii + 1U];
             const __m512d px = _mm512_set1_pd(px_s);
             const __m512d py = _mm512_set1_pd(py_s);
-            double* r1 = out_1 + i * n_s;
-            double* r2 = out_2 + i * n_s;
+            double* r1 = out_1 + ii * ns;
+            double* r2 = out_2 + ii * ns;
             tenuon::core::Index j = 0;
             for (; j + 8 <= n_s; j += 8) {
                 const __m512d sx = _mm512_loadu_pd(s.sx.data() + j);
@@ -567,6 +605,7 @@ void laplace_2d_segment_stream_const_cpu_avx512(
     double clean_eta_tol,
     double* out,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -581,17 +620,21 @@ void laplace_2d_segment_stream_const_cpu_avx512(
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
     const __m512d tol = _mm512_set1_pd(clean_eta_tol);
     const __m512d zero = _mm512_setzero_pd();
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
 
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const double px_s = targets[2 * i];
-            const double py_s = targets[2 * i + 1];
+            const auto ii = static_cast<std::size_t>(i);
+            const double px_s = targets[2U * ii];
+            const double py_s = targets[2U * ii + 1U];
             const __m512d px = _mm512_set1_pd(px_s);
             const __m512d py = _mm512_set1_pd(py_s);
-            double* row = out + i * n_s;
+            double* row = out + ii * ns;
             tenuon::core::Index j = 0;
             for (; j + 8 <= n_s; j += 8) {
                 const __m512d sx = _mm512_loadu_pd(s.sx.data() + j);
@@ -631,6 +674,7 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
     double* out_2,
     int num_threads,
     double clean_eta_tol) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -644,20 +688,24 @@ void laplace_2d_segment_velocity_linear_cpu_avx512(
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
     const __m512d tol = _mm512_set1_pd(clean_eta_tol);
     const __m512d zero = _mm512_setzero_pd();
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
 
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const double px_s = targets[2 * i];
-            const double py_s = targets[2 * i + 1];
+            const auto ii = static_cast<std::size_t>(i);
+            const double px_s = targets[2U * ii];
+            const double py_s = targets[2U * ii + 1U];
             const __m512d px = _mm512_set1_pd(px_s);
             const __m512d py = _mm512_set1_pd(py_s);
-            double* g1x_row = out_1 + (2 * i) * n_s;
-            double* g1y_row = out_1 + (2 * i + 1) * n_s;
-            double* g2x_row = out_2 + (2 * i) * n_s;
-            double* g2y_row = out_2 + (2 * i + 1) * n_s;
+            double* g1x_row = out_1 + (2U * ii) * ns;
+            double* g1y_row = out_1 + (2U * ii + 1U) * ns;
+            double* g2x_row = out_2 + (2U * ii) * ns;
+            double* g2y_row = out_2 + (2U * ii + 1U) * ns;
             tenuon::core::Index j = 0;
             for (; j + 8 <= n_s; j += 8) {
                 const __m512d sx = _mm512_loadu_pd(s.sx.data() + j);
@@ -711,6 +759,7 @@ void laplace_2d_segment_velocity_const_cpu_avx512(
     double clean_eta_tol,
     double* out,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -724,18 +773,22 @@ void laplace_2d_segment_velocity_const_cpu_avx512(
     const __m512d msign = _mm512_set1_pd(mirror_y_sign);
     const __m512d tol = _mm512_set1_pd(clean_eta_tol);
     const __m512d zero = _mm512_setzero_pd();
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
 
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const double px_s = targets[2 * i];
-            const double py_s = targets[2 * i + 1];
+            const auto ii = static_cast<std::size_t>(i);
+            const double px_s = targets[2U * ii];
+            const double py_s = targets[2U * ii + 1U];
             const __m512d px = _mm512_set1_pd(px_s);
             const __m512d py = _mm512_set1_pd(py_s);
-            double* gx_row = out + (2 * i) * n_s;
-            double* gy_row = out + (2 * i + 1) * n_s;
+            double* gx_row = out + (2U * ii) * ns;
+            double* gy_row = out + (2U * ii + 1U) * ns;
             tenuon::core::Index j = 0;
             for (; j + 8 <= n_s; j += 8) {
                 const __m512d sx = _mm512_loadu_pd(s.sx.data() + j);
@@ -785,11 +838,13 @@ void laplace_2d_segment_velocity_eval_cpu_avx512(
     double clean_eta_tol,
     double* out,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0) {
         return;
     }
     if (n_s == 0) {
-        for (tenuon::core::Index i = 0; i < 2 * n_t; ++i) {
+        const std::size_t total_out = static_cast<std::size_t>(n_t) * 2U;
+        for (std::size_t i = 0; i < total_out; ++i) {
             out[i] = 0.0;
         }
         return;
@@ -811,7 +866,9 @@ void laplace_2d_segment_velocity_eval_cpu_avx512(
     const __m512d zero = _mm512_setzero_pd();
 
     const Segment2DSoA& s = precompute_segments_2d_vel_soa(seg_start, seg_end, n_s);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -859,7 +916,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx512(
                 }
                 if (has_cst) {
                     const __m512d sc = _mm512_loadu_pd(const_strength + j);
-                    if (_mm512_cmp_pd_mask(sc, zero, _CMP_NEQ_OQ) != 0U) {
+                    const __mmask8 nz_mask = _mm512_cmp_pd_mask(sc, zero, _CMP_NEQ_UQ);
+                    if (nz_mask != 0U) {
                         __m512d gx, gy;
                         avx512_eval_vel_const_global(xi, eta, len, tx, ty, tol, gx, gy);
                         if (has_mcst) {
@@ -872,6 +930,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx512(
                             gx = _mm512_fmadd_pd(mcst, hx, gx);
                             gy = _mm512_fmadd_pd(mcst, hy, gy);
                         }
+                        gx = _mm512_maskz_mov_pd(nz_mask, gx);
+                        gy = _mm512_maskz_mov_pd(nz_mask, gy);
                         ux_v = _mm512_fmadd_pd(sc, gx, ux_v);
                         uy_v = _mm512_fmadd_pd(sc, gy, uy_v);
                     }

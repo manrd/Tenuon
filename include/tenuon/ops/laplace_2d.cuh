@@ -472,6 +472,34 @@ TENUON_HD TENUON_FORCEINLINE void eval_vel_const_global(
     Real& gx,
     Real& gy) noexcept {
     const Real eta = clean_eta_2d(eta_raw, len, clean_eta_tol);
+    using M = tenuon::core::Math<Real>;
+    const Real xc = xi - Real(0.5) * len;
+    const Real rmid2 = M::mul_add(xc, xc, eta * eta);
+    if (rmid2 > laplace2d_far_radius2<Real>() * len * len) {
+        constexpr int nt = laplace2d_far_terms<Real>();
+        Real wr = Real(0);
+        Real wi = Real(0);
+        Real qr = Real(0);
+        Real qi = Real(0);
+        laplace2d_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+        Real br = laplace2d_far_coef_s<Real>(nt - 1);
+        Real bi = Real(0);
+        TENUON_UNROLL
+        for (int j = nt - 2; j >= 0; --j) {
+            laplace2d_horner_step(br, bi, qr, qi, laplace2d_far_coef_s<Real>(j));
+        }
+        const Real sr = M::mul_add(br, qr, -(bi * qi));
+        const Real si = M::mul_add(br, qi, bi * qr);
+        const Real one_sr = Real(1) + sr;
+        const Real i0h = -M::mul_add(wr, si, wi * one_sr);
+        const Real j0h = M::mul_add(wr, one_sr, -(wi * si));
+        const Real inv_pi = Real(2) * laplace2d_inv_2pi<Real>();
+        const Real u = j0h * inv_pi;
+        const Real v = i0h * inv_pi;
+        gx = u * tx - v * ty;
+        gy = u * ty + v * tx;
+        return;
+    }
     const Real t2 = xi - len;
     const Real r1 = xi * xi + eta * eta;
     const Real r2 = t2 * t2 + eta * eta;
@@ -615,19 +643,24 @@ inline void laplace_2d_segment_stream_linear_cpu(
     Real* out_1,
     Real* out_2,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const Real px = targets[2 * i];
-            const Real py = targets[2 * i + 1];
-            Real* row1 = out_1 + i * n_s;
-            Real* row2 = out_2 + i * n_s;
+            const auto ii = static_cast<std::size_t>(i);
+            const Real px = targets[2U * ii];
+            const Real py = targets[2U * ii + 1U];
+            Real* row1 = out_1 + ii * ns;
+            Real* row2 = out_2 + ii * ns;
             for (tenuon::core::Index j = 0; j < n_s; ++j) {
                 detail::eval_stream_linear_pair(
                     px, py, geoms[static_cast<std::size_t>(j)],
@@ -650,18 +683,23 @@ inline void laplace_2d_segment_stream_const_cpu(
     Real clean_eta_tol,
     Real* out,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const Real px = targets[2 * i];
-            const Real py = targets[2 * i + 1];
-            Real* row = out + i * n_s;
+            const auto ii = static_cast<std::size_t>(i);
+            const Real px = targets[2U * ii];
+            const Real py = targets[2U * ii + 1U];
+            Real* row = out + ii * ns;
             for (tenuon::core::Index j = 0; j < n_s; ++j) {
                 row[j] = detail::eval_stream_const_pair(
                     px, py, geoms[static_cast<std::size_t>(j)],
@@ -683,21 +721,26 @@ inline void laplace_2d_segment_velocity_linear_cpu(
     Real* out_2,
     int num_threads = 0,
     Real clean_eta_tol = Real(1.0e-12)) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const Real px = targets[2 * i];
-            const Real py = targets[2 * i + 1];
-            Real* g1x_row = out_1 + (2 * i) * n_s;
-            Real* g1y_row = out_1 + (2 * i + 1) * n_s;
-            Real* g2x_row = out_2 + (2 * i) * n_s;
-            Real* g2y_row = out_2 + (2 * i + 1) * n_s;
+            const auto ii = static_cast<std::size_t>(i);
+            const Real px = targets[2U * ii];
+            const Real py = targets[2U * ii + 1U];
+            Real* g1x_row = out_1 + (2U * ii) * ns;
+            Real* g1y_row = out_1 + (2U * ii + 1U) * ns;
+            Real* g2x_row = out_2 + (2U * ii) * ns;
+            Real* g2y_row = out_2 + (2U * ii + 1U) * ns;
             for (tenuon::core::Index j = 0; j < n_s; ++j) {
                 detail::eval_vel_linear_pair(
                     px, py, geoms[static_cast<std::size_t>(j)], mirror_y_sign,
@@ -718,19 +761,24 @@ inline void laplace_2d_segment_velocity_const_cpu(
     Real clean_eta_tol,
     Real* out,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const Real px = targets[2 * i];
-            const Real py = targets[2 * i + 1];
-            Real* gx_row = out + (2 * i) * n_s;
-            Real* gy_row = out + (2 * i + 1) * n_s;
+            const auto ii = static_cast<std::size_t>(i);
+            const Real px = targets[2U * ii];
+            const Real py = targets[2U * ii + 1U];
+            Real* gx_row = out + (2U * ii) * ns;
+            Real* gy_row = out + (2U * ii + 1U) * ns;
             for (tenuon::core::Index j = 0; j < n_s; ++j) {
                 detail::eval_vel_const_pair(
                     px, py, geoms[static_cast<std::size_t>(j)], mirror_y_sign,
@@ -755,11 +803,13 @@ inline void laplace_2d_segment_velocity_eval_cpu(
     Real clean_eta_tol,
     Real* out,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0) {
         return;
     }
     if (n_s == 0) {
-        for (tenuon::core::Index i = 0; i < 2 * n_t; ++i) {
+        const std::size_t total_out = static_cast<std::size_t>(n_t) * 2U;
+        for (std::size_t i = 0; i < total_out; ++i) {
             out[i] = Real(0);
         }
         return;
@@ -767,7 +817,9 @@ inline void laplace_2d_segment_velocity_eval_cpu(
     const auto geoms = detail::precompute_segments_2d_cpu(seg_start, seg_end, n_s);
     const bool has_lin = (strength_1 != nullptr && strength_2 != nullptr);
     const bool has_cst = (const_strength != nullptr);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
     tenuon::core::parallel_for(
         n_t,
         nt,
@@ -831,19 +883,26 @@ __global__ void laplace_2d_stream_linear_kernel(
     Real* __restrict__ out_1,
     Real* __restrict__ out_2) {
     const auto j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.y * blockDim.y + threadIdx.y);
-    if (i >= n_t || j >= n_s) {
+    if (j >= n_s) {
         return;
     }
     const Segment2DGeom<Real> seg = make_segment_2d_geom<Real>(
         seg_start[2 * j], seg_start[2 * j + 1], seg_end[2 * j], seg_end[2 * j + 1]);
-    Real psi1 = Real(0);
-    Real psi2 = Real(0);
-    eval_stream_linear_pair(
-        targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, clean_eta_tol, psi1, psi2);
-    const std::int64_t idx = static_cast<std::int64_t>(i) * n_s + j;
-    out_1[idx] = psi1;
-    out_2[idx] = psi2;
+    const auto i_stride =
+        static_cast<tenuon::core::Index>(gridDim.y) * static_cast<tenuon::core::Index>(blockDim.y);
+    for (tenuon::core::Index i =
+             static_cast<tenuon::core::Index>(blockIdx.y) * static_cast<tenuon::core::Index>(blockDim.y) +
+             static_cast<tenuon::core::Index>(threadIdx.y);
+         i < n_t;
+         i += i_stride) {
+        Real psi1 = Real(0);
+        Real psi2 = Real(0);
+        eval_stream_linear_pair(
+            targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, clean_eta_tol, psi1, psi2);
+        const std::int64_t idx = static_cast<std::int64_t>(i) * n_s + j;
+        out_1[idx] = psi1;
+        out_2[idx] = psi2;
+    }
 }
 
 template <typename Real>
@@ -859,14 +918,21 @@ __global__ void laplace_2d_stream_const_kernel(
     Real clean_eta_tol,
     Real* __restrict__ out) {
     const auto j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.y * blockDim.y + threadIdx.y);
-    if (i >= n_t || j >= n_s) {
+    if (j >= n_s) {
         return;
     }
     const Segment2DGeom<Real> seg = make_segment_2d_geom<Real>(
         seg_start[2 * j], seg_start[2 * j + 1], seg_end[2 * j], seg_end[2 * j + 1]);
-    out[static_cast<std::int64_t>(i) * n_s + j] = eval_stream_const_pair(
-        targets[2 * i], targets[2 * i + 1], seg, branch, include_theta, mirror_y_sign, clean_eta_tol);
+    const auto i_stride =
+        static_cast<tenuon::core::Index>(gridDim.y) * static_cast<tenuon::core::Index>(blockDim.y);
+    for (tenuon::core::Index i =
+             static_cast<tenuon::core::Index>(blockIdx.y) * static_cast<tenuon::core::Index>(blockDim.y) +
+             static_cast<tenuon::core::Index>(threadIdx.y);
+         i < n_t;
+         i += i_stride) {
+        out[static_cast<std::int64_t>(i) * n_s + j] = eval_stream_const_pair(
+            targets[2 * i], targets[2 * i + 1], seg, branch, include_theta, mirror_y_sign, clean_eta_tol);
+    }
 }
 
 template <typename Real>
@@ -881,24 +947,31 @@ __global__ void laplace_2d_vel_linear_kernel(
     Real* __restrict__ out_1,
     Real* __restrict__ out_2) {
     const auto j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.y * blockDim.y + threadIdx.y);
-    if (i >= n_t || j >= n_s) {
+    if (j >= n_s) {
         return;
     }
     const Segment2DGeom<Real> seg = make_segment_2d_geom<Real>(
         seg_start[2 * j], seg_start[2 * j + 1], seg_end[2 * j], seg_end[2 * j + 1]);
-    Real g1x = Real(0);
-    Real g1y = Real(0);
-    Real g2x = Real(0);
-    Real g2y = Real(0);
-    eval_vel_linear_pair(
-        targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, g1x, g1y, g2x, g2y, clean_eta_tol);
-    const std::int64_t row_x = 2 * static_cast<std::int64_t>(i) * n_s + j;
-    const std::int64_t row_y = row_x + n_s;
-    out_1[row_x] = g1x;
-    out_1[row_y] = g1y;
-    out_2[row_x] = g2x;
-    out_2[row_y] = g2y;
+    const auto i_stride =
+        static_cast<tenuon::core::Index>(gridDim.y) * static_cast<tenuon::core::Index>(blockDim.y);
+    for (tenuon::core::Index i =
+             static_cast<tenuon::core::Index>(blockIdx.y) * static_cast<tenuon::core::Index>(blockDim.y) +
+             static_cast<tenuon::core::Index>(threadIdx.y);
+         i < n_t;
+         i += i_stride) {
+        Real g1x = Real(0);
+        Real g1y = Real(0);
+        Real g2x = Real(0);
+        Real g2y = Real(0);
+        eval_vel_linear_pair(
+            targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, g1x, g1y, g2x, g2y, clean_eta_tol);
+        const std::int64_t row_x = 2 * static_cast<std::int64_t>(i) * n_s + j;
+        const std::int64_t row_y = row_x + n_s;
+        out_1[row_x] = g1x;
+        out_1[row_y] = g1y;
+        out_2[row_x] = g2x;
+        out_2[row_y] = g2y;
+    }
 }
 
 template <typename Real>
@@ -912,19 +985,26 @@ __global__ void laplace_2d_vel_const_kernel(
     Real clean_eta_tol,
     Real* __restrict__ out) {
     const auto j = static_cast<tenuon::core::Index>(blockIdx.x * blockDim.x + threadIdx.x);
-    const auto i = static_cast<tenuon::core::Index>(blockIdx.y * blockDim.y + threadIdx.y);
-    if (i >= n_t || j >= n_s) {
+    if (j >= n_s) {
         return;
     }
     const Segment2DGeom<Real> seg = make_segment_2d_geom<Real>(
         seg_start[2 * j], seg_start[2 * j + 1], seg_end[2 * j], seg_end[2 * j + 1]);
-    Real gx = Real(0);
-    Real gy = Real(0);
-    eval_vel_const_pair(
-        targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, clean_eta_tol, gx, gy);
-    const std::int64_t row_x = 2 * static_cast<std::int64_t>(i) * n_s + j;
-    out[row_x] = gx;
-    out[row_x + n_s] = gy;
+    const auto i_stride =
+        static_cast<tenuon::core::Index>(gridDim.y) * static_cast<tenuon::core::Index>(blockDim.y);
+    for (tenuon::core::Index i =
+             static_cast<tenuon::core::Index>(blockIdx.y) * static_cast<tenuon::core::Index>(blockDim.y) +
+             static_cast<tenuon::core::Index>(threadIdx.y);
+         i < n_t;
+         i += i_stride) {
+        Real gx = Real(0);
+        Real gy = Real(0);
+        eval_vel_const_pair(
+            targets[2 * i], targets[2 * i + 1], seg, mirror_y_sign, clean_eta_tol, gx, gy);
+        const std::int64_t row_x = 2 * static_cast<std::int64_t>(i) * n_s + j;
+        out[row_x] = gx;
+        out[row_x + n_s] = gy;
+    }
 }
 
 template <typename Real>
@@ -1002,6 +1082,7 @@ inline void laplace_2d_segment_stream_linear_cuda(
     Real* out_1,
     Real* out_2,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "laplace_2d_segment_stream_linear_cuda");
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -1011,9 +1092,10 @@ inline void laplace_2d_segment_stream_linear_cuda(
         {mirror_y_sign, Real(0), clean_eta_tol, StreamBranch2D::NegNormal, false}, out_1, out_2, stream);
 #else
     const dim3 block(16, 16);
+    const std::int64_t grid_y_want = (static_cast<std::int64_t>(n_t) + block.y - 1) / block.y;
     const dim3 grid(
         static_cast<unsigned int>((n_s + block.x - 1) / block.x),
-        static_cast<unsigned int>((n_t + block.y - 1) / block.y));
+        static_cast<unsigned int>((grid_y_want < 65535) ? grid_y_want : 65535));
     detail::laplace_2d_stream_linear_kernel<Real>
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2);
@@ -1034,6 +1116,7 @@ inline void laplace_2d_segment_stream_const_cuda(
     Real clean_eta_tol,
     Real* out,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "laplace_2d_segment_stream_const_cuda");
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -1043,9 +1126,10 @@ inline void laplace_2d_segment_stream_const_cuda(
         {mirror_y_sign, Real(0), clean_eta_tol, branch, include_theta}, out, nullptr, stream);
 #else
     const dim3 block(16, 16);
+    const std::int64_t grid_y_want = (static_cast<std::int64_t>(n_t) + block.y - 1) / block.y;
     const dim3 grid(
         static_cast<unsigned int>((n_s + block.x - 1) / block.x),
-        static_cast<unsigned int>((n_t + block.y - 1) / block.y));
+        static_cast<unsigned int>((grid_y_want < 65535) ? grid_y_want : 65535));
     detail::laplace_2d_stream_const_kernel<Real>
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, branch, include_theta,
@@ -1066,6 +1150,7 @@ inline void laplace_2d_segment_velocity_linear_cuda(
     Real* out_2,
     const tenuon::core::Stream& stream,
     Real clean_eta_tol = Real(1.0e-12)) {
+    tenuon::core::require_gpu_stream(stream, "laplace_2d_segment_velocity_linear_cuda");
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -1075,9 +1160,10 @@ inline void laplace_2d_segment_velocity_linear_cuda(
         {mirror_y_sign, Real(0), clean_eta_tol, StreamBranch2D::NegNormal, false}, out_1, out_2, stream);
 #else
     const dim3 block(16, 16);
+    const std::int64_t grid_y_want = (static_cast<std::int64_t>(n_t) + block.y - 1) / block.y;
     const dim3 grid(
         static_cast<unsigned int>((n_s + block.x - 1) / block.x),
-        static_cast<unsigned int>((n_t + block.y - 1) / block.y));
+        static_cast<unsigned int>((grid_y_want < 65535) ? grid_y_want : 65535));
     detail::laplace_2d_vel_linear_kernel<Real>
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out_1, out_2);
@@ -1096,6 +1182,7 @@ inline void laplace_2d_segment_velocity_const_cuda(
     Real clean_eta_tol,
     Real* out,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "laplace_2d_segment_velocity_const_cuda");
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -1105,9 +1192,10 @@ inline void laplace_2d_segment_velocity_const_cuda(
         {mirror_y_sign, Real(0), clean_eta_tol, StreamBranch2D::NegNormal, false}, out, nullptr, stream);
 #else
     const dim3 block(16, 16);
+    const std::int64_t grid_y_want = (static_cast<std::int64_t>(n_t) + block.y - 1) / block.y;
     const dim3 grid(
         static_cast<unsigned int>((n_s + block.x - 1) / block.x),
-        static_cast<unsigned int>((n_t + block.y - 1) / block.y));
+        static_cast<unsigned int>((grid_y_want < 65535) ? grid_y_want : 65535));
     detail::laplace_2d_vel_const_kernel<Real>
         <<<grid, block, 0, stream.native_handle()>>>(
             targets, n_t, seg_start, seg_end, n_s, mirror_y_sign, clean_eta_tol, out);
@@ -1130,6 +1218,7 @@ inline void laplace_2d_segment_velocity_eval_cuda(
     Real clean_eta_tol,
     Real* out,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "laplace_2d_segment_velocity_eval_cuda");
     if (n_t == 0) {
         return;
     }

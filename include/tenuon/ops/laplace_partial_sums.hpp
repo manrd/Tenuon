@@ -81,13 +81,19 @@ __global__ void __launch_bounds__(kPartBlock) laplace_clear_counters_kernel(T* c
 
 /// Number of sources in a part, a multiple of 4. There are about 120 waves of 32 threads for each
 /// SIMD unit, so that all units finish at about the same time. A part has at least `min_size`
-/// sources.
+/// sources, and the part count never exceeds 65535 so it fits in grid.y.
 [[nodiscard]] inline std::int64_t source_part_size(
     tenuon::core::Index n_t, std::int64_t n_sources, std::int64_t min_size = 128) {
+    constexpr std::int64_t kMaxParts = 65535;
     const std::int64_t units = static_cast<std::int64_t>(tenuon::core::current_device_sm_count()) * 4;
     const std::int64_t waves = (kPartBlock / 32) * ((static_cast<std::int64_t>(n_t) + kPartBlock - 1) / kPartBlock);
     const std::int64_t size = n_sources * waves / (120 * units);
-    return (((size < min_size) ? min_size : size) + 3) / 4 * 4;
+    const std::int64_t min_for_cap = (n_sources + kMaxParts - 1) / kMaxParts;
+    std::int64_t part = (size < min_size) ? min_size : size;
+    if (part < min_for_cap) {
+        part = min_for_cap;
+    }
+    return (part + 3) / 4 * 4;
 }
 
 /// Number of blocks for n entries.

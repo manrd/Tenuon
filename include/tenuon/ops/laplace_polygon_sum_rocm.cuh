@@ -403,7 +403,12 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_part_eval_kernel(
         for (int i = 0; i < count; ++i) {
             const PanelEvalSource& source = store.sources()[start + i];
             const int field = select_panel_field(source.range, xf, yf, zf);
-            const bool is_far = (field == 1) & (source.far_ok != 0);
+            bool is_far = (field == 1) & (source.far_ok != 0);
+            if (is_far) {
+                const tenuon::core::Vec3<double> rv = xp - source.far.center;
+                const double r2 = tenuon::core::dot(rv, rv);
+                is_far = (r2 > 0x1p-100) & (r2 < 0x1p100);
+            }
             near |= (field == 0) ? (1U << i) : 0U;
             rest |= ((field != 0) & !is_far) ? (1U << i) : 0U;
             if (is_far) {

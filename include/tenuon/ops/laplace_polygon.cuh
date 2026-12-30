@@ -2732,6 +2732,92 @@ __global__ void laplace_polygon_double_set_flat_kernel(
     }
 }
 
+inline constexpr int kInlineDoubleSets = 8;
+
+struct InlineDoubleSetArgs {
+    const Polygon3DElement<double>* elems[kInlineDoubleSets];
+    double weights[kInlineDoubleSets];
+    int count;
+};
+
+/// Flat multi-set double-layer kernel: accumulates all weighted sets in FP64
+/// registers before a single cast to OutReal. No O(N^2) intermediate buffer.
+template <typename OutReal, int BLOCK_SIZE>
+__global__ void laplace_polygon_double_sets_inline_flat_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    InlineDoubleSetArgs args,
+    tenuon::core::Index n_polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double) {
+    const std::int64_t nt = targets.size;
+    const std::int64_t np = n_polys;
+    const std::int64_t total = nt * np;
+    const bool col_major = (out_double.layout == tenuon::core::Layout::ColMajor);
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        tenuon::core::Index i = 0;
+        tenuon::core::Index j = 0;
+        if (col_major) {
+            j = static_cast<tenuon::core::Index>(idx / nt);
+            i = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(j) * nt);
+        } else {
+            i = static_cast<tenuon::core::Index>(idx / np);
+            j = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(i) * np);
+        }
+        const tenuon::core::Vec3<double> xp = targets.load(i);
+        double acc = 0.0;
+        for (int s = 0; s < args.count; ++s) {
+            acc += args.weights[s] * eval_laplace_polygon_double_potential<double>(
+                xp, args.elems[s][j], plane_limit, far_field_ratio, far_mode);
+        }
+        out_double.at(i, j) = static_cast<OutReal>(acc);
+    }
+}
+
+/// Flat multi-set double-layer kernel for arbitrary set count (O(n_sets) device
+/// metadata). Accumulates in FP64 registers before a single cast to OutReal.
+template <typename OutReal, int BLOCK_SIZE>
+__global__ void laplace_polygon_double_sets_ptr_flat_kernel(
+    tenuon::core::ConstVec3AoS<double> targets,
+    const Polygon3DElement<double>* const* elems,
+    const double* weights,
+    tenuon::core::Index n_sets,
+    tenuon::core::Index n_polys,
+    PlaneLimit plane_limit,
+    double far_field_ratio,
+    FarFieldMode far_mode,
+    tenuon::core::MatrixView<OutReal> out_double) {
+    const std::int64_t nt = targets.size;
+    const std::int64_t np = n_polys;
+    const std::int64_t total = nt * np;
+    const bool col_major = (out_double.layout == tenuon::core::Layout::ColMajor);
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * BLOCK_SIZE + static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * BLOCK_SIZE) {
+        tenuon::core::Index i = 0;
+        tenuon::core::Index j = 0;
+        if (col_major) {
+            j = static_cast<tenuon::core::Index>(idx / nt);
+            i = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(j) * nt);
+        } else {
+            i = static_cast<tenuon::core::Index>(idx / np);
+            j = static_cast<tenuon::core::Index>(idx - static_cast<std::int64_t>(i) * np);
+        }
+        const tenuon::core::Vec3<double> xp = targets.load(i);
+        double acc = 0.0;
+        for (tenuon::core::Index s = 0; s < n_sets; ++s) {
+            acc += weights[s] * eval_laplace_polygon_double_potential<double>(
+                xp, elems[s][j], plane_limit, far_field_ratio, far_mode);
+        }
+        out_double.at(i, j) = static_cast<OutReal>(acc);
+    }
+}
+
 /// Grid size of a flat pair kernel: enough blocks for every pair, capped at
 /// a few waves of resident blocks (the kernel uses a grid-stride loop).
 inline int flat_pair_grid(std::int64_t total, int block_size) {
@@ -2763,6 +2849,36 @@ void laplace_polygon_double_sets_cuda(
         return;
     }
 #if TENUON_ROCM_ENABLED
+    if constexpr (!std::is_same_v<OutReal, double>) {
+        if (n_sets > detail::PanelSets::kMax) {
+            constexpr int kBlock = 128;
+            const std::int64_t total = static_cast<std::int64_t>(targets.size) * sets[0].size;
+            const int grid = detail::flat_pair_grid(total, kBlock);
+            const tenuon::core::ScratchArena arena(stream.backend());
+            auto d_elems = arena.allocate<const Polygon3DElement<double>*>(static_cast<std::size_t>(n_sets), stream);
+            auto d_weights = arena.allocate<double>(static_cast<std::size_t>(n_sets), stream);
+            std::vector<const Polygon3DElement<double>*> h_elems(static_cast<std::size_t>(n_sets));
+            std::vector<double> h_weights(static_cast<std::size_t>(n_sets));
+            for (tenuon::core::Index s = 0; s < n_sets; ++s) {
+                h_elems[static_cast<std::size_t>(s)] = sets[s].elems;
+                h_weights[static_cast<std::size_t>(s)] = (weights != nullptr) ? weights[s] : 1.0;
+            }
+            TENUON_GPU_CHECK(cudaMemcpyAsync(
+                d_elems.data(), h_elems.data(),
+                static_cast<std::size_t>(n_sets) * sizeof(const Polygon3DElement<double>*),
+                cudaMemcpyHostToDevice, stream.native_handle()));
+            TENUON_GPU_CHECK(cudaMemcpyAsync(
+                d_weights.data(), h_weights.data(),
+                static_cast<std::size_t>(n_sets) * sizeof(double),
+                cudaMemcpyHostToDevice, stream.native_handle()));
+            detail::laplace_polygon_double_sets_ptr_flat_kernel<OutReal, kBlock>
+                <<<grid, kBlock, 0, stream.native_handle()>>>(
+                    targets, d_elems.data(), d_weights.data(), n_sets, sets[0].size,
+                    plane_limit, far_field_ratio, far_mode, out_double);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     // One launch adds up to PanelSets::kMax sets.
     for (tenuon::core::Index s = 0; s < n_sets; s += detail::PanelSets::kMax) {
         detail::PanelSets part{};
@@ -2779,17 +2895,53 @@ void laplace_polygon_double_sets_cuda(
     constexpr int kBlock = 128;
     const std::int64_t total = static_cast<std::int64_t>(targets.size) * sets[0].size;
     const int grid = detail::flat_pair_grid(total, kBlock);
-    for (tenuon::core::Index s = 0; s < n_sets; ++s) {
-        const double w = (weights != nullptr) ? weights[s] : 1.0;
-        if (s == 0) {
-            detail::laplace_polygon_double_set_flat_kernel<OutReal, kBlock, false>
-                <<<grid, kBlock, 0, stream.native_handle()>>>(
-                    targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
-        } else {
-            detail::laplace_polygon_double_set_flat_kernel<OutReal, kBlock, true>
-                <<<grid, kBlock, 0, stream.native_handle()>>>(
-                    targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
+    if constexpr (std::is_same_v<OutReal, double>) {
+        for (tenuon::core::Index s = 0; s < n_sets; ++s) {
+            const double w = (weights != nullptr) ? weights[s] : 1.0;
+            if (s == 0) {
+                detail::laplace_polygon_double_set_flat_kernel<OutReal, kBlock, false>
+                    <<<grid, kBlock, 0, stream.native_handle()>>>(
+                        targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
+            } else {
+                detail::laplace_polygon_double_set_flat_kernel<OutReal, kBlock, true>
+                    <<<grid, kBlock, 0, stream.native_handle()>>>(
+                        targets, sets[s], w, plane_limit, far_field_ratio, far_mode, out_double);
+            }
+            TENUON_GPU_CHECK(cudaGetLastError());
         }
+    } else if (n_sets <= detail::kInlineDoubleSets) {
+        detail::InlineDoubleSetArgs args{};
+        args.count = static_cast<int>(n_sets);
+        for (tenuon::core::Index s = 0; s < n_sets; ++s) {
+            args.elems[s] = sets[s].elems;
+            args.weights[s] = (weights != nullptr) ? weights[s] : 1.0;
+        }
+        detail::laplace_polygon_double_sets_inline_flat_kernel<OutReal, kBlock>
+            <<<grid, kBlock, 0, stream.native_handle()>>>(
+                targets, args, sets[0].size, plane_limit, far_field_ratio, far_mode, out_double);
+        TENUON_GPU_CHECK(cudaGetLastError());
+    } else {
+        const tenuon::core::ScratchArena arena(stream.backend());
+        auto d_elems = arena.allocate<const Polygon3DElement<double>*>(static_cast<std::size_t>(n_sets), stream);
+        auto d_weights = arena.allocate<double>(static_cast<std::size_t>(n_sets), stream);
+        std::vector<const Polygon3DElement<double>*> h_elems(static_cast<std::size_t>(n_sets));
+        std::vector<double> h_weights(static_cast<std::size_t>(n_sets));
+        for (tenuon::core::Index s = 0; s < n_sets; ++s) {
+            h_elems[static_cast<std::size_t>(s)] = sets[s].elems;
+            h_weights[static_cast<std::size_t>(s)] = (weights != nullptr) ? weights[s] : 1.0;
+        }
+        TENUON_GPU_CHECK(cudaMemcpyAsync(
+            d_elems.data(), h_elems.data(),
+            static_cast<std::size_t>(n_sets) * sizeof(const Polygon3DElement<double>*),
+            cudaMemcpyHostToDevice, stream.native_handle()));
+        TENUON_GPU_CHECK(cudaMemcpyAsync(
+            d_weights.data(), h_weights.data(),
+            static_cast<std::size_t>(n_sets) * sizeof(double),
+            cudaMemcpyHostToDevice, stream.native_handle()));
+        detail::laplace_polygon_double_sets_ptr_flat_kernel<OutReal, kBlock>
+            <<<grid, kBlock, 0, stream.native_handle()>>>(
+                targets, d_elems.data(), d_weights.data(), n_sets, sets[0].size,
+                plane_limit, far_field_ratio, far_mode, out_double);
         TENUON_GPU_CHECK(cudaGetLastError());
     }
 #endif

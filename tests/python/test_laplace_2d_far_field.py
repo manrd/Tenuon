@@ -166,3 +166,101 @@ def test_laplace_2d_stream_const_far_field_gpu(dtype):
         pytest.skip("No GPU backend or device")
     _check_stream_const(
         dtype, lambda v: torch.as_tensor(v, device="cuda"), lambda v: v.cpu().numpy().astype(np.float64))
+
+
+def _check_vel_const_extreme_far(dtype, ratio, conv, back):
+    """Constant-density velocity stays accurate at extreme r / len without cancellation."""
+    seg_start = np.ascontiguousarray(np.array([[-0.5, 0.0]], dtype=dtype))
+    seg_end = np.ascontiguousarray(np.array([[0.5, 0.0]], dtype=dtype))
+    angles = np.array([0.0, 0.35, 0.5 * np.pi, 2.2, np.pi], dtype=np.float64)
+    targets = np.ascontiguousarray(
+        np.column_stack([ratio * np.cos(angles), ratio * np.sin(angles)]).astype(dtype)
+    )
+    got = back(
+        ops.laplace_2d_segment_velocity_const(
+            conv(targets), conv(seg_start), conv(seg_end), mirror_y_sign=0.0
+        )
+    )[:, :, 0]
+    t64 = targets.astype(np.float64)
+    x, w = np.polynomial.legendre.leggauss(16)
+    s = 0.5 * x[None, :]
+    rx = t64[:, 0:1] - s
+    ry = t64[:, 1:2]
+    r2 = rx * rx + ry * ry
+    ux = np.sum(0.5 * w[None, :] * rx / r2, axis=1) / (2.0 * np.pi)
+    uy = np.sum(0.5 * w[None, :] * ry / r2, axis=1) / (2.0 * np.pi)
+    ref = np.column_stack([ux, uy])
+    err = np.hypot(got[:, 0] - ref[:, 0], got[:, 1] - ref[:, 1])
+    mag = np.hypot(ref[:, 0], ref[:, 1])
+    tol = 1.0e-12 if np.dtype(dtype) == np.float64 else 1.0e-5
+    assert np.max(err / mag) <= tol
+
+
+@pytest.mark.parametrize("dtype,ratio", [(np.float32, 1.0e6), (np.float64, 1.0e8)])
+def test_laplace_2d_velocity_const_extreme_far_cpu(dtype, ratio):
+    _check_vel_const_extreme_far(dtype, ratio, lambda v: v, lambda v: np.asarray(v, dtype=np.float64))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype,ratio", [(np.float32, 1.0e6), (np.float64, 1.0e8)])
+def test_laplace_2d_velocity_const_extreme_far_gpu(dtype, ratio):
+    if not ({"cuda", "rocm"} & set(tenuon.available_backends())):
+        pytest.skip("No GPU backend (CUDA or ROCm) enabled in this build")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("No PyTorch GPU device available")
+    _check_vel_const_extreme_far(
+        dtype,
+        ratio,
+        lambda v: torch.as_tensor(v, device="cuda"),
+        lambda v: v.detach().cpu().numpy().astype(np.float64),
+    )
+
+
+def test_laplace_2d_velocity_eval_zero_and_nan_const_strength():
+    """Zero-strength segments at singular targets do not produce NaN, and all-NaN chunks propagate NaN."""
+    import os
+    import subprocess
+    import sys
+
+    n_s = 16
+    xs = np.arange(n_s, dtype=np.float64)
+    seg_start = np.ascontiguousarray(np.column_stack([xs, np.zeros(n_s)]))
+    seg_end = np.ascontiguousarray(np.column_stack([xs + 1.0, np.zeros(n_s)]))
+    targets = np.ascontiguousarray(np.tile(np.array([[0.0, 0.0]], dtype=np.float64), (10, 1)))
+    sc_mixed = np.zeros(n_s, dtype=np.float64)
+    sc_mixed[1] = 1.0
+    sc_nan = np.full(n_s, np.nan, dtype=np.float64)
+
+    for rows in (targets[:2], targets):
+        got_mixed = np.asarray(
+            ops.laplace_2d_segment_velocity_eval(rows, seg_start, seg_end, None, None, const_strength=sc_mixed)
+        )
+        got_nan = np.asarray(
+            ops.laplace_2d_segment_velocity_eval(rows, seg_start, seg_end, None, None, const_strength=sc_nan)
+        )
+        assert np.all(np.isfinite(got_mixed))
+        assert np.all(np.isnan(got_nan))
+
+    got_mixed = np.asarray(
+        ops.laplace_2d_segment_velocity_eval(targets, seg_start, seg_end, None, None, const_strength=sc_mixed)
+    )
+
+    code = (
+        "import numpy as np; from tenuon import ops; "
+        "n_s=16; xs=np.arange(n_s, dtype=np.float64); "
+        "ss=np.ascontiguousarray(np.column_stack([xs, np.zeros(n_s)])); "
+        "se=np.ascontiguousarray(np.column_stack([xs+1.0, np.zeros(n_s)])); "
+        "t=np.ascontiguousarray(np.tile(np.array([[0.0, 0.0]]), (10, 1))); "
+        "sm=np.zeros(n_s); sm[1]=1.0; sn=np.full(n_s, np.nan); "
+        "gm=ops.laplace_2d_segment_velocity_eval(t, ss, se, None, None, const_strength=sm); "
+        "gn=ops.laplace_2d_segment_velocity_eval(t, ss, se, None, None, const_strength=sn); "
+        "assert np.all(np.isfinite(gm)) and np.all(np.isnan(gn)); "
+        "print(gm[0,0], gm[0,1])"
+    )
+    env = os.environ.copy()
+    env["TENUON_DISABLE_AVX2"] = "1"
+    env["TENUON_DISABLE_AVX512"] = "1"
+    proc = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, env=env)
+    rx, ry = (float(v) for v in proc.stdout.strip().split())
+    np.testing.assert_allclose(got_mixed[0], [rx, ry], rtol=1.0e-13, atol=1.0e-13)

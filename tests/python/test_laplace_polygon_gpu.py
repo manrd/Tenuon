@@ -300,6 +300,60 @@ def test_double_sets_match_cpu(dtype):
                 _assert_same(got, ref, dtype, f"{count} sets {layout}")
 
 
+@pytest.mark.parametrize("n_sets", [3, 10])
+def test_double_sets_float32_cancellation_accumulates_in_fp64(n_sets):
+    """Cancelling large weighted sets accumulate in FP64 before casting to float32."""
+    torch = _torch_gpu()
+    n_t, n_s = 16, 12
+    targets, host_a, dev_targets, dev_a = _geometry(torch, n_t, n_s, seed=41)
+    _, host_b, _, dev_b = _geometry(torch, n_t, n_s, seed=42)
+    host = [host_a, host_a] + [host_b] * (n_sets - 2)
+    dev = [dev_a, dev_a] + [dev_b] * (n_sets - 2)
+    weights = np.array([1.0e6, -1.0e6] + [1.0 / (n_sets - 2)] * (n_sets - 2), dtype=np.float64)
+    for layout in ("row_major", "col_major"):
+        ref = ops.laplace_polygon_double_sets(targets, host, weights, layout=layout, out_dtype="float32")
+        got = ops.laplace_polygon_double_sets(dev_targets, dev, weights, layout=layout, out_dtype="float32")
+        _assert_same(got, ref, "float32", f"cancel {n_sets} sets {layout}")
+
+
+def test_velocity_double_distant_cutoff_avx2_matches_scalar():
+    """Distant unregularized double-layer velocity keeps AVX2 parity with scalar CPU."""
+    import os
+    import subprocess
+    import sys
+
+    corners = np.array(
+        [[[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]]],
+        dtype=np.float64,
+    )
+    geom = ops.precompute_polygons_3d(corners)
+    dists = np.array([1.0e3, 1.0e4, 1.0e5, 1.0e6], dtype=np.float64)
+    targets = np.ascontiguousarray(np.column_stack([dists, 0.25 * np.ones_like(dists), 0.1 * np.ones_like(dists)]))
+    got = np.asarray(
+        ops.laplace_polygon_velocity_double(
+            targets, geom, reg_radius=0.0, far_field_ratio=float("inf")
+        )
+    )
+    code = (
+        "import json, numpy as np; from tenuon import ops; "
+        "c=np.array([[[-0.5,-0.5,0.0],[0.5,-0.5,0.0],[0.5,0.5,0.0],[-0.5,0.5,0.0]]]); "
+        "g=ops.precompute_polygons_3d(c); "
+        "d=np.array([1e3,1e4,1e5,1e6]); "
+        "t=np.ascontiguousarray(np.column_stack([d,0.25*np.ones_like(d),0.1*np.ones_like(d)])); "
+        "v=ops.laplace_polygon_velocity_double(t, g, reg_radius=0.0, far_field_ratio=float('inf')); "
+        "print(json.dumps(v.tolist()))"
+    )
+    env = os.environ.copy()
+    env["TENUON_DISABLE_AVX2"] = "1"
+    env["TENUON_DISABLE_AVX512"] = "1"
+    import json
+
+    proc = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, env=env)
+    ref = np.asarray(json.loads(proc.stdout.strip()), dtype=np.float64)
+    assert np.all(np.isfinite(got))
+    np.testing.assert_allclose(got, ref, rtol=1.0e-12, atol=1.0e-20)
+
+
 @pytest.mark.parametrize("n_t,n_s", [(1, 1), (3, 130), (200, 37), (300, 260)])
 def test_eval_matches_cpu(n_t, n_s):
     """The potential and the gradient of given densities agree with the CPU backend."""

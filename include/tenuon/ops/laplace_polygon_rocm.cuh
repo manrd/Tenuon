@@ -250,11 +250,19 @@ __device__ __forceinline__ void sweep_panel(
         far = ok ? far : 0U;
         while (far != 0U) {
             const int t = __ffsll(static_cast<long long>(far)) - 1;
-            far &= far - 1U;
+            const std::uint64_t bit = far & (~far + 1U);
+            far ^= bit;
             const PanelTarget& p = targets[t];
-            PanelValues val;
-            eval_far_panel<kWhat>(panel, V3{p.x, p.y, p.z}, val);
-            store(t, val);
+            const V3 xp{p.x, p.y, p.z};
+            const V3 rv = xp - panel.center;
+            const double r2 = tenuon::core::dot(rv, rv);
+            if ((r2 > 0x1p-100) & (r2 < 0x1p100)) {
+                PanelValues val;
+                eval_far_panel<kWhat>(panel, xp, val);
+                store(t, val);
+            } else {
+                rest |= bit;
+            }
         }
     }
     if (rest != 0U) {
@@ -285,31 +293,38 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_matrix_kerne
     PanelOptions opt,
     PanelMatrixOut<OutReal> out) {
     __shared__ PanelTarget sh_target[MAX_GROUP];
-    const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
-    const tenuon::core::Index left = targets.size - first;
-    const int count = (left < group) ? static_cast<int>(left) : group;
-    const int scale = load_panel_targets<kWhat, BLOCK_SIZE>(targets, first, count, sh_target);
     const tenuon::core::Index j =
         static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE + static_cast<int>(threadIdx.x);
-    if (j >= n_polys) {
-        return;
+    const bool active = j < n_polys;
+    const tenuon::core::Index stride = static_cast<tenuon::core::Index>(gridDim.y) * group;
+    for (tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
+         first < targets.size;
+         first += stride) {
+        const tenuon::core::Index left = targets.size - first;
+        const int count = (left < group) ? static_cast<int>(left) : group;
+        const int scale = load_panel_targets<kWhat, BLOCK_SIZE>(targets, first, count, sh_target);
+        if (active) {
+            sweep_panel<kWhat>(elems[j], sh_target, count, scale, opt, [&](int t, const PanelValues& v) {
+                const std::int64_t k = (first + t) * out.row_step + j * out.col_step;
+                if constexpr ((kWhat & kPanelDouble) != 0) {
+                    out.phi_d[k] = static_cast<OutReal>(v.phi_d);
+                }
+                if constexpr ((kWhat & kPanelSingle) != 0) {
+                    out.phi_s[k] = static_cast<OutReal>(v.phi_s);
+                }
+                if constexpr ((kWhat & (kPanelSingleGrad | kPanelDoubleGrad)) != 0) {
+                    const tenuon::core::Vec3<double>& g =
+                        ((kWhat & kPanelSingleGrad) != 0) ? v.grad_s : v.grad_d;
+                    out.grad[3 * k] = static_cast<OutReal>(g.x);
+                    out.grad[3 * k + 1] = static_cast<OutReal>(g.y);
+                    out.grad[3 * k + 2] = static_cast<OutReal>(g.z);
+                }
+            });
+        }
+        if (first + stride < targets.size) {
+            __syncthreads();
+        }
     }
-    sweep_panel<kWhat>(elems[j], sh_target, count, scale, opt, [&](int t, const PanelValues& v) {
-        const std::int64_t k = (first + t) * out.row_step + j * out.col_step;
-        if constexpr ((kWhat & kPanelDouble) != 0) {
-            out.phi_d[k] = static_cast<OutReal>(v.phi_d);
-        }
-        if constexpr ((kWhat & kPanelSingle) != 0) {
-            out.phi_s[k] = static_cast<OutReal>(v.phi_s);
-        }
-        if constexpr ((kWhat & (kPanelSingleGrad | kPanelDoubleGrad)) != 0) {
-            const tenuon::core::Vec3<double>& g =
-                ((kWhat & kPanelSingleGrad) != 0) ? v.grad_s : v.grad_d;
-            out.grad[3 * k] = static_cast<OutReal>(g.x);
-            out.grad[3 * k + 1] = static_cast<OutReal>(g.y);
-            out.grad[3 * k + 2] = static_cast<OutReal>(g.z);
-        }
-    });
 }
 
 /// Kernel for the weighted sum of double-layer matrices. The blocks are those of the matrix kernel.
@@ -323,24 +338,45 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sets_kernel(
     PanelOptions opt,
     PanelMatrixOut<OutReal> out,
     bool accumulate) {
+    constexpr bool kFloatBuf = !std::is_same_v<OutReal, double>;
     __shared__ PanelTarget sh_target[MAX_GROUP];
-    const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
-    const tenuon::core::Index left = targets.size - first;
-    const int count = (left < group) ? static_cast<int>(left) : group;
-    const int scale = load_panel_targets<kPanelDouble, BLOCK_SIZE>(targets, first, count, sh_target);
+    __shared__ double sh_acc[kFloatBuf ? BLOCK_SIZE : 1][kFloatBuf ? MAX_GROUP : 1];
     const tenuon::core::Index j =
         static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE + static_cast<int>(threadIdx.x);
-    if (j >= n_polys) {
-        return;
-    }
-    for (int s = 0; s < sets.count; ++s) {
-        const double w = sets.weight[s];
-        const bool add = accumulate || s > 0;
-        sweep_panel<kPanelDouble>(sets.elems[s][j], sh_target, count, scale, opt, [&](int t, const PanelValues& v) {
-            OutReal& dst = out.phi_d[(first + t) * out.row_step + j * out.col_step];
-            const double phi = w * v.phi_d;
-            dst = static_cast<OutReal>(add ? static_cast<double>(dst) + phi : phi);
-        });
+    const bool active = j < n_polys;
+    const tenuon::core::Index stride = static_cast<tenuon::core::Index>(gridDim.y) * group;
+    for (tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
+         first < targets.size;
+         first += stride) {
+        const tenuon::core::Index left = targets.size - first;
+        const int count = (left < group) ? static_cast<int>(left) : group;
+        const int scale = load_panel_targets<kPanelDouble, BLOCK_SIZE>(targets, first, count, sh_target);
+        if (active) {
+            for (int s = 0; s < sets.count; ++s) {
+                const double w = sets.weight[s];
+                const bool add = accumulate || s > 0;
+                const bool last = (s == sets.count - 1);
+                sweep_panel<kPanelDouble>(
+                    sets.elems[s][j], sh_target, count, scale, opt, [&](int t, const PanelValues& v) {
+                        OutReal& dst = out.phi_d[(first + t) * out.row_step + j * out.col_step];
+                        const double phi = w * v.phi_d;
+                        if constexpr (kFloatBuf) {
+                            const double prev =
+                                (s == 0) ? (accumulate ? static_cast<double>(dst) : 0.0) : sh_acc[threadIdx.x][t];
+                            const double sum = prev + phi;
+                            sh_acc[threadIdx.x][t] = sum;
+                            if (last) {
+                                dst = static_cast<OutReal>(sum);
+                            }
+                        } else {
+                            dst = static_cast<OutReal>(add ? static_cast<double>(dst) + phi : phi);
+                        }
+                    });
+            }
+        }
+        if (first + stride < targets.size) {
+            __syncthreads();
+        }
     }
 }
 
@@ -365,9 +401,11 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
     double* TENUON_RESTRICT out_sum) {
     constexpr int kWhat = kSum | (kMatrix ? kPanelDouble : 0);
     constexpr int kCols = 8;
+    constexpr bool kMatBuf = kMatrix && !std::is_same_v<OutReal, double> && (kSum != kPanelDouble);
     static_assert(MAX_GROUP * kCols <= BLOCK_SIZE);
     __shared__ PanelTarget sh_target[MAX_GROUP];
     __shared__ double sh_sum[BLOCK_SIZE][MAX_GROUP];
+    __shared__ double sh_mat[kMatBuf ? BLOCK_SIZE : 1][kMatBuf ? MAX_GROUP : 1];
     __shared__ double sh_density[BLOCK_SIZE][kCols];
     const int lane = static_cast<int>(threadIdx.x);
     const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.x) * group;
@@ -398,8 +436,21 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_polygon_panel_sum_kernel(
                         if constexpr (kMatrix) {
                             if (col == 0) {
                                 OutReal& dst = out.phi_d[(first + t) * out.row_step + j * out.col_step];
-                                const double value = w * v.phi_d;
-                                dst = static_cast<OutReal>((s == 0) ? value : static_cast<double>(dst) + value);
+                                if constexpr (kSum == kPanelDouble && !std::is_same_v<OutReal, double>) {
+                                    if (s == sets.count - 1) {
+                                        dst = static_cast<OutReal>(sh_sum[lane][t]);
+                                    }
+                                } else if constexpr (kMatBuf) {
+                                    const double prev = (s == 0) ? 0.0 : sh_mat[lane][t];
+                                    const double sum = ::fma(w, v.phi_d, prev);
+                                    sh_mat[lane][t] = sum;
+                                    if (s == sets.count - 1) {
+                                        dst = static_cast<OutReal>(sum);
+                                    }
+                                } else {
+                                    const double value = w * v.phi_d;
+                                    dst = static_cast<OutReal>((s == 0) ? value : static_cast<double>(dst) + value);
+                                }
                             }
                         }
                     };
@@ -511,7 +562,7 @@ void launch_panel_matrix(
     const int group = panel_target_group(
         static_cast<std::int64_t>(targets.size) * polys.size, kMaxGroup);
     const dim3 grid(static_cast<unsigned int>((polys.size + kBlock - 1) / kBlock),
-                    static_cast<unsigned int>((targets.size + group - 1) / group));
+                    cap_grid_y((static_cast<std::int64_t>(targets.size) + group - 1) / group));
     laplace_polygon_panel_matrix_kernel<kWhat, OutReal, kBlock, kMaxGroup>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             targets, polys.elems, polys.size, group, with_panel_spread(opt), out);
@@ -526,7 +577,7 @@ template <typename OutReal>
 }
 
 /// Launch the assembly of the double-layer and the single-layer matrix. A null matrix is not
-/// evaluated. Both matrices have the same layout.
+/// evaluated. Distinct layouts or leading dimensions launch separately.
 template <typename OutReal>
 void launch_panel_matrices(
     tenuon::core::ConstVec3AoS<double> targets,
@@ -535,16 +586,25 @@ void launch_panel_matrices(
     const tenuon::core::MatrixView<OutReal>& out_double,
     const tenuon::core::MatrixView<OutReal>& out_single,
     const tenuon::core::Stream& stream) {
-    PanelMatrixOut<OutReal> out =
-        panel_matrix_out((out_double.ptr != nullptr) ? out_double : out_single);
-    out.phi_d = out_double.ptr;
-    out.phi_s = out_single.ptr;
-    if (out.phi_d != nullptr && out.phi_s != nullptr) {
-        launch_panel_matrix<3>(targets, polys, opt, out, stream);
-    } else if (out.phi_d != nullptr) {
-        launch_panel_matrix<kPanelDouble>(targets, polys, opt, out, stream);
-    } else if (out.phi_s != nullptr) {
-        launch_panel_matrix<kPanelSingle>(targets, polys, opt, out, stream);
+    if (out_double.ptr != nullptr && out_single.ptr != nullptr) {
+        if (out_double.layout == out_single.layout && out_double.ld == out_single.ld) {
+            PanelMatrixOut<OutReal> out = panel_matrix_out(out_double);
+            out.phi_s = out_single.ptr;
+            launch_panel_matrix<3>(targets, polys, opt, out, stream);
+        } else {
+            launch_panel_matrix<kPanelDouble>(targets, polys, opt, panel_matrix_out(out_double), stream);
+            PanelMatrixOut<OutReal> out_s = panel_matrix_out(out_single);
+            out_s.phi_d = nullptr;
+            out_s.phi_s = out_single.ptr;
+            launch_panel_matrix<kPanelSingle>(targets, polys, opt, out_s, stream);
+        }
+    } else if (out_double.ptr != nullptr) {
+        launch_panel_matrix<kPanelDouble>(targets, polys, opt, panel_matrix_out(out_double), stream);
+    } else if (out_single.ptr != nullptr) {
+        PanelMatrixOut<OutReal> out_s = panel_matrix_out(out_single);
+        out_s.phi_d = nullptr;
+        out_s.phi_s = out_single.ptr;
+        launch_panel_matrix<kPanelSingle>(targets, polys, opt, out_s, stream);
     }
 }
 
@@ -562,7 +622,7 @@ void launch_panel_sets(
     constexpr int kMaxGroup = 64;
     const int group = panel_target_group(static_cast<std::int64_t>(targets.size) * n_polys, kMaxGroup);
     const dim3 grid(static_cast<unsigned int>((n_polys + kBlock - 1) / kBlock),
-                    static_cast<unsigned int>((targets.size + group - 1) / group));
+                    cap_grid_y((static_cast<std::int64_t>(targets.size) + group - 1) / group));
     laplace_polygon_panel_sets_kernel<OutReal, kBlock, kMaxGroup>
         <<<grid, kBlock, 0, stream.native_handle()>>>(
             targets, sets, n_polys, group, with_panel_spread(opt), panel_matrix_out(matrix), accumulate);

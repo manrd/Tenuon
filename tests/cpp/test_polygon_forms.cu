@@ -574,6 +574,85 @@ void check_spread() {
     TENUON_TEST_CHECK(td::fixed_panel_spread(std::numeric_limits<double>::quiet_NaN()) == -1);
 }
 
+void check_fixed_far_edge_cases() {
+    // Shift clamp when |r| >= 2^32 * D (j >= 33): quadrupole correction must not wrap mod 64.
+    {
+        const double unit_quad[12] = {
+            -0.5, -0.5, 0.0,
+             0.5, -0.5, 0.0,
+             0.5,  0.5, 0.0,
+            -0.5,  0.5, 0.0,
+        };
+        Element elem{};
+        tenuon::ops::precompute_polygons_3d_from_corners_cpu<double>(unit_quad, 1, &elem);
+        const V3 xp{std::ldexp(1.0, 33), 0.0, std::ldexp(1.0, 31)};
+        const V3 origin{0.0, 0.0, 0.0};
+        td::FixedFarSource src{};
+        td::make_fixed_far_source(elem, true, origin, src);
+        TENUON_TEST_CHECK(src.valid != 0);
+        const int scale = td::fixed_scale(td::relative_size(xp, origin));
+        td::FixedFarPanel panel{};
+        TENUON_TEST_CHECK(td::place_fixed_far_panel(src, scale, panel));
+        td::PanelValues got{};
+        TENUON_TEST_CHECK((td::eval_fixed_far_panel<td::kPanelDouble | td::kPanelSingle>(
+            panel, td::fixed_point(xp, origin, scale), got)));
+        double ref_d = 0.0;
+        double ref_s = 0.0;
+        tenuon::ops::eval_laplace_polygon_potentials<double>(
+            xp, elem, PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole, ref_d, ref_s);
+        TENUON_TEST_CHECK(std::fabs(got.phi_s - ref_s) <= 1.0e-13 * std::fabs(ref_s));
+        TENUON_TEST_CHECK(std::fabs(got.phi_d - ref_d) <= 1.0e-13 * std::fabs(ref_d));
+    }
+
+    // Extreme polygon side lengths L = 1e20 and L = 1e-20 (area outside float32 exponent range).
+    for (double side : {1.0e20, 1.0e-20}) {
+        const double h = 0.5 * side;
+        const double quad[12] = {
+            -h, -h, 0.0,
+             h, -h, 0.0,
+             h,  h, 0.0,
+            -h,  h, 0.0,
+        };
+        Element elem{};
+        tenuon::ops::precompute_polygons_3d_from_corners_cpu<double>(quad, 1, &elem);
+        const V3 xp{12.0 * side, 3.0 * side, 5.0 * side};
+        const V3 origin{0.0, 0.0, 0.0};
+        td::FixedFarSource src{};
+        td::make_fixed_far_source(elem, true, origin, src);
+        TENUON_TEST_CHECK(src.valid != 0);
+        const int scale = td::fixed_scale(td::relative_size(xp, origin));
+        td::FixedFarPanel panel{};
+        TENUON_TEST_CHECK(td::place_fixed_far_panel(src, scale, panel));
+        td::PanelValues got{};
+        TENUON_TEST_CHECK((td::eval_fixed_far_panel<td::kPanelDouble | td::kPanelSingle>(
+            panel, td::fixed_point(xp, origin, scale), got)));
+        double ref_d = 0.0;
+        double ref_s = 0.0;
+        tenuon::ops::eval_laplace_polygon_potentials<double>(
+            xp, elem, PlaneLimit::MinusNormal, 5.0, FarFieldMode::Quadrupole, ref_d, ref_s);
+        TENUON_TEST_CHECK(std::fabs(got.phi_s - ref_s) <= 1.0e-13 * std::fabs(ref_s));
+        TENUON_TEST_CHECK(std::fabs(got.phi_d - ref_d) <= 1.0e-13 * std::fabs(ref_d));
+    }
+
+    // Distance range guards in select_panel_field: |r| >= 2^64 and |r| < 2^-63 route to reference (2).
+    {
+        const double unit_quad[12] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0};
+        Element elem{};
+        tenuon::ops::precompute_polygons_3d_from_corners_cpu<double>(unit_quad, 1, &elem);
+        const td::PanelRange r_unit = td::make_panel_range(elem, 5.0);
+        TENUON_TEST_CHECK(td::select_panel_field(r_unit, std::ldexp(1.0F, 64), 0.0F, 0.0F) == 2);
+
+        const double tiny = std::ldexp(1.0, -70);
+        const double tiny_quad[12] = {
+            0.0, 0.0, 0.0, tiny, 0.0, 0.0, tiny, tiny, 0.0, 0.0, tiny, 0.0,
+        };
+        Element tiny_elem{};
+        tenuon::ops::precompute_polygons_3d_from_corners_cpu<double>(tiny_quad, 1, &tiny_elem);
+        const td::PanelRange r_tiny = td::make_panel_range(tiny_elem, 5.0);
+        TENUON_TEST_CHECK(td::select_panel_field(r_tiny, std::ldexp(1.0F, -64), 0.0F, 0.0F) == 2);
+    }
+}
+
 #if TENUON_GPU_DEVICE_COMPILATION
 
 __global__ void fixed_function_kernel(int n, const FixedCase* cases, FixedValue* out) {
@@ -733,6 +812,7 @@ int main() {
     }
     check_fixed_functions(cases, fixed, "host");
     check_spread();
+    check_fixed_far_edge_cases();
     for (const FixedOptions& opt : kFixedOptions) {
         for (std::size_t i = 0; i < result.size(); ++i) {
             result[i] = evaluate_fixed(p.elems[static_cast<std::size_t>(p.elem[i])], p.target[i], opt,

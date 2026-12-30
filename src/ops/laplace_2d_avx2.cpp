@@ -461,13 +461,47 @@ inline void avx2_eval_vel_const_global(
     const __m256d inv_4pi = _mm256_set1_pd(laplace2d_inv_4pi<double>());
     const __m256d inv_2pi = _mm256_set1_pd(laplace2d_inv_2pi<double>());
     const __m256d eta = avx2_clean_eta_pd(eta_raw, len, tol);
-    const __m256d t2 = _mm256_sub_pd(xi, len);
+    const __m256d half = _mm256_set1_pd(0.5);
     const __m256d e2 = _mm256_mul_pd(eta, eta);
-    const __m256d r1 = _mm256_fmadd_pd(xi, xi, e2);
-    const __m256d r2 = _mm256_fmadd_pd(t2, t2, e2);
-    const __m256d u = _mm256_mul_pd(avx2_log_pd(_mm256_div_pd(r1, r2)), inv_4pi);
-    const __m256d v = _mm256_mul_pd(
-        _mm256_sub_pd(avx2_atan2_pd(eta, t2), avx2_atan2_pd(eta, xi)), inv_2pi);
+    const __m256d xc = _mm256_fnmadd_pd(half, len, xi);
+    const __m256d rmid2 = _mm256_fmadd_pd(xc, xc, e2);
+    const __m256d series_mask = _mm256_cmp_pd(
+        rmid2, _mm256_mul_pd(_mm256_set1_pd(laplace2d_far_radius2<double>()), _mm256_mul_pd(len, len)),
+        _CMP_GT_OQ);
+    const int series_bits = _mm256_movemask_pd(series_mask);
+    __m256d s_u = _mm256_setzero_pd();
+    __m256d s_v = _mm256_setzero_pd();
+    if (series_bits != 0) {
+        constexpr int nt = laplace2d_far_terms<double>();
+        __m256d wr, wi, qr, qi;
+        avx2_far_wq(xc, eta, rmid2, len, wr, wi, qr, qi);
+        __m256d br = _mm256_set1_pd(laplace2d_far_coef_s<double>(nt - 1));
+        __m256d bi = _mm256_setzero_pd();
+        for (int j = nt - 2; j >= 0; --j) {
+            avx2_far_horner_step(laplace2d_far_coef_s<double>(j), qr, qi, br, bi);
+        }
+        const __m256d sr = _mm256_fmsub_pd(br, qr, _mm256_mul_pd(bi, qi));
+        const __m256d si = _mm256_fmadd_pd(br, qi, _mm256_mul_pd(bi, qr));
+        const __m256d one_sr = _mm256_add_pd(_mm256_set1_pd(1.0), sr);
+        const __m256d i0h = _mm256_sub_pd(
+            _mm256_setzero_pd(), _mm256_fmadd_pd(wr, si, _mm256_mul_pd(wi, one_sr)));
+        const __m256d j0h = _mm256_fmsub_pd(wr, one_sr, _mm256_mul_pd(wi, si));
+        const __m256d inv_pi = _mm256_set1_pd(2.0 * laplace2d_inv_2pi<double>());
+        s_u = _mm256_mul_pd(j0h, inv_pi);
+        s_v = _mm256_mul_pd(i0h, inv_pi);
+    }
+    __m256d u = s_u;
+    __m256d v = s_v;
+    if (series_bits != 0xF) {
+        const __m256d t2 = _mm256_sub_pd(xi, len);
+        const __m256d r1 = _mm256_fmadd_pd(xi, xi, e2);
+        const __m256d r2 = _mm256_fmadd_pd(t2, t2, e2);
+        const __m256d u_near = _mm256_mul_pd(avx2_log_pd(_mm256_div_pd(r1, r2)), inv_4pi);
+        const __m256d v_near = _mm256_mul_pd(
+            _mm256_sub_pd(avx2_atan2_pd(eta, t2), avx2_atan2_pd(eta, xi)), inv_2pi);
+        u = _mm256_blendv_pd(u_near, s_u, series_mask);
+        v = _mm256_blendv_pd(v_near, s_v, series_mask);
+    }
     gx = _mm256_fnmadd_pd(v, ty, _mm256_mul_pd(u, tx));
     gy = _mm256_fmadd_pd(v, tx, _mm256_mul_pd(u, ty));
 }
@@ -491,6 +525,7 @@ void laplace_2d_segment_stream_linear_cpu_avx2(
     double* out_1,
     double* out_2,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -498,18 +533,22 @@ void laplace_2d_segment_stream_linear_cpu_avx2(
     const bool has_mirror = (mirror_y_sign != 0.0);
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
     const __m256d tol = _mm256_set1_pd(clean_eta_tol);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
 
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const double px_s = targets[2 * i];
-            const double py_s = targets[2 * i + 1];
+            const auto ii = static_cast<std::size_t>(i);
+            const double px_s = targets[2U * ii];
+            const double py_s = targets[2U * ii + 1U];
             const __m256d px = _mm256_set1_pd(px_s);
             const __m256d py = _mm256_set1_pd(py_s);
-            double* r1 = out_1 + i * n_s;
-            double* r2 = out_2 + i * n_s;
+            double* r1 = out_1 + ii * ns;
+            double* r2 = out_2 + ii * ns;
             tenuon::core::Index j = 0;
             for (; j + 4 <= n_s; j += 4) {
                 const __m256d sx = _mm256_loadu_pd(s.sx.data() + j);
@@ -558,6 +597,7 @@ void laplace_2d_segment_stream_const_cpu_avx2(
     double clean_eta_tol,
     double* out,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -566,17 +606,21 @@ void laplace_2d_segment_stream_const_cpu_avx2(
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
     const __m256d tol = _mm256_set1_pd(clean_eta_tol);
     const __m256d zero = _mm256_setzero_pd();
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
 
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const double px_s = targets[2 * i];
-            const double py_s = targets[2 * i + 1];
+            const auto ii = static_cast<std::size_t>(i);
+            const double px_s = targets[2U * ii];
+            const double py_s = targets[2U * ii + 1U];
             const __m256d px = _mm256_set1_pd(px_s);
             const __m256d py = _mm256_set1_pd(py_s);
-            double* row = out + i * n_s;
+            double* row = out + ii * ns;
             tenuon::core::Index j = 0;
             for (; j + 4 <= n_s; j += 4) {
                 const __m256d sx = _mm256_loadu_pd(s.sx.data() + j);
@@ -616,6 +660,7 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
     double* out_2,
     int num_threads,
     double clean_eta_tol) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -624,20 +669,24 @@ void laplace_2d_segment_velocity_linear_cpu_avx2(
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
     const __m256d tol = _mm256_set1_pd(clean_eta_tol);
     const __m256d zero = _mm256_setzero_pd();
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
 
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const double px_s = targets[2 * i];
-            const double py_s = targets[2 * i + 1];
+            const auto ii = static_cast<std::size_t>(i);
+            const double px_s = targets[2U * ii];
+            const double py_s = targets[2U * ii + 1U];
             const __m256d px = _mm256_set1_pd(px_s);
             const __m256d py = _mm256_set1_pd(py_s);
-            double* g1x_row = out_1 + (2 * i) * n_s;
-            double* g1y_row = out_1 + (2 * i + 1) * n_s;
-            double* g2x_row = out_2 + (2 * i) * n_s;
-            double* g2y_row = out_2 + (2 * i + 1) * n_s;
+            double* g1x_row = out_1 + (2U * ii) * ns;
+            double* g1y_row = out_1 + (2U * ii + 1U) * ns;
+            double* g2x_row = out_2 + (2U * ii) * ns;
+            double* g2y_row = out_2 + (2U * ii + 1U) * ns;
             tenuon::core::Index j = 0;
             for (; j + 4 <= n_s; j += 4) {
                 const __m256d sx = _mm256_loadu_pd(s.sx.data() + j);
@@ -691,6 +740,7 @@ void laplace_2d_segment_velocity_const_cpu_avx2(
     double clean_eta_tol,
     double* out,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0 || n_s == 0) {
         return;
     }
@@ -699,18 +749,22 @@ void laplace_2d_segment_velocity_const_cpu_avx2(
     const __m256d msign = _mm256_set1_pd(mirror_y_sign);
     const __m256d tol = _mm256_set1_pd(clean_eta_tol);
     const __m256d zero = _mm256_setzero_pd();
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
+    const auto ns = static_cast<std::size_t>(n_s);
 
     tenuon::core::parallel_for(
         n_t,
         nt,
         [&](tenuon::core::Index i) {
-            const double px_s = targets[2 * i];
-            const double py_s = targets[2 * i + 1];
+            const auto ii = static_cast<std::size_t>(i);
+            const double px_s = targets[2U * ii];
+            const double py_s = targets[2U * ii + 1U];
             const __m256d px = _mm256_set1_pd(px_s);
             const __m256d py = _mm256_set1_pd(py_s);
-            double* gx_row = out + (2 * i) * n_s;
-            double* gy_row = out + (2 * i + 1) * n_s;
+            double* gx_row = out + (2U * ii) * ns;
+            double* gy_row = out + (2U * ii + 1U) * ns;
             tenuon::core::Index j = 0;
             for (; j + 4 <= n_s; j += 4) {
                 const __m256d sx = _mm256_loadu_pd(s.sx.data() + j);
@@ -760,11 +814,13 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
     double clean_eta_tol,
     double* out,
     int num_threads) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t == 0) {
         return;
     }
     if (n_s == 0) {
-        for (tenuon::core::Index i = 0; i < 2 * n_t; ++i) {
+        const std::size_t total_out = static_cast<std::size_t>(n_t) * 2U;
+        for (std::size_t i = 0; i < total_out; ++i) {
             out[i] = 0.0;
         }
         return;
@@ -827,7 +883,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                 }
                 if (has_cst) {
                     const __m256d sc = _mm256_loadu_pd(const_strength + j);
-                    if (_mm256_movemask_pd(_mm256_cmp_pd(sc, zero, _CMP_NEQ_OQ)) != 0) {
+                    const __m256d nz_mask = _mm256_cmp_pd(sc, zero, _CMP_NEQ_UQ);
+                    if (_mm256_movemask_pd(nz_mask) != 0) {
                         __m256d gx, gy;
                         avx2_eval_vel_const_global(xi, eta, len, tx, ty, tol, gx, gy);
                         if (has_mcst) {
@@ -840,6 +897,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                             gx = _mm256_fmadd_pd(mcst, hx, gx);
                             gy = _mm256_fmadd_pd(mcst, hy, gy);
                         }
+                        gx = _mm256_and_pd(nz_mask, gx);
+                        gy = _mm256_and_pd(nz_mask, gy);
                         ux_v = _mm256_fmadd_pd(sc, gx, ux_v);
                         uy_v = _mm256_fmadd_pd(sc, gy, uy_v);
                     }
@@ -877,7 +936,9 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
     }
 
     const Segment2DSoA& s = precompute_segments_2d_vel_soa(seg_start, seg_end, n_s);
-    const int nt = (!tenuon::core::get_force_parallel() && n_t * n_s < 4096) ? 1 : num_threads;
+    const std::int64_t total_pairs =
+        static_cast<std::int64_t>(n_t) * static_cast<std::int64_t>(n_s);
+    const int nt = (!tenuon::core::get_force_parallel() && total_pairs < 4096) ? 1 : num_threads;
 
     tenuon::core::parallel_for(
         n_t,
@@ -925,7 +986,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                 }
                 if (has_cst) {
                     const __m256d sc = _mm256_loadu_pd(const_strength + j);
-                    if (_mm256_movemask_pd(_mm256_cmp_pd(sc, zero, _CMP_NEQ_OQ)) != 0) {
+                    const __m256d nz_mask = _mm256_cmp_pd(sc, zero, _CMP_NEQ_UQ);
+                    if (_mm256_movemask_pd(nz_mask) != 0) {
                         __m256d gx, gy;
                         avx2_eval_vel_const_global(xi, eta, len, tx, ty, tol, gx, gy);
                         if (has_mcst) {
@@ -938,6 +1000,8 @@ void laplace_2d_segment_velocity_eval_cpu_avx2(
                             gx = _mm256_fmadd_pd(mcst, hx, gx);
                             gy = _mm256_fmadd_pd(mcst, hy, gy);
                         }
+                        gx = _mm256_and_pd(nz_mask, gx);
+                        gy = _mm256_and_pd(nz_mask, gy);
                         ux_v = _mm256_fmadd_pd(sc, gx, ux_v);
                         uy_v = _mm256_fmadd_pd(sc, gy, uy_v);
                     }

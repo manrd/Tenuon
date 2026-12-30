@@ -420,6 +420,9 @@ struct SegmentStreamConst {
         const double ay = ::fabs(y);
         const FloatPair cx = pair_from_f64(x);
         const FloatPair cy = pair_from_f64(ay);
+        if (::fabsf(cx.hi) + ::fabsf(cy.hi) > 0x1p60F) {
+            return false;
+        }
         const FloatPair r = pair_reciprocal(pair_dot(cx, cx, cy, cy));
         const FloatPair wr = pair_mul(cx, r);
         const FloatPair wi = pair_mul(cy, r);

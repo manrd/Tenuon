@@ -122,7 +122,7 @@ TENUON_HD TENUON_FORCEINLINE void make_fixed_far_source(
     const std::uint32_t eb = (high_bits_f64(elem.diameter) >> 20) & 0x7FFU;
     p.diameter = static_cast<int>(eb) - 1022;
     const double inv_d = f64_of_bits(static_cast<std::uint64_t>((2045U - eb) & 0x7FFU) << 52);
-    const double inv_a = scaled_reciprocal_f64(elem.area, inv_d * inv_d);
+    const double inv_a = (elem.area > 0.0) ? ((inv_d * inv_d) * reciprocal_f64(elem.area)) : 0.0;
     const bool positive = elem.q_xx > 0.0;
     const double m = positive ? elem.q_xy * reciprocal_f64(elem.q_xx) : 0.0;
     const double w = ::fma(-m, elem.q_xy, elem.q_yy);
@@ -244,19 +244,23 @@ template <int kWhat>
     form += wide_product_signed(xv.h, xv.h);
     form += static_cast<std::int32_t>(::fmaf(xu.hf, xu.lf, xv.hf * xv.lf) * 0x1p-31F);  // 2^-60
     const std::uint64_t a = mul_high_fixed(static_cast<std::uint64_t>(form), t);        // 2^-56
-    const std::uint32_t down = static_cast<std::uint32_t>(2 * j - 2) & 63U;
+    const int raw_down = 2 * j - 2;
+    const bool keep_corr = (raw_down >= 0) & (raw_down < 64);
+    const std::uint32_t down = keep_corr ? static_cast<std::uint32_t>(raw_down) : 0U;
     const std::uint64_t scale = mul_high_fixed(scale_fixed(p.shape.area, q << 16), root) << 1;  // 2^-61
     if constexpr ((kWhat & kPanelSingle) != 0) {
         // The offset 1/2 makes the factor positive.
         const std::uint64_t g = (a + static_cast<std::uint64_t>(p.shape.hs)) << 6;
         const std::int64_t c = static_cast<std::int64_t>(mul_high_fixed(g, t) - (t >> 3));  // 2^-58
-        const std::uint64_t sum = (1ULL << 62) + static_cast<std::uint64_t>(scaled_right(c, 2U, down));
+        const std::int64_t corr = keep_corr ? scaled_right(c, 2U, down) : std::int64_t{0};
+        const std::uint64_t sum = (1ULL << 62) + static_cast<std::uint64_t>(corr);
         out.phi_s = -f64_from_fixed(mul_high_fixed(scale, sum), p.exponent_s + k);
     }
     if constexpr ((kWhat & kPanelDouble) != 0) {
         const std::uint64_t g = (5U * a + static_cast<std::uint64_t>(p.shape.hd)) << 5;
         const std::int64_t c = static_cast<std::int64_t>(mul_high_fixed(g, t) - (t >> 4));  // 2^-57
-        const std::uint64_t sum = (1ULL << 62) + static_cast<std::uint64_t>(scaled_right(c, 3U, down));
+        const std::int64_t corr = keep_corr ? scaled_right(c, 3U, down) : std::int64_t{0};
+        const std::uint64_t sum = (1ULL << 62) + static_cast<std::uint64_t>(corr);
         const std::int64_t zn = dot_digits(r, p.shape.n);
         const std::int64_t sign = zn >> 63;
         const std::uint64_t za = static_cast<std::uint64_t>((zn ^ sign) - sign) << 3;  // 2^-62

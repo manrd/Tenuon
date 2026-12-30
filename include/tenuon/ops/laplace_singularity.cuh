@@ -240,6 +240,7 @@ inline void laplace_line_singularity_eval_cpu(
     tenuon::core::Index n_s,
     Real* out,
     int num_threads = 0) {
+    tenuon::core::validate_num_threads(num_threads);
     if (n_t <= 0) {
         return;
     }
@@ -323,6 +324,7 @@ inline void laplace_line_singularity_eval_cuda(
     tenuon::core::Index n_s,
     Real* out,
     const tenuon::core::Stream& stream) {
+    tenuon::core::require_gpu_stream(stream, "laplace_line_singularity_eval_cuda");
     if (n_t <= 0) {
         return;
     }

@@ -33,4 +33,10 @@ using tenuon::core::use_vector_registers;
     return static_cast<int>(g > max_group ? max_group : g);
 }
 
+/// Cap a y-dimension launch count to the CUDA/ROCm grid.y hardware limit (65535).
+[[nodiscard]] inline unsigned int cap_grid_y(std::int64_t blocks) noexcept {
+    constexpr std::int64_t kMaxGridY = 65535;
+    return static_cast<unsigned int>((blocks < kMaxGridY) ? blocks : kMaxGridY);
+}
+
 }  // namespace tenuon::ops::detail

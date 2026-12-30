@@ -179,7 +179,8 @@ template <class Element>
     const float size = ::fmaxf(::fmaxf(::fabsf(x), ::fabsf(y)), ::fabsf(z)) + r.center_max;
     const float bound = ::fmaf(r.slope, size, r.limit2 * 0x1p-20F);
     const float diff = d2 - r.limit2;
-    return (diff > bound) ? 1 : ((diff < -bound) ? 0 : 2);
+    const bool far_ok = (d2 > 0x1p-100F) & (d2 < 0x1p100F);
+    return (diff > bound) ? (far_ok ? 1 : 2) : ((diff < -bound) ? 0 : 2);
 }
 
 /// Exact float64 selection of the reference functions: true for the far field.

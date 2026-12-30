@@ -1714,6 +1714,7 @@ void laplace_polygon_velocity_single_cpu_avx2(
 #endif
 }
 
+#if TENUON_HAVE_AVX2_DISPATCH
 inline void avx2_near_double_grad_cutoff_4(
     __m256d txv,
     __m256d tyv,
@@ -1762,10 +1763,20 @@ inline void avx2_near_double_grad_cutoff_4(
         const __m256d r1x = rx[k], r1y = ry[k], r1z = rz[k], n1 = rn[k];
         const __m256d r2x = rx[kn], r2y = ry[kn], r2z = rz[kn], n2 = rn[kn];
 
-        // Match scalar IEEE-754 rounding in cross/dot (strict near-edge parity).
-        const __m256d cx = _mm256_sub_pd(_mm256_mul_pd(r1y, r2z), _mm256_mul_pd(r1z, r2y));
-        const __m256d cy = _mm256_sub_pd(_mm256_mul_pd(r1z, r2x), _mm256_mul_pd(r1x, r2z));
-        const __m256d cz = _mm256_sub_pd(_mm256_mul_pd(r1x, r2y), _mm256_mul_pd(r1y, r2x));
+        const double dx0 = poly.corners_proj[kn].x - poly.corners_proj[k].x;
+        const double dy0 = poly.corners_proj[kn].y - poly.corners_proj[k].y;
+        const double dz0 = poly.corners_proj[kn].z - poly.corners_proj[k].z;
+        const __m256d r0x = _mm256_set1_pd(dx0);
+        const __m256d r0y = _mm256_set1_pd(dy0);
+        const __m256d r0z = _mm256_set1_pd(dz0);
+        // Compute r0 x (n1 <= n2 ? r1 : r2) to avoid cancellation when r1 and r2 are nearly parallel.
+        const __m256d use_r1 = _mm256_cmp_pd(n1, n2, _CMP_LE_OQ);
+        const __m256d rsx = _mm256_blendv_pd(r2x, r1x, use_r1);
+        const __m256d rsy = _mm256_blendv_pd(r2y, r1y, use_r1);
+        const __m256d rsz = _mm256_blendv_pd(r2z, r1z, use_r1);
+        const __m256d cx = _mm256_sub_pd(_mm256_mul_pd(r0y, rsz), _mm256_mul_pd(r0z, rsy));
+        const __m256d cy = _mm256_sub_pd(_mm256_mul_pd(r0z, rsx), _mm256_mul_pd(r0x, rsz));
+        const __m256d cz = _mm256_sub_pd(_mm256_mul_pd(r0x, rsy), _mm256_mul_pd(r0y, rsx));
         const __m256d cr2 = _mm256_add_pd(
             _mm256_add_pd(_mm256_mul_pd(cx, cx), _mm256_mul_pd(cy, cy)),
             _mm256_mul_pd(cz, cz));
@@ -1774,9 +1785,6 @@ inline void avx2_near_double_grad_cutoff_4(
             _mm256_mul_pd(r1z, r2z));
         const __m256d nn = _mm256_mul_pd(n1, n2);
 
-        const double dx0 = poly.corners_proj[kn].x - poly.corners_proj[k].x;
-        const double dy0 = poly.corners_proj[kn].y - poly.corners_proj[k].y;
-        const double dz0 = poly.corners_proj[kn].z - poly.corners_proj[k].z;
         const __m256d cutoff_cr2 = _mm256_set1_pd(rc2_s * (dx0 * dx0 + dy0 * dy0 + dz0 * dz0));
 
         const __m256d dt_nonneg = _mm256_cmp_pd(dt, zero, _CMP_GE_OQ);
@@ -1806,6 +1814,7 @@ inline void avx2_near_double_grad_cutoff_4(
     out_vy = vy;
     out_vz = vz;
 }
+#endif
 
 template <typename OutReal>
 void laplace_polygon_velocity_double_cpu_avx2(

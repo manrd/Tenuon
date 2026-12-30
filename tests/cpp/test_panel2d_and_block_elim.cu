@@ -413,6 +413,32 @@ void test_gpu_smoke() {
     };
     tenuon::core::Stream cpu_st(tenuon::core::Backend::Cpu);
     expect_invalid_arg([&]() {
+        tenuon::ops::laplace_2d_segment_stream_linear_cuda<double>(
+            nullptr, 0, nullptr, nullptr, 0, 0.0, 1.0e-12, nullptr, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::laplace_2d_segment_stream_const_cuda<double>(
+            nullptr, 0, nullptr, nullptr, 0, tenuon::ops::StreamBranch2D::NegNormal, false,
+            0.0, 1.0e-12, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::laplace_2d_segment_velocity_linear_cuda<double>(
+            nullptr, 0, nullptr, nullptr, 0, 0.0, nullptr, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::laplace_2d_segment_velocity_const_cuda<double>(
+            nullptr, 0, nullptr, nullptr, 0, 0.0, 1.0e-12, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::laplace_2d_segment_velocity_eval_cuda<double>(
+            nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 0.0, 0.0, 1.0e-12,
+            nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
+        tenuon::ops::laplace_line_singularity_eval_cuda<double>(
+            nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, cpu_st);
+    });
+    expect_invalid_arg([&]() {
         tenuon::ops::block3_schur_reduce_cuda<double>(
             nullptr, nullptr, nullptr, nullptr, 1, 1, nullptr, nullptr, nullptr, nullptr, nullptr, cpu_st);
     });
