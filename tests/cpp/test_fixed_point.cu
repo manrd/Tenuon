@@ -625,9 +625,30 @@ std::vector<typename Forms::Result> evaluate_on_host(const std::vector<Case>& ca
     return got;
 }
 
+void test_zero_and_subnormal_components() {
+    // Verify that ex == 0 (zero, negative zero, and subnormals) never injects the
+    // implicit IEEE-754 mantissa bit 0x100000U when 0 < top < 61.
+    const double sub = std::numeric_limits<double>::denorm_min();
+    const double sub_hi = std::ldexp(1.0, -1023);  // Largest subnormal magnitude order.
+    for (const fx::I32 top : {fx::I32{1}, fx::I32{9}, fx::I32{30}, fx::I32{60}}) {
+        for (const double x : {0.0, -0.0, sub, -sub, sub_hi, -sub_hi}) {
+            TENUON_TEST_CHECK(fx::exponent_field(x) == 0);
+            TENUON_TEST_CHECK(fx::to_fixed(x, 0, top) == 0);
+            TENUON_TEST_CHECK(fx::to_units(x, 0, top) == 0);
+        }
+    }
+    // Check make_vector when one component is subnormal and another has 0 < ex < 61.
+    const double big = std::ldexp(1.0, -1022 + 9);  // exponent field = 10
+    const fx::Vector v = fx::make_vector(big, sub_hi, -sub);
+    TENUON_TEST_CHECK(v.hi[1] == 0 && v.lo[1] == 0);
+    TENUON_TEST_CHECK(v.hi[2] == 0 && v.lo[2] == 0);
+    TENUON_TEST_CHECK(v.hi[0] != 0 || v.lo[0] != 0);
+}
+
 }  // namespace
 
 int main() {
+    test_zero_and_subnormal_components();
     test_elementary_functions();
     test_split_forms();
     test_vector_sum();

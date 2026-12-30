@@ -158,7 +158,7 @@ struct SegmentSteps {
         }
         const float d1 = tenuon::core::dot(r1, r1);
         const float d2 = tenuon::core::dot(r2, r2);
-        const float eps = tenuon::core::Math<float>::eps_floor();
+        const float eps = (REG == Regularization::FiniteScully) ? tenuon::core::Math<float>::eps_floor() : 0.0f;
         return eval_biot_savart_segment_from_r<float, REG>(
                    r1, d1, ::sqrtf(d1 + eps), r2, d2, ::sqrtf(d2 + eps), r0, tenuon::core::dot(r0, r0),
                    g.s.rc2 + extra_rc2) * g.s.strength;
@@ -194,8 +194,9 @@ struct RaySteps {
     __device__ static TENUON_FORCEINLINE Vec3f single(const Vec3<Real>& p, const Group& g, float extra_rc2) noexcept {
         const Vec3f r = rounded_difference(p, g.o);
         const float d = tenuon::core::dot(r, r);
+        const float eps = (REG == Regularization::FiniteScully) ? tenuon::core::Math<float>::eps_floor() : 0.0f;
         return eval_biot_savart_ray_from_r<float, REG>(
-                   r, d, ::sqrtf(d + tenuon::core::Math<float>::eps_floor()), g.d, g.s.rc2 + extra_rc2) *
+                   r, d, ::sqrtf(d + eps), g.d, g.s.rc2 + extra_rc2) *
                g.s.strength;
     }
 };
@@ -314,7 +315,7 @@ struct PolylineRayForm : RaySteps<Real> {
 template <typename Form>
 struct WithCutoff : Form {
     __device__ static TENUON_FORCEINLINE typename Form::Record record(typename Form::Group g) noexcept {
-        g.s.valid = g.s.valid && tenuon::core::Math<float>::isfinite(g.s.strength);
+        g.s.valid = g.s.valid && !tenuon::core::Math<float>::isinf(g.s.strength);
         return Form::record(g);
     }
 

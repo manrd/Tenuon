@@ -650,7 +650,7 @@ void biot_savart_2d_proj_cpu_avx2(
                 const __m256d g_fac = _mm256_set1_pd(inv_2pi_s * sources.strength[j]);
                 const __m256d fac = _mm256_div_pd(g_fac, _mm256_max_pd(denom, tiny));
                 const __m256d mask = _mm256_cmp_pd(denom, zero, _CMP_GT_OQ);
-                acc = _mm256_fmadd_pd(vn, _mm256_and_pd(mask, fac), acc);
+                acc = _mm256_add_pd(acc, _mm256_and_pd(mask, _mm256_mul_pd(vn, fac)));
             }
             _mm256_storeu_pd(out + i_base, acc);
             if (ns > 0) {

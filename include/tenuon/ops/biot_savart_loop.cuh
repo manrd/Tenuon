@@ -129,7 +129,7 @@ struct ClosedLoopColumns {
         const Sources& s, tenuon::core::Index first, int lane, const Function& f) noexcept {
         const bool valid = first + lane < s.size;
         const tenuon::core::Index j = valid ? first + lane : s.size - 1;
-        const SourceScalars scalars = {s.load_weight(j), s.load_rc2(0, j), valid, true};
+        const SourceScalars scalars = {1.0, s.load_rc2(0, j), valid, true};
         #pragma unroll 1
         for (int leg = 0; leg < 4; ++leg) {
             f(SegmentSteps{}, SegmentSteps::make_group(s.load_corner(j, leg), s.load_corner(j, (leg + 1) % 4), scalars));
@@ -178,7 +178,7 @@ struct ClosedLoopColumns {
         const Sources& s, tenuon::core::Index first, int lane, const Function& f) noexcept {
         const bool valid = in_range(first + lane, s.size);
         const tenuon::core::Index j = valid ? first + lane : s.size - 1;
-        const SourceScalars scalars = {to_float(s.load_weight(j)), to_float(s.load_rc2(0, j)), valid};
+        const SourceScalars scalars = {1.0f, to_float(s.load_rc2(0, j)), valid};
         #pragma unroll 1
         for (int leg = 0; leg < 4; ++leg) {
             f(SegmentSteps<Real>{},
@@ -957,11 +957,7 @@ __global__ void __launch_bounds__(BLOCK) biot_savart_closed_loop_eval_split_kern
     sh_comp[warp][lane][0] = comp.x;
     sh_comp[warp][lane][1] = comp.y;
     sh_comp[warp][lane][2] = comp.z;
-    if constexpr (LANES == 32) {
-        TENUON_SYNCWARP();
-    } else {
-        __syncthreads();
-    }
+    __syncthreads();
     if (valid && lane < 3) {
         Real s = sh_sum[warp][0][lane];
         Real c = sh_comp[warp][0][lane];
@@ -1033,11 +1029,7 @@ __global__ void __launch_bounds__(BLOCK) biot_savart_closed_loop_normal_eval_spl
     sh_comp[warp][lane][0] = comp.x;
     sh_comp[warp][lane][1] = comp.y;
     sh_comp[warp][lane][2] = comp.z;
-    if constexpr (LANES == 32) {
-        TENUON_SYNCWARP();
-    } else {
-        __syncthreads();
-    }
+    __syncthreads();
     if (valid && lane == 0) {
         Real sx = sh_sum[warp][0][0], cx = sh_comp[warp][0][0];
         Real sy = sh_sum[warp][0][1], cy = sh_comp[warp][0][1];

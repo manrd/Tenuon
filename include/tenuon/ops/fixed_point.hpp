@@ -317,6 +317,9 @@ struct Vector {
 /// x 2^(1083 - top) truncated to an integer. The exponent field of x is ex <= top, so the
 /// magnitude of the result is below 2^61.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE I64 to_fixed(double x, I32 ex, I32 top) noexcept {
+    if (ex == 0) {
+        return I64{0};
+    }
     const U64 b = double_bits(x);
     const U32 h = (high(b) & 0xfffffU) | 0x100000U;
     const U64 m = (static_cast<U64>(funnel(h, low(b), 22)) << 32) | (low(b) << 10);
@@ -333,6 +336,9 @@ inline constexpr U32 kNearShiftLimit = 8;
 /// than top becomes zero. For numbers with exponent fields up to top, the difference of two
 /// results is below 2^61, and a coordinate above 2^-7 of the largest one is exact.
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE I64 to_units(double x, I32 ex, I32 top) noexcept {
+    if (ex == 0) {
+        return I64{0};
+    }
     const U64 b = double_bits(x);
     const U32 h = (high(b) & 0xfffffU) | 0x100000U;
     const U64 m = (static_cast<U64>(funnel(h, low(b), 24)) << 32) | (low(b) << 8);

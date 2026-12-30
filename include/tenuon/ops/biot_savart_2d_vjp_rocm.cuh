@@ -142,7 +142,11 @@ __device__ TENUON_FORCEINLINE void ring_pair(RingTarget<Real>& t, RingSource<Rea
         other = t.group != s.group;
         c2 += other ? t.rc2 : Real(0);
     }
-    const Real inv = ring_reciprocal(M::mul_add(r.x, r.x, M::mul_add(r.y, r.y, M::mul_add(r.z, r.z, c2))));
+    const Real denom = M::mul_add(r.x, r.x, M::mul_add(r.y, r.y, M::mul_add(r.z, r.z, c2)));
+    if (!(denom > Real(0))) {
+        return;
+    }
+    const Real inv = ring_reciprocal(denom);
     const Real e = fused_dot(r, t.m2);
     const Real k = e * inv;
     const Real b = s.strength * inv;

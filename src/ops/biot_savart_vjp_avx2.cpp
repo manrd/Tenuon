@@ -1125,10 +1125,16 @@ void biot_savart_2d_proj_vjp_cpu_avx2(
                     ? mask_cmp_neq_4(tg, load_group_id(sources.src_group, sources.src_group_i64, j))
                     : zero;
                 const __m256d c2 = _mm256_add_pd(_mm256_set1_pd(rc2_s), _mm256_and_pd(other_m, t_rc2));
+                const __m256d denom = _mm256_add_pd(avx2_dot3(rx, ry, rz, rx, ry, rz), c2);
+                const __m256d valid_m = _mm256_cmp_pd(denom, zero, _CMP_GT_OQ);
+                const __m256d rxm = _mm256_and_pd(valid_m, rx);
+                const __m256d rym = _mm256_and_pd(valid_m, ry);
+                const __m256d rzm = _mm256_and_pd(valid_m, rz);
                 __m256d vx, vy, vz;
-                avx2_cross3(dx, dy, dz, rx, ry, rz, vx, vy, vz);
-                const __m256d inv_d = _mm256_div_pd(one, _mm256_add_pd(avx2_dot3(rx, ry, rz, rx, ry, rz), c2));
-                const __m256d k = _mm256_mul_pd(_mm256_mul_pd(inv_2pi, gam), inv_d);
+                avx2_cross3(dx, dy, dz, rxm, rym, rzm, vx, vy, vz);
+                const __m256d inv_d = _mm256_and_pd(
+                    valid_m, _mm256_div_pd(one, _mm256_blendv_pd(one, denom, valid_m)));
+                const __m256d k = _mm256_and_pd(valid_m, _mm256_mul_pd(_mm256_mul_pd(inv_2pi, gam), inv_d));
                 const __m256d e = avx2_dot3(vx, vy, vz, nx, ny, nz);
                 const __m256d ge = _mm256_mul_pd(gw, k);
                 const __m256d gk = _mm256_mul_pd(gw, e);
@@ -1144,11 +1150,11 @@ void biot_savart_2d_proj_vjp_cpu_avx2(
                 const __m256d gvz = _mm256_mul_pd(nz, ge);
                 __m256d cx_gd, cy_gd, cz_gd, cx_dr, cy_dr, cz_dr;
                 avx2_cross3(gvx, gvy, gvz, dx, dy, dz, cx_gd, cy_gd, cz_gd);
-                avx2_cross3(rx, ry, rz, gvx, gvy, gvz, cx_dr, cy_dr, cz_dr);
+                avx2_cross3(rxm, rym, rzm, gvx, gvy, gvz, cx_dr, cy_dr, cz_dr);
                 const __m256d t_r = _mm256_mul_pd(two, gD);
-                const __m256d grx = _mm256_fmadd_pd(t_r, rx, cx_gd);
-                const __m256d gry = _mm256_fmadd_pd(t_r, ry, cy_gd);
-                const __m256d grz = _mm256_fmadd_pd(t_r, rz, cz_gd);
+                const __m256d grx = _mm256_fmadd_pd(t_r, rxm, cx_gd);
+                const __m256d gry = _mm256_fmadd_pd(t_r, rym, cy_gd);
+                const __m256d grz = _mm256_fmadd_pd(t_r, rzm, cz_gd);
                 gqx = _mm256_add_pd(gqx, grx); gqy = _mm256_add_pd(gqy, gry); gqz = _mm256_add_pd(gqz, grz);
                 gdx = _mm256_add_pd(gdx, cx_dr); gdy = _mm256_add_pd(gdy, cy_dr); gdz = _mm256_add_pd(gdz, cz_dr);
 
@@ -1195,7 +1201,11 @@ void biot_savart_2d_proj_vjp_cpu_avx2(
                 const double c2 = rc2_s + (other ? tg_rc2 : 0.0);
                 const auto r = t.pos - p;
                 const auto v = tenuon::core::cross(axis, r);
-                const double inv_d = 1.0 / (tenuon::core::dot(r, r) + c2);
+                const double denom = tenuon::core::dot(r, r) + c2;
+                if (!(denom > 0.0)) {
+                    continue;
+                }
+                const double inv_d = 1.0 / denom;
                 const double k = inv_2pi_s * gam * inv_d;
                 const double e = tenuon::core::dot(v, t.normal);
                 const double ge = gw * k;

@@ -1244,6 +1244,9 @@ void biot_savart_2d_proj_vjp_cpu(
                 const auto r = t.pos - p;
                 const auto v = cross(axis, r);
                 const Real denom = dot(r, r) + c2;
+                if (!(denom > Real(0))) {
+                    continue;
+                }
                 const Real inv_d = Real(1) / denom;
                 const Real k = inv_2pi * gamma * inv_d;
                 const Real e = dot(v, t.normal);
@@ -1943,6 +1946,9 @@ __global__ void biot_savart_2d_proj_vjp_blocks_kernel(
             const auto r = t.pos - p;
             const auto v = cross(axis, r);
             const Real denom = dot(r, r) + c2;
+            if (!(denom > Real(0))) {
+                continue;
+            }
             const Real inv_d = Real(1) / denom;
             const Real k = inv_2pi * gamma * inv_d;
             const Real e = dot(v, t.normal);
@@ -2003,12 +2009,15 @@ template <typename Real>
     const auto r = t.pos - p;
     const auto v = cross(axis, r);
     const Real denom = dot(r, r) + c2;
+    Proj2DPairGrad<Real> g{};
+    if (!(denom > Real(0))) {
+        return g;
+    }
     const Real inv_d = Real(1) / denom;
     const Real k = inv_2pi * gamma * inv_d;
     const Real e = dot(v, t.normal);
     const Real ge = gw_in * k;
     const Real gk = gw_in * e;
-    Proj2DPairGrad<Real> g{};
     g.gD = -gk * k * inv_d;
     g.gqn = v * ge;
     const auto gv = t.normal * ge;

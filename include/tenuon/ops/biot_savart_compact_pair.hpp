@@ -320,6 +320,7 @@ TENUON_HD TENUON_FORCEINLINE void finish_term(
     } else {
         const float k = quotient(a, b * (z + core), v.rare);
         v.f = v.rare ? 0.0f : k * w;
+        v.c = {v.rare ? 0.0f : v.c.x, v.rare ? 0.0f : v.c.y, v.rare ? 0.0f : v.c.z};
     }
 }
 
@@ -415,6 +416,7 @@ struct RayEnd {
     const float k = quotient(behind ? 1.0f : u, behind ? u * e.whole : z, extreme);
     v.rare = !is_positive_normal(k);
     v.f = v.rare ? 0.0f : k;
+    v.c = {v.rare ? 0.0f : v.c.x, v.rare ? 0.0f : v.c.y, v.rare ? 0.0f : v.c.z};
     return v;
 }
 

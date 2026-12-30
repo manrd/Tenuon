@@ -2413,11 +2413,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_2d_proj_split_kernel(
     if constexpr (!UseFp64) {
         sh_comp[warp][lane] = comp;
     }
-    if constexpr (LANES == 32) {
-        TENUON_SYNCWARP();
-    } else {
-        __syncthreads();
-    }
+    __syncthreads();
     if (valid && lane == 0) {
         using M = tenuon::core::Math<Real>;
         const auto tgt = targets.load(i);
@@ -2582,11 +2578,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_2d_proj_mixed_f64_f32_
         }
     }
     sh_acc[warp][lane] = acc;
-    if constexpr (LANES == 32) {
-        TENUON_SYNCWARP();
-    } else {
-        __syncthreads();
-    }
+    __syncthreads();
     if (valid && lane == 0) {
         using M = tenuon::core::Math<double>;
         const auto tgt = targets.load(i);
@@ -3018,11 +3010,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_eval_spl
     sh_comp[group][lane][0] = comp.x;
     sh_comp[group][lane][1] = comp.y;
     sh_comp[group][lane][2] = comp.z;
-    if constexpr (LANES == 32) {
-        TENUON_SYNCWARP();
-    } else {
-        __syncthreads();
-    }
+    __syncthreads();
     if (valid && lane < 3) {
         AccT s = sh_sum[group][0][lane];
         AccT c = sh_comp[group][0][lane];
@@ -3318,11 +3306,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) biot_savart_open_polyline_eval_mix
     sh_sum[group][lane][0] = sum.x;
     sh_sum[group][lane][1] = sum.y;
     sh_sum[group][lane][2] = sum.z;
-    if constexpr (LANES == 32) {
-        TENUON_SYNCWARP();
-    } else {
-        __syncthreads();
-    }
+    __syncthreads();
     if (valid && lane < 3) {
         double s = sh_sum[group][0][lane];
         for (int q = 1; q < LANES; ++q) {

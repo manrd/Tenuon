@@ -344,22 +344,47 @@ __device__ TENUON_FORCEINLINE void vjp_pair_reference(
         const bool ok = core_ok && vjp_in_range(d0) != 0U && vjp_in_range(d1) != 0U;
         if (ok) {
             if (leg >= Leg::RAY_B) {
-                continue;
-            }
-            Real len_sq = s.length_sq(Source::AB);
-            if (leg == Leg::A) {
-                len_sq = s.length_sq(Source::A);
-            } else if (leg == Leg::B) {
-                len_sq = s.length_sq(Source::B);
-            } else if constexpr (kNodes) {
-                if (leg == Leg::KA) {
-                    len_sq = s.length_sq(Source::KA);
-                } else if (leg == Leg::KB) {
-                    len_sq = s.length_sq(Source::KB);
+                if constexpr (sizeof(Real) == sizeof(double)) {
+                    const V3 r = p - x0;
+                    const Real s_dot = fused_dot(s.d, r);
+                    const V3 c = fused_cross(s.d, r);
+                    const Real z = ((s_dot < Real(0)) ? d0 : fused_dot(c, c)) + rc2;
+                    if (!(z > vjp_floor<Real>() && !vjp_rcp_in_range(z))) {
+                        continue;
+                    }
+                } else {
+                    continue;
                 }
-            }
-            if (!vjp_is_short_far(d0, d1, len_sq)) {
-                continue;
+            } else {
+                Real len_sq = s.length_sq(Source::AB);
+                if (leg == Leg::A) {
+                    len_sq = s.length_sq(Source::A);
+                } else if (leg == Leg::B) {
+                    len_sq = s.length_sq(Source::B);
+                } else if constexpr (kNodes) {
+                    if (leg == Leg::KA) {
+                        len_sq = s.length_sq(Source::KA);
+                    } else if (leg == Leg::KB) {
+                        len_sq = s.length_sq(Source::KB);
+                    }
+                }
+                bool z_oob = false;
+                if constexpr (sizeof(Real) == sizeof(double)) {
+                    const V3 ra = p - x0;
+                    const V3 rb = p - x1;
+                    const Real t = fused_dot(ra, rb);
+                    const bool before = d0 < t;
+                    const bool after = !before && (d1 < t);
+                    const bool outside = before || after;
+                    const Real scale = outside ? Real(1) : len_sq;
+                    const V3 c = fused_cross(ra, rb);
+                    const Real x = outside ? (before ? d0 : d1) : fused_dot(c, c);
+                    const Real z = tenuon::core::Math<Real>::mul_add(rc2, scale, x);
+                    z_oob = (z > vjp_floor<Real>()) && !vjp_rcp_in_range(z);
+                }
+                if (!vjp_is_short_far(d0, d1, len_sq) && !z_oob) {
+                    continue;
+                }
             }
         }
         V3 g0 = V3::zero(), g1 = V3::zero(), g_pos = V3::zero();
@@ -403,10 +428,11 @@ __device__ TENUON_FORCEINLINE void add_segment_vjp_compact(
     const Real scale = outside ? Real(1) : length_sq;
     const Real x = outside ? (before ? a.d : b.d) : cc;
     const Real z = M::mul_add(rc.c, scale, x);
-    const bool sf = vjp_is_short_far(a.d, b.d, length_sq);
-    off |= (active & sf) ? (leg << 8) : 0U;
+    const bool z_pos = z > vjp_floor<Real>();
+    const bool bad = vjp_is_short_far(a.d, b.d, length_sq) | (z_pos & !vjp_rcp_in_range(z));
+    off |= (active & bad) ? (leg << 8) : 0U;
     const Real ie = vjp_reciprocal(e);
-    const Real iz = ((active & !sf) & (z > Real(0))) ? vjp_reciprocal(z) : Real(0);
+    const Real iz = ((active & !bad) & z_pos) ? vjp_reciprocal(z) : Real(0);
 
     const Real gk = fused_dot(u, c);
     const Real j = a.i + b.i;
@@ -458,7 +484,7 @@ template <typename Real, PathKind KIND>
     const CoreRadius<Real> rc{rc2, rc2 + rc2};
     const V3 u = u_full * scale;
     const V3 u_side = kChain ? u_side_full * scale : u;
-    // Nodes outside the range of the compact forms (bits 0..7); short-far legs use bits 8..12.
+    // Nodes outside the range of the compact forms (bits 0..7); short-far and out-of-range z legs use bits 8..14.
     unsigned int off = vjp_core_usable(rc2) ? 0U : Bit::ALL;
     const auto sees = [&](unsigned int leg, unsigned int nodes) {
         return ((legs & leg) != 0U) & ((off & nodes) == 0U);
@@ -482,7 +508,7 @@ template <typename Real, PathKind KIND>
     Adjoint g_prev = Adjoint::zero();
     {
         V3 g_dir = acc.load(Cell::D);
-        add_ray_vjp<true>(prev, s.d, rc, sees(Leg::RAY_A, Bit::AT), u, g_prev, g_dir, rest);
+        add_ray_vjp<true>(prev, s.d, rc, sees(Leg::RAY_A, Bit::AT), u, g_prev, g_dir, rest, &off, Leg::RAY_A << 8);
         acc.store(Cell::D, g_dir);
     }
     int c_prev = Cell::AT;
@@ -530,7 +556,7 @@ template <typename Real, PathKind KIND>
     }
     {
         V3 g_dir = acc.load(Cell::D);
-        add_ray_vjp<false>(prev, s.d, rc, sees(Leg::RAY_B, Bit::BT), u, g_prev, g_dir, rest);
+        add_ray_vjp<false>(prev, s.d, rc, sees(Leg::RAY_B, Bit::BT), u, g_prev, g_dir, rest, &off, Leg::RAY_B << 8);
         acc.store(Cell::D, g_dir);
     }
     close_node(prev, g_prev, acc, Cell::BT, g_pos);

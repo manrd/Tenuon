@@ -353,29 +353,69 @@ __global__ void __launch_bounds__(WAVES * kBatchLanes) batch_line_sum_kernel([[m
     return static_cast<unsigned int>((n + size - 1) / size);
 }
 
+/// Maximum batch cases per kernel launch so grid.z stays within 65535.
+inline constexpr std::int64_t kMaxBatchCases = std::int64_t{65535} * kBatchCases;
+
+[[nodiscard]] inline BatchPathArgs offset_batch_args(
+    BatchPathArgs args, std::int64_t k_base, tenuon::core::Index k_chunk, std::size_t per_case_out) noexcept {
+    const std::size_t base = static_cast<std::size_t>(k_base);
+    const std::size_t ns = static_cast<std::size_t>(args.sources.size);
+    if (args.strength != nullptr) {
+        args.strength += base * ns;
+    }
+    if (args.ray_dir != nullptr) {
+        args.ray_dir += base * (args.ray_dir_per_source ? ns : 1U) * 3U;
+    }
+    args.out += base * per_case_out;
+    args.n_batch = k_chunk;
+    return args;
+}
+
+[[nodiscard]] inline BatchLineArgs offset_batch_args(
+    BatchLineArgs args, std::int64_t k_base, tenuon::core::Index k_chunk, std::size_t per_case_out) noexcept {
+    const std::size_t base = static_cast<std::size_t>(k_base);
+    const std::size_t ns = static_cast<std::size_t>(args.sources.size);
+    args.strength += base * ns;
+    args.axis += base * 3U;
+    args.out += base * per_case_out;
+    args.n_batch = k_chunk;
+    return args;
+}
+
 /// Launch a sum kernel over the sources. values is the number of output numbers of the batch.
 /// The kernel writes to the output, or to partial sums when several blocks share a target.
 template <typename Args, typename Launch>
 void launch_batch_sums(
     Args args, std::size_t values, const RowSlices& slices, const tenuon::core::Stream& stream, const Launch& launch) {
-    args.slice = static_cast<tenuon::core::Index>(slices.size);
-    const dim3 grid(blocks_for(args.targets.size, kBatchLanes), static_cast<unsigned int>(slices.count),
-                    blocks_for(args.n_batch, kBatchCases));
-    if (slices.count == 1) {
-        launch(grid, args);
-        TENUON_GPU_CHECK(cudaGetLastError());
+    if (args.n_batch <= 0) {
         return;
     }
+    const std::size_t per_case = values / static_cast<std::size_t>(args.n_batch);
+    const std::int64_t total_batch = args.n_batch;
     constexpr int kBlock = 128;
-    tenuon::core::ScratchArena arena(stream.backend());
-    auto parts = arena.allocate<double>(static_cast<std::size_t>(slices.count) * values, stream);
-    double* const out = args.out;
-    args.out = parts.data();
-    launch(grid, args);
-    TENUON_GPU_CHECK(cudaGetLastError());
-    add_parts_kernel<double><<<blocks_for(static_cast<std::int64_t>(values), kBlock), kBlock, 0, stream.native_handle()>>>(
-        parts.data(), values, static_cast<tenuon::core::Index>(slices.count), out);
-    TENUON_GPU_CHECK(cudaGetLastError());
+    for (std::int64_t k_base = 0; k_base < total_batch; k_base += kMaxBatchCases) {
+        const tenuon::core::Index k_chunk =
+            static_cast<tenuon::core::Index>(std::min<std::int64_t>(total_batch - k_base, kMaxBatchCases));
+        Args chunk_args = offset_batch_args(args, k_base, k_chunk, per_case);
+        const std::size_t chunk_values = static_cast<std::size_t>(k_chunk) * per_case;
+        chunk_args.slice = static_cast<tenuon::core::Index>(slices.size);
+        const dim3 grid(blocks_for(chunk_args.targets.size, kBatchLanes), static_cast<unsigned int>(slices.count),
+                        blocks_for(chunk_args.n_batch, kBatchCases));
+        if (slices.count == 1) {
+            launch(grid, chunk_args);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            continue;
+        }
+        tenuon::core::ScratchArena arena(stream.backend());
+        auto parts = arena.allocate<double>(static_cast<std::size_t>(slices.count) * chunk_values, stream);
+        double* const out = chunk_args.out;
+        chunk_args.out = parts.data();
+        launch(grid, chunk_args);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        add_parts_kernel<double><<<blocks_for(static_cast<std::int64_t>(chunk_values), kBlock), kBlock, 0, stream.native_handle()>>>(
+            parts.data(), chunk_values, static_cast<tenuon::core::Index>(slices.count), out);
+        TENUON_GPU_CHECK(cudaGetLastError());
+    }
 }
 
 // The three launchers are templates, so that only a translation unit that calls them compiles
@@ -400,19 +440,32 @@ void launch_batch_path_sums(const BatchPathArgs& args, const tenuon::core::Strea
 template <typename Real>
 void launch_batch_path_entries(BatchPathArgs args, const tenuon::core::Stream& stream) {
     static_assert(std::is_same_v<Real, double>);
-    const unsigned int columns = blocks_for(args.sources.size, kBatchLanes);
-    const unsigned int groups = blocks_for(args.n_batch, kBatchCases);
-    const std::int64_t units = static_cast<std::int64_t>(4) * tenuon::core::current_device_sm_count();
-    const std::int64_t tiles = static_cast<std::int64_t>(columns) * groups;
-    const std::int64_t slices = std::clamp<std::int64_t>((8 * units + tiles - 1) / tiles, 1, 65535);
-    args.slice = static_cast<tenuon::core::Index>(std::max<std::int64_t>((args.targets.size + slices - 1) / slices, 4));
-    const dim3 grid(columns, blocks_for(args.targets.size, args.slice), groups);
-    if (args.normals != nullptr) {
-        batch_path_entries_kernel<true><<<grid, kBatchLanes, 0, stream.native_handle()>>>(args);
-    } else {
-        batch_path_entries_kernel<false><<<grid, kBatchLanes, 0, stream.native_handle()>>>(args);
+    if (args.n_batch <= 0) {
+        return;
     }
-    TENUON_GPU_CHECK(cudaGetLastError());
+    const unsigned int columns = blocks_for(args.sources.size, kBatchLanes);
+    const std::size_t per_case = static_cast<std::size_t>(args.targets.size) *
+                                 static_cast<std::size_t>(args.sources.size) *
+                                 static_cast<std::size_t>(args.normals != nullptr ? 1 : 3);
+    const std::int64_t units = static_cast<std::int64_t>(4) * tenuon::core::current_device_sm_count();
+    const std::int64_t total_batch = args.n_batch;
+    for (std::int64_t k_base = 0; k_base < total_batch; k_base += kMaxBatchCases) {
+        const tenuon::core::Index k_chunk =
+            static_cast<tenuon::core::Index>(std::min<std::int64_t>(total_batch - k_base, kMaxBatchCases));
+        BatchPathArgs chunk_args = offset_batch_args(args, k_base, k_chunk, per_case);
+        const unsigned int groups = blocks_for(chunk_args.n_batch, kBatchCases);
+        const std::int64_t tiles = static_cast<std::int64_t>(columns) * groups;
+        const std::int64_t slices = std::clamp<std::int64_t>((8 * units + tiles - 1) / tiles, 1, 65535);
+        chunk_args.slice = static_cast<tenuon::core::Index>(
+            std::max<std::int64_t>((chunk_args.targets.size + slices - 1) / slices, 4));
+        const dim3 grid(columns, blocks_for(chunk_args.targets.size, chunk_args.slice), groups);
+        if (chunk_args.normals != nullptr) {
+            batch_path_entries_kernel<true><<<grid, kBatchLanes, 0, stream.native_handle()>>>(chunk_args);
+        } else {
+            batch_path_entries_kernel<false><<<grid, kBatchLanes, 0, stream.native_handle()>>>(chunk_args);
+        }
+        TENUON_GPU_CHECK(cudaGetLastError());
+    }
 }
 
 /// Launch of batch_line_sum_kernel. The unit of the times is one source of a wave.

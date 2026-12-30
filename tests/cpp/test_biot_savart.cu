@@ -692,6 +692,85 @@ void test_closed_loop_and_polyline_diff() {
         }
     }
 
+    // Closed-loop matrix and tensor ignore non-unit weights in ClosedLoopView (CPU and GPU).
+    {
+        const ClosedLoopView<Real> lv_plain_weighted{
+            corners.data(), nullptr, nullptr, 0,
+            weight.data(), rc2_1d.data(), Real(0), false, kNs};
+        const ClosedLoopView<Real> lv_plain_unit{
+            corners.data(), nullptr, nullptr, 0,
+            nullptr, rc2_1d.data(), Real(0), false, kNs};
+        std::vector<Real> mat_w(static_cast<std::size_t>(kNt) * kNs, Real(0));
+        std::vector<Real> mat_1(static_cast<std::size_t>(kNt) * kNs, Real(0));
+        std::vector<Real> tens_w(static_cast<std::size_t>(kNt) * kNs * 3U, Real(0));
+        std::vector<Real> tens_1(static_cast<std::size_t>(kNt) * kNs * 3U, Real(0));
+        biot_savart_closed_loop_matrix_cpu<Real>(
+            {targets.data(), normals.data(), kNt}, lv_plain_weighted,
+            MatrixView<Real>::make(mat_w.data(), kNt, kNs, Layout::RowMajor), 1);
+        biot_savart_closed_loop_matrix_cpu<Real>(
+            {targets.data(), normals.data(), kNt}, lv_plain_unit,
+            MatrixView<Real>::make(mat_1.data(), kNt, kNs, Layout::RowMajor), 1);
+        biot_savart_closed_loop_tensor_cpu<Real>({targets.data(), kNt}, lv_plain_weighted, tens_w.data(), 1);
+        biot_savart_closed_loop_tensor_cpu<Real>({targets.data(), kNt}, lv_plain_unit, tens_1.data(), 1);
+        for (std::size_t k = 0; k < mat_w.size(); ++k) {
+            TENUON_TEST_CHECK(mat_w[k] == mat_1[k]);
+        }
+        for (std::size_t k = 0; k < tens_w.size(); ++k) {
+            TENUON_TEST_CHECK(tens_w[k] == tens_1[k]);
+        }
+#if TENUON_GPU_ENABLED
+        if (tenuon::test::has_gpu()) {
+            const auto gpu = tenuon::test::gpu_backend();
+            tenuon::core::Stream st(gpu);
+            tenuon::core::DeviceBuffer<Real> d_tgt(targets.size(), st, gpu);
+            tenuon::core::DeviceBuffer<Real> d_nrm(normals.size(), st, gpu);
+            tenuon::core::DeviceBuffer<Real> d_cor(corners.size(), st, gpu);
+            tenuon::core::DeviceBuffer<Real> d_w(weight.size(), st, gpu);
+            tenuon::core::DeviceBuffer<Real> d_rc2(rc2_1d.size(), st, gpu);
+            tenuon::core::DeviceBuffer<Real> d_mat_w(mat_w.size(), st, gpu);
+            tenuon::core::DeviceBuffer<Real> d_mat_1(mat_1.size(), st, gpu);
+            tenuon::core::DeviceBuffer<Real> d_tens_w(tens_w.size(), st, gpu);
+            tenuon::core::DeviceBuffer<Real> d_tens_1(tens_1.size(), st, gpu);
+            d_tgt.copy_from_host(targets.data(), targets.size(), st);
+            d_nrm.copy_from_host(normals.data(), normals.size(), st);
+            d_cor.copy_from_host(corners.data(), corners.size(), st);
+            d_w.copy_from_host(weight.data(), weight.size(), st);
+            d_rc2.copy_from_host(rc2_1d.data(), rc2_1d.size(), st);
+            const ClosedLoopView<Real> dlv_w{
+                d_cor.data(), nullptr, nullptr, 0, d_w.data(), d_rc2.data(), Real(0), false, kNs};
+            const ClosedLoopView<Real> dlv_1{
+                d_cor.data(), nullptr, nullptr, 0, nullptr, d_rc2.data(), Real(0), false, kNs};
+            launch_biot_savart_closed_loop_matrix_cuda<Real>(
+                {d_tgt.data(), d_nrm.data(), kNt}, dlv_w,
+                MatrixView<Real>::make(d_mat_w.data(), kNt, kNs, Layout::RowMajor), st);
+            launch_biot_savart_closed_loop_matrix_cuda<Real>(
+                {d_tgt.data(), d_nrm.data(), kNt}, dlv_1,
+                MatrixView<Real>::make(d_mat_1.data(), kNt, kNs, Layout::RowMajor), st);
+            launch_biot_savart_closed_loop_tensor_cuda<Real>(
+                {d_tgt.data(), kNt}, dlv_w, d_tens_w.data(), st);
+            launch_biot_savart_closed_loop_tensor_cuda<Real>(
+                {d_tgt.data(), kNt}, dlv_1, d_tens_1.data(), st);
+            std::vector<Real> g_mat_w(mat_w.size()), g_mat_1(mat_1.size());
+            std::vector<Real> g_tens_w(tens_w.size()), g_tens_1(tens_1.size());
+            d_mat_w.copy_to_host(g_mat_w.data(), g_mat_w.size(), st);
+            d_mat_1.copy_to_host(g_mat_1.data(), g_mat_1.size(), st);
+            d_tens_w.copy_to_host(g_tens_w.data(), g_tens_w.size(), st);
+            d_tens_1.copy_to_host(g_tens_1.data(), g_tens_1.size(), st);
+            st.synchronize();
+            for (std::size_t k = 0; k < g_mat_w.size(); ++k) {
+                TENUON_TEST_CHECK(g_mat_w[k] == g_mat_1[k]);
+                TENUON_TEST_CHECK(std::abs(static_cast<double>(g_mat_w[k] - mat_1[k])) <=
+                                  tol * (1.0 + std::abs(static_cast<double>(mat_1[k]))));
+            }
+            for (std::size_t k = 0; k < g_tens_w.size(); ++k) {
+                TENUON_TEST_CHECK(g_tens_w[k] == g_tens_1[k]);
+                TENUON_TEST_CHECK(std::abs(static_cast<double>(g_tens_w[k] - tens_1[k])) <=
+                                  tol * (1.0 + std::abs(static_cast<double>(tens_1[k]))));
+            }
+        }
+#endif
+    }
+
     // Verify polyline_diff matches open_polyline (same segments + rays, opposite start ray).
     const Index kNp = 5;
     const Index kNodes = 4;
@@ -1300,6 +1379,66 @@ void test_vjp_compact_forms() {
     for (const Real v : {Real(0), Real(-1), big, Real(0.25) / big, inf, -inf, std::numeric_limits<Real>::quiet_NaN(),
                          std::numeric_limits<Real>::denorm_min()}) {
         TENUON_TEST_CHECK(forms::vjp_in_range(v) == 0U);
+    }
+
+    // Collinear target inside a segment with rc2 == 0 (z <= vjp_floor<Real>()) gives exact zero.
+    {
+        const V3 a{Real(0), Real(0), Real(0)};
+        const V3 b{Real(1), Real(0), Real(0)};
+        const V3 p{Real(0.5), Real(0), Real(0)};
+        const V3 u{Real(0.3), Real(-0.7), Real(0.5)};
+        const V3 leg = b - a;
+        const auto na = forms::make_path_node(p - a, forms::fused_dot(p - a, p - a));
+        const auto nb = forms::make_path_node(p - b, forms::fused_dot(p - b, p - b));
+        auto ga = forms::NodeAdjoint<Real>::zero();
+        auto gb = forms::NodeAdjoint<Real>::zero();
+        auto sums = forms::PairSums<Real>::zero();
+        Real along = Real(0);
+        V3 gr0 = V3::zero();
+        forms::add_segment_vjp(na, nb, leg, forms::fused_dot(leg, leg), {Real(0), Real(0)}, true, u * scale, ga, gb,
+                               sums, along, gr0);
+        TENUON_TEST_CHECK(length(sums.v) == Real(0));
+        TENUON_TEST_CHECK(length(ga.value(na)) == Real(0));
+        TENUON_TEST_CHECK(length(gb.value(nb)) == Real(0));
+        TENUON_TEST_CHECK(sums.core == Real(0) && along == Real(0) && length(gr0) == Real(0));
+
+        // Collinear target on a forward ray with rc2 == 0 gives exact zero.
+        const V3 dir{Real(1), Real(0), Real(0)};
+        auto gr = forms::NodeAdjoint<Real>::zero();
+        auto ray = forms::PairSums<Real>::zero();
+        V3 gd = V3::zero();
+        forms::add_ray_vjp<false>(na, dir, {Real(0), Real(0)}, true, u * scale, gr, gd, ray);
+        TENUON_TEST_CHECK(length(ray.v) == Real(0));
+        TENUON_TEST_CHECK(length(gr.value(na)) == Real(0));
+        TENUON_TEST_CHECK(length(gd) == Real(0) && ray.core == Real(0));
+
+        // Check FP64 reciprocal range guard (2^-900, 2^900) used by compact VJP forms.
+        if constexpr (kDouble) {
+            TENUON_TEST_CHECK(forms::vjp_rcp_in_range(1.0e-270));
+            TENUON_TEST_CHECK(!forms::vjp_rcp_in_range(1.0e-280));
+            TENUON_TEST_CHECK(!forms::vjp_rcp_in_range(1.0e-300));
+            TENUON_TEST_CHECK(!forms::vjp_rcp_in_range(0.0));
+            TENUON_TEST_CHECK(!forms::vjp_rcp_in_range(std::ldexp(1.0, 900)));
+            TENUON_TEST_CHECK(forms::vjp_rcp_in_range(std::ldexp(1.0, 899)));
+            // Near-collinear FP64 segment with 1e-300 < z < 2^-900 uses safe division (not reciprocal_f64).
+            const V3 p_tiny{0.5, 1.0e-145, 0.0};
+            const auto na_t = forms::make_path_node(p_tiny - a, forms::fused_dot(p_tiny - a, p_tiny - a));
+            const auto nb_t = forms::make_path_node(p_tiny - b, forms::fused_dot(p_tiny - b, p_tiny - b));
+            const V3 u_t{0.3, -0.7, 0.0};
+            auto ga_t = forms::NodeAdjoint<Real>::zero();
+            auto gb_t = forms::NodeAdjoint<Real>::zero();
+            auto sums_t = forms::PairSums<Real>::zero();
+            Real along_t = 0.0;
+            V3 gr0_t = V3::zero();
+            forms::add_segment_vjp(na_t, nb_t, leg, forms::fused_dot(leg, leg), {0.0, 0.0}, true, u_t * scale, ga_t,
+                                   gb_t, sums_t, along_t, gr0_t);
+            V3 rp_t = V3::zero(), ra_t = V3::zero(), rb_t = V3::zero();
+            Real rc_t = 0.0;
+            const V3 rv_t = eval_seg_scully_vjp(p_tiny, a, b, 0.0, floor, u_t, rp_t, ra_t, rb_t, rc_t);
+            TENUON_TEST_CHECK(std::isfinite(sums_t.v.x) && std::isfinite(sums_t.v.y) && std::isfinite(sums_t.v.z));
+            TENUON_TEST_CHECK(length(sums_t.v * scale - rv_t) <= tol * length(rv_t));
+            TENUON_TEST_CHECK(std::isfinite(ga_t.value(na_t).y) && std::isfinite(gb_t.value(nb_t).y));
+        }
     }
 }
 

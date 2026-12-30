@@ -44,6 +44,27 @@
 namespace tenuon::ops::detail {
 
 template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real vjp_forms_floor() noexcept {
+    if constexpr (sizeof(Real) == 4) {
+        return static_cast<Real>(1.0e-30);
+    } else {
+        return static_cast<Real>(1.0e-300);
+    }
+}
+
+/// True when v is inside the normal range (2^-900, 2^900) required by reciprocal_f64.
+/// Always true for float32 because float32 uses standard division.
+template <typename Real>
+[[nodiscard]] TENUON_HD TENUON_FORCEINLINE bool vjp_rcp_in_range(Real v) noexcept {
+    if constexpr (sizeof(Real) == sizeof(double)) {
+        const std::uint32_t h = static_cast<std::uint32_t>(high_word_f64(static_cast<double>(v)));
+        return (h - ((1023U - 899U) << 20)) < (1799U << 20);
+    } else {
+        return true;
+    }
+}
+
+template <typename Real>
 [[nodiscard]] TENUON_HD TENUON_FORCEINLINE Real vjp_reciprocal(Real v) noexcept {
     if constexpr (sizeof(Real) == sizeof(double)) {
         return reciprocal_f64(v);
@@ -193,7 +214,14 @@ TENUON_HD TENUON_FORCEINLINE void add_segment_vjp(
     const Real x = outside ? (before ? a.d : b.d) : cc;
     const Real z = M::mul_add(rc.c, scale, x);
     const Real ie = vjp_reciprocal(e);
-    const Real iz = (active & (z > Real(0))) ? vjp_reciprocal(z) : Real(0);
+    Real iz = Real(0);
+    if (active & (z > vjp_forms_floor<Real>())) {
+        if constexpr (sizeof(Real) == sizeof(double)) {
+            iz = vjp_rcp_in_range(z) ? vjp_reciprocal(z) : (Real(1) / z);
+        } else {
+            iz = vjp_reciprocal(z);
+        }
+    }
 
     const Real gk = fused_dot(u, c);
     const Real j = a.i + b.i;
@@ -238,7 +266,8 @@ template <bool NEGATIVE, typename Real>
 TENUON_HD TENUON_FORCEINLINE void add_ray_vjp(
     const PathNode<Real>& a, const tenuon::core::Vec3<Real>& dir, const CoreRadius<Real>& rc,
     bool active, const tenuon::core::Vec3<Real>& u, NodeAdjoint<Real>& ga,
-    tenuon::core::Vec3<Real>& g_dir, PairSums<Real>& sums) noexcept {
+    tenuon::core::Vec3<Real>& g_dir, PairSums<Real>& sums,
+    unsigned int* fallback = nullptr, unsigned int fallback_bit = 0U) noexcept {
     using M = tenuon::core::Math<Real>;
     const auto c = NEGATIVE ? fused_cross(a.r, dir) : fused_cross(dir, a.r);
     const Real s = fused_dot(dir, a.r);
@@ -247,7 +276,19 @@ TENUON_HD TENUON_FORCEINLINE void add_ray_vjp(
     const Real e = a.n + M::abs(s);
     const Real z = (behind ? a.d : cc) + rc.c;
     const Real ie = vjp_reciprocal(e);
-    const Real iz = (active & (z > Real(0))) ? vjp_reciprocal(z) : Real(0);
+    const bool z_pos = z > vjp_forms_floor<Real>();
+    Real iz = Real(0);
+    if (fallback != nullptr) {
+        const bool oob = active & z_pos & !vjp_rcp_in_range(z);
+        *fallback |= oob ? fallback_bit : 0U;
+        iz = ((active & z_pos) & !oob) ? vjp_reciprocal(z) : Real(0);
+    } else if (active & z_pos) {
+        if constexpr (sizeof(Real) == sizeof(double)) {
+            iz = vjp_rcp_in_range(z) ? vjp_reciprocal(z) : (Real(1) / z);
+        } else {
+            iz = vjp_reciprocal(z);
+        }
+    }
 
     const Real gk = fused_dot(u, c);
     const Real q = (behind ? ie : e) * iz;

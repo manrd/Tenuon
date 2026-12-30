@@ -667,7 +667,7 @@ void biot_savart_2d_proj_cpu_avx512(
                 const __m512d g_fac = _mm512_set1_pd(inv_2pi_s * sources.strength[j]);
                 const __m512d fac = _mm512_div_pd(g_fac, _mm512_max_pd(denom, tiny));
                 const __mmask8 mask = _mm512_cmp_pd_mask(denom, zero, _CMP_GT_OQ);
-                acc = _mm512_fmadd_pd(vn, _mm512_maskz_mov_pd(mask, fac), acc);
+                acc = _mm512_mask3_fmadd_pd(vn, fac, acc, mask);
             }
             _mm512_storeu_pd(out + i_base, acc);
             if (ns > 0) {

@@ -1316,3 +1316,80 @@ def test_biot_savart_nan_and_inf_consistency_cpu(dtype):
             q[1:2], n[1:2], p, g_both, (1.0, 0.0, 0.0), rc2, accumulate="compensated"
         )
         assert np.isnan(out_both[0])
+
+
+def test_2d_proj_special_source_coords_simd_parity():
+    """NaN and Inf source coordinates in biot_savart_2d_proj match scalar CPU across SIMD paths."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+
+    script = r"""
+import sys
+import numpy as np
+from tenuon import ops
+
+rng = np.random.default_rng(808)
+q = rng.normal(size=(16, 3))
+n = rng.normal(size=(16, 3))
+p_nan = rng.normal(size=(8, 3))
+p_nan[2, 0] = np.nan
+p_inf = rng.normal(size=(8, 3))
+p_inf[5, 1] = np.inf
+g = rng.normal(size=8)
+rc2 = np.full(8, 0.05)
+out_nan = ops.biot_savart_2d_proj(q, n, p_nan, g, (0.3, -0.4, 0.8), rc2)
+out_inf = ops.biot_savart_2d_proj(q, n, p_inf, g, (0.3, -0.4, 0.8), rc2)
+np.savez(sys.argv[1], out_nan=out_nan, out_inf=out_inf)
+"""
+    outs = []
+    with tempfile.TemporaryDirectory() as td:
+        for flag in ("0", "1"):
+            path = os.path.join(td, f"proj_{flag}.npz")
+            env = dict(os.environ)
+            env["TENUON_DISABLE_AVX2"] = flag
+            subprocess.run([sys.executable, "-c", script, path], check=True, env=env)
+            with np.load(path) as data:
+                outs.append((data["out_nan"], data["out_inf"]))
+    assert np.all(np.isfinite(outs[0][0])) and np.all(np.isfinite(outs[1][0]))
+    np.testing.assert_allclose(outs[0][0], outs[1][0], rtol=1e-13, atol=1e-14)
+    assert np.array_equal(np.isnan(outs[0][1]), np.isnan(outs[1][1]))
+    np.testing.assert_allclose(outs[0][1], outs[1][1], rtol=1e-13, atol=1e-14)
+    if "cuda" in tenuon.available_backends():
+        torch = pytest.importorskip("torch")
+        if torch.cuda.is_available():
+            rng = np.random.default_rng(808)
+            q = rng.normal(size=(16, 3))
+            n = rng.normal(size=(16, 3))
+            p_nan = rng.normal(size=(8, 3))
+            p_nan[2, 0] = np.nan
+            p_inf = rng.normal(size=(8, 3))
+            p_inf[5, 1] = np.inf
+            g = rng.normal(size=8)
+            rc2 = np.full(8, 0.05)
+            qt, nt_t, gt, rc2t = (torch.from_numpy(a).cuda() for a in (q, n, g, rc2))
+            gpu_nan = ops.biot_savart_2d_proj(
+                qt, nt_t, torch.from_numpy(p_nan).cuda(), gt, (0.3, -0.4, 0.8), rc2t
+            ).cpu().numpy()
+            gpu_inf = ops.biot_savart_2d_proj(
+                qt, nt_t, torch.from_numpy(p_inf).cuda(), gt, (0.3, -0.4, 0.8), rc2t
+            ).cpu().numpy()
+            assert np.all(np.isfinite(gpu_nan))
+            np.testing.assert_allclose(gpu_nan, outs[1][0], rtol=1e-13, atol=1e-14)
+            assert np.array_equal(np.isnan(gpu_inf), np.isnan(outs[1][1]))
+
+
+def test_2d_proj_vjp_coincident_zero_core_cpu():
+    """Coincident target-source pairs with rc2 == 0 return finite zero gradients on CPU."""
+    for dtype in (np.float64, np.float32):
+        # Include 5 targets to exercise both the 4-wide AVX2 loop and the scalar tail.
+        p = np.zeros((5, 3), dtype=dtype)
+        n = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=dtype), (5, 1))
+        s = np.zeros((1, 3), dtype=dtype)
+        g = np.ones(1, dtype=dtype)
+        adj = np.ones(5, dtype=dtype)
+        grads = ops.biot_savart_2d_proj_vjp(p, n, s, g, (1.0, 0.0, 0.0), adj, rc2=0.0)
+        for arr in grads:
+            assert np.all(np.isfinite(arr))
+            assert np.all(arr == 0.0)

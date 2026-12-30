@@ -595,7 +595,7 @@ __global__ void __launch_bounds__(kBatchWaves * kLanes) batch_line_sum_compact_k
             const std::size_t e = static_cast<std::size_t>(k) * static_cast<std::size_t>(nt) + static_cast<std::size_t>(i);
             if (args.parts != nullptr) {
                 args.parts[static_cast<std::size_t>(blockIdx.y) * values + e] =
-                    nan_q ? ErrorSum{std::numeric_limits<double>::quiet_NaN(), 0.0} : total;
+                    nan_q ? ErrorSum{std::numeric_limits<float>::quiet_NaN(), 0.0f} : total;
             } else {
                 args.out[e] = nan_q ? std::numeric_limits<float>::quiet_NaN() : scaled_value(total, kInv2Pi);
             }
@@ -631,6 +631,35 @@ __global__ void add_error_sums_kernel(
     out[e] = scaled_value(total, factor);
 }
 
+/// Maximum batch cases per kernel launch so grid.z stays within 65535.
+inline constexpr std::int64_t kMaxBatchCases = std::int64_t{65535} * kBatchCases;
+
+[[nodiscard]] inline BatchPathArguments offset_batch_args(
+    BatchPathArguments args, std::int64_t k_base, Index k_chunk, std::size_t per_case_out) noexcept {
+    const std::size_t base = static_cast<std::size_t>(k_base);
+    const std::size_t ns = static_cast<std::size_t>(args.sources.size);
+    if (args.strength != nullptr) {
+        args.strength += base * ns;
+    }
+    if (args.ray_dir != nullptr) {
+        args.ray_dir += base * (args.ray_dir_per_source ? ns : 1U) * 3U;
+    }
+    args.out += base * per_case_out;
+    args.n_batch = k_chunk;
+    return args;
+}
+
+[[nodiscard]] inline BatchLineArguments offset_batch_args(
+    BatchLineArguments args, std::int64_t k_base, Index k_chunk, std::size_t per_case_out) noexcept {
+    const std::size_t base = static_cast<std::size_t>(k_base);
+    const std::size_t ns = static_cast<std::size_t>(args.sources.size);
+    args.strength += base * ns;
+    args.axis += base * 3U;
+    args.out += base * per_case_out;
+    args.n_batch = k_chunk;
+    return args;
+}
+
 /// Launch a sum kernel over the sources. values is the number of output numbers of the batch. The
 /// kernel writes complete sums, or partial sums when several blocks share a target.
 template <typename Arguments, typename Launch>
@@ -638,24 +667,34 @@ void launch_batch_sums(
     Arguments args, std::size_t values, const FloatPair& factor, const detail::RowSlices& slices,
     const tenuon::core::Stream& stream, const Launch& launch) {
     using detail::blocks_for;
-    args.slice = static_cast<Index>(slices.size);
-    const dim3 grid(blocks_for(args.targets.size, kLanes), static_cast<unsigned int>(slices.count),
-                    blocks_for(args.n_batch, kBatchCases));
-    if (slices.count == 1) {
-        launch(grid, args);
-        TENUON_GPU_CHECK(cudaGetLastError());
+    if (args.n_batch <= 0) {
         return;
     }
+    const std::size_t per_case = values / static_cast<std::size_t>(args.n_batch);
+    const std::int64_t total_batch = args.n_batch;
     constexpr int kBlock = 128;
-    tenuon::core::ScratchArena arena(stream.backend());
-    auto parts = arena.allocate<ErrorSum>(static_cast<std::size_t>(slices.count) * values, stream);
-    args.parts = parts.data();
-    launch(grid, args);
-    TENUON_GPU_CHECK(cudaGetLastError());
-    add_error_sums_kernel<float>
-        <<<blocks_for(static_cast<std::int64_t>(values), kBlock), kBlock, 0, stream.native_handle()>>>(
-            parts.data(), values, static_cast<Index>(slices.count), factor, args.out);
-    TENUON_GPU_CHECK(cudaGetLastError());
+    for (std::int64_t k_base = 0; k_base < total_batch; k_base += kMaxBatchCases) {
+        const Index k_chunk = static_cast<Index>(std::min<std::int64_t>(total_batch - k_base, kMaxBatchCases));
+        Arguments chunk_args = offset_batch_args(args, k_base, k_chunk, per_case);
+        const std::size_t chunk_values = static_cast<std::size_t>(k_chunk) * per_case;
+        chunk_args.slice = static_cast<Index>(slices.size);
+        const dim3 grid(blocks_for(chunk_args.targets.size, kLanes), static_cast<unsigned int>(slices.count),
+                        blocks_for(chunk_args.n_batch, kBatchCases));
+        if (slices.count == 1) {
+            launch(grid, chunk_args);
+            TENUON_GPU_CHECK(cudaGetLastError());
+            continue;
+        }
+        tenuon::core::ScratchArena arena(stream.backend());
+        auto parts = arena.allocate<ErrorSum>(static_cast<std::size_t>(slices.count) * chunk_values, stream);
+        chunk_args.parts = parts.data();
+        launch(grid, chunk_args);
+        TENUON_GPU_CHECK(cudaGetLastError());
+        add_error_sums_kernel<float>
+            <<<blocks_for(static_cast<std::int64_t>(chunk_values), kBlock), kBlock, 0, stream.native_handle()>>>(
+                parts.data(), chunk_values, static_cast<Index>(slices.count), factor, chunk_args.out);
+        TENUON_GPU_CHECK(cudaGetLastError());
+    }
 }
 
 /// Slices of the sources for a sum kernel: about `waves` waves for each SIMD unit, and at least
@@ -699,38 +738,48 @@ void batch_line_sum_compact_rocm(const BatchLineArguments& args, const tenuon::c
 template <int TARGETS = 4>
 void batch_path_entries_compact_rocm(BatchPathArguments args, const tenuon::core::Stream& stream) {
     using detail::blocks_for;
+    if (args.n_batch <= 0) {
+        return;
+    }
     const std::int64_t nt = args.targets.size;
     const std::int64_t row = static_cast<std::int64_t>(args.sources.size) * (args.normals != nullptr ? 1 : 3);
+    const std::size_t per_case = static_cast<std::size_t>(nt) * static_cast<std::size_t>(row);
     const RowOrder order = row_order(row, nt, TARGETS);
-    // All cases have the same position of the lines when a case has complete lines.
-    const bool wide = memory_is_limit(row * nt * args.n_batch) && (args.n_batch == 1 || nt * row % kLineColumns == 0) &&
-                      order.distance * order.groups < (std::int64_t{1} << 31) / TARGETS;
-    const std::int64_t row_groups = wide ? order.distance * order.groups : (nt + TARGETS - 1) / TARGETS;
-    const unsigned int columns = wide ? blocks_for(args.sources.size + std::int64_t{kLineColumns - 1}, kLineColumns)
-                                      : blocks_for(args.sources.size, kLanes);
-    const unsigned int groups = blocks_for(args.n_batch, kBatchCases);
-    const std::int64_t tiles = static_cast<std::int64_t>(columns) * groups;
-    // Fewer waves with 64 sources than with 32 sources are in a SIMD unit at the same time, so an equal
-    // load needs shorter waves.
-    const std::int64_t waves = wide ? 64 : 24;
-    const std::int64_t slices = std::clamp<std::int64_t>((waves * fixed::simd_count() + tiles - 1) / tiles, 1, 65535);
-    args.slice = static_cast<Index>((row_groups + slices - 1) / slices);
-    args.row_distance = static_cast<Index>(order.distance);
-    args.row_groups = static_cast<Index>(order.groups);
-    const dim3 grid(columns, blocks_for(row_groups, args.slice), groups);
-    const auto launch = [&]<bool WIDE>() {
-        if (args.normals != nullptr) {
-            batch_path_entries_compact_kernel<true, TARGETS, WIDE><<<grid, kLanes, 0, stream.native_handle()>>>(args);
+    const std::int64_t total_batch = args.n_batch;
+    for (std::int64_t k_base = 0; k_base < total_batch; k_base += kMaxBatchCases) {
+        const Index k_chunk = static_cast<Index>(std::min<std::int64_t>(total_batch - k_base, kMaxBatchCases));
+        BatchPathArguments chunk_args = offset_batch_args(args, k_base, k_chunk, per_case);
+        // All cases have the same position of the lines when a case has complete lines.
+        const bool wide = memory_is_limit(row * nt * chunk_args.n_batch) &&
+                          (chunk_args.n_batch == 1 || nt * row % kLineColumns == 0) &&
+                          order.distance * order.groups < (std::int64_t{1} << 31) / TARGETS;
+        const std::int64_t row_groups = wide ? order.distance * order.groups : (nt + TARGETS - 1) / TARGETS;
+        const unsigned int columns = wide ? blocks_for(chunk_args.sources.size + std::int64_t{kLineColumns - 1}, kLineColumns)
+                                          : blocks_for(chunk_args.sources.size, kLanes);
+        const unsigned int groups = blocks_for(chunk_args.n_batch, kBatchCases);
+        const std::int64_t tiles = static_cast<std::int64_t>(columns) * groups;
+        // Fewer waves with 64 sources than with 32 sources are in a SIMD unit at the same time, so an equal
+        // load needs shorter waves.
+        const std::int64_t waves = wide ? 64 : 24;
+        const std::int64_t slices = std::clamp<std::int64_t>((waves * fixed::simd_count() + tiles - 1) / tiles, 1, 65535);
+        chunk_args.slice = static_cast<Index>((row_groups + slices - 1) / slices);
+        chunk_args.row_distance = static_cast<Index>(order.distance);
+        chunk_args.row_groups = static_cast<Index>(order.groups);
+        const dim3 grid(columns, blocks_for(row_groups, chunk_args.slice), groups);
+        const auto launch = [&]<bool WIDE>() {
+            if (chunk_args.normals != nullptr) {
+                batch_path_entries_compact_kernel<true, TARGETS, WIDE><<<grid, kLanes, 0, stream.native_handle()>>>(chunk_args);
+            } else {
+                batch_path_entries_compact_kernel<false, TARGETS, WIDE><<<grid, kLanes, 0, stream.native_handle()>>>(chunk_args);
+            }
+        };
+        if (wide) {
+            launch.template operator()<true>();
         } else {
-            batch_path_entries_compact_kernel<false, TARGETS, WIDE><<<grid, kLanes, 0, stream.native_handle()>>>(args);
+            launch.template operator()<false>();
         }
-    };
-    if (wide) {
-        launch.template operator()<true>();
-    } else {
-        launch.template operator()<false>();
+        TENUON_GPU_CHECK(cudaGetLastError());
     }
-    TENUON_GPU_CHECK(cudaGetLastError());
 }
 
 }  // namespace tenuon::ops::compact

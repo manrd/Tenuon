@@ -293,17 +293,60 @@ def test_gpu_2d_proj_vjp_extreme_scales(scale):
 
 
 @pytest.mark.gpu
-def test_gpu_2d_proj_vjp_zero_distance_without_core_is_not_finite():
-    """The quotient has a zero denominator. The CPU and the GPU must both show it."""
+def test_gpu_2d_proj_vjp_zero_distance_without_core_is_zero():
+    """Coincident pairs with rc2 == 0 are skipped and give finite zero gradients on CPU and GPU."""
     torch = _torch()
     p = np.zeros((1, 3))
     n = np.array([[0.0, 0.0, 1.0]])
     one = np.ones(1)
     args = (p, n, p, one, (1.0, 0.0, 0.0), one)
     ref = ops.biot_savart_2d_proj_vjp(*args, rc2=0.0)
-    got = ops.biot_savart_2d_proj_vjp(*(torch.from_numpy(a).to("cuda") if isinstance(a, np.ndarray) else a for a in args), rc2=0.0)
+    got = ops.biot_savart_2d_proj_vjp(
+        *(torch.from_numpy(a).to("cuda") if isinstance(a, np.ndarray) else a for a in args), rc2=0.0
+    )
     for g, r in zip(got, ref, strict=True):
-        assert np.array_equal(np.isfinite(g.cpu().numpy()), np.isfinite(r))
+        gn = g.cpu().numpy()
+        assert np.all(np.isfinite(r)) and np.all(np.isfinite(gn))
+        assert np.all(r == 0.0) and np.all(gn == 0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_gpu_vjp_collinear_interior_zero_core(dtype):
+    """Target on a segment interior with rc2 == 0 gives finite gradients matching CPU."""
+    ns = 4
+    nt = 4
+    # Use exact binary coordinates so every midpoint lies exactly on its segment in FP32 and FP64.
+    seg_a = np.array([[0.0, 0.0, 0.0], [2.0, 0.5, 0.5], [0.5, 2.0, -0.5], [2.0, 2.5, 1.0]])
+    seg_b = seg_a + np.array([[1.0, 0.0, 0.0], [1.0, 0.5, -0.5], [1.0, -0.5, 0.5], [1.0, 0.5, 0.5]])
+    end_a = seg_a.copy()
+    end_b = seg_b.copy()
+    targets = 0.5 * (seg_a + seg_b)
+    rng = np.random.default_rng(909)
+    ray_dir = rng.normal(size=(ns, 3))
+    ray_dir /= np.linalg.norm(ray_dir, axis=1, keepdims=True)
+    d = {
+        "targets": np.ascontiguousarray(targets),
+        "target_vec": np.ascontiguousarray(rng.normal(size=(nt, 3))),
+        "seg_a": np.ascontiguousarray(seg_a),
+        "seg_b": np.ascontiguousarray(seg_b),
+        "end_a": np.ascontiguousarray(end_a),
+        "end_b": np.ascontiguousarray(end_b),
+        "ray_dir": np.ascontiguousarray(ray_dir),
+        "src_rc2": np.zeros(ns, dtype=np.float64),
+        "target_rc2": np.zeros(nt, dtype=np.float64),
+        "src_group": np.zeros(ns, dtype=np.int64),
+        "target_group": np.zeros(nt, dtype=np.int64),
+        "target_id": np.full(nt, -1, dtype=np.int64),
+        "src_id": np.arange(ns, dtype=np.int64),
+        "target_edge": np.zeros(nt, dtype=np.int64),
+        "edge_a": np.zeros(ns, dtype=np.int64),
+        "edge_b": np.zeros(ns, dtype=np.int64),
+        "weight": np.ascontiguousarray(rng.normal(size=ns)),
+        "col_index": np.arange(ns, dtype=np.int64),
+        "adj_matrix": np.ascontiguousarray(rng.normal(size=(nt, ns))),
+    }
+    _check(d, tol=1e-12 if dtype == "float64" else 1e-5, dtype=dtype)
 
 
 def _short_far_vjp_case(nt: int = 8, ns: int = 8, seed: int = 101) -> dict:

@@ -193,7 +193,8 @@ inline hipError_t cudaEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t s
 #endif  // TENUON_ROCM_ENABLED && !TENUON_CUDA_ENABLED
 
 // Portable warp shuffle and sync helpers for CUDA and AMD ROCm/HIP kernels.
-// On AMD HIP, wave32 and wave64 lanes run in lockstep so TENUON_SYNCWARP() is a no-op.
+// On AMD HIP, TENUON_SYNCWARP() emits a wave barrier and compiler memory barrier
+// on device passes, and is a no-op on the host pass.
 // Passing width=32 keeps 32-lane logical warp shuffles safe on both wave32 and wave64.
 // The host pass of the HIP compiler also instantiates kernel templates, so the HIP
 // helpers exist in both passes of a device translation unit.
@@ -208,7 +209,15 @@ __device__ __forceinline__ T tenuon_shfl(T val, int src_lane) noexcept {
     return __shfl(val, src_lane, 32);
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+#define TENUON_SYNCWARP()                                                                   \
+    do {                                                                                    \
+        __builtin_amdgcn_wave_barrier();                                                    \
+        __asm__ volatile("" ::: "memory");                                                  \
+    } while (0)
+#else
 #define TENUON_SYNCWARP() ((void)0)
+#endif
 #elif defined(__CUDA_ARCH__)
 template <typename T>
 __device__ __forceinline__ T tenuon_shfl_down(T val, int delta) noexcept {
