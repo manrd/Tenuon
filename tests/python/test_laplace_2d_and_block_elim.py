@@ -253,22 +253,27 @@ def test_laplace_2d_and_block_elim_avx2_matches_scalar_subprocess():
         pytest.skip("AVX2+FMA3 disabled in current environment")
 
     script = r"""
+import sys
 import numpy as np
 from tenuon import _tenuon, ops
-from tests.python.test_laplace_2d_and_block_elim import _make_segments, _make_block_dag_case
 
-seg_start, seg_end = _make_segments(19, seed=5)
-rng = np.random.default_rng(11)
-targets = np.column_stack([rng.uniform(-0.5, 1.5, 17), rng.uniform(0.7, 1.9, 17)])
-s1 = rng.standard_normal(19)
-s2 = rng.standard_normal(19)
-sc = rng.standard_normal(19)
-jac, rhs, order, parents = _make_block_dag_case(batch=2, n=13, seed=21)
-ju = rng.standard_normal((2, 39, 13))
-dd_dx = rng.standard_normal((2, 13))
-dd_du = rng.standard_normal((2, 13))
-mat_m = rng.standard_normal((2, 13, 13))
 assert not _tenuon.cpu_has_avx2()
+with np.load(sys.argv[1]) as inp:
+    seg_start = inp["seg_start"]
+    seg_end = inp["seg_end"]
+    targets = inp["targets"]
+    s1 = inp["s1"]
+    s2 = inp["s2"]
+    sc = inp["sc"]
+    jac = inp["jac"]
+    rhs = inp["rhs"]
+    order = inp["order"]
+    parents = inp["parents"]
+    ju = inp["ju"]
+    dd_dx = inp["dd_dx"]
+    dd_du = inp["dd_du"]
+    mat_m = inp["mat_m"]
+
 p1, p2 = ops.laplace_2d_segment_stream_linear(targets, seg_start, seg_end, mirror_y_sign=-1.0)
 pc = ops.laplace_2d_segment_stream_const(targets, seg_start, seg_end, branch="neg_normal", include_theta=True, mirror_y_sign=1.0)
 g1, g2 = ops.laplace_2d_segment_velocity_linear(targets, seg_start, seg_end, mirror_y_sign=-1.0)
@@ -281,17 +286,35 @@ ok = ops.linear_residual_check(jac, rhs, rec)
 jm = jac.copy()
 ops.sparse_dense_chain_update(jm, ju, dd_dx, dd_du, mat_m)
 np.savez(
-    __import__('sys').argv[1],
+    sys.argv[2],
     p1=p1, p2=p2, pc=pc, g1=g1, g2=g2, gc=gc, ve=ve, a=a, b=b, rec=rec, ok=ok, jm=jm,
 )
 """
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
+        in_path = os.path.join(td, "in.npz")
         out_path = os.path.join(td, "scalar.npz")
+        np.savez(
+            in_path,
+            seg_start=seg_start,
+            seg_end=seg_end,
+            targets=targets,
+            s1=s1,
+            s2=s2,
+            sc=sc,
+            jac=jac,
+            rhs=rhs,
+            order=order,
+            parents=parents,
+            ju=ju,
+            dd_dx=dd_dx,
+            dd_du=dd_du,
+            mat_m=mat_m,
+        )
         env = dict(os.environ)
         env["TENUON_DISABLE_AVX2"] = "1"
-        subprocess.run([sys.executable, "-c", script, out_path], check=True, env=env)
+        subprocess.run([sys.executable, "-c", script, in_path, out_path], check=True, env=env)
         with np.load(out_path) as data:
             keys = ("p1", "p2", "pc", "g1", "g2", "gc", "ve", "a", "b", "rec", "ok", "jm")
             for key, avx_arr in zip(keys, res_avx):
