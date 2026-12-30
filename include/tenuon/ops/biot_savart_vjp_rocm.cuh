@@ -429,7 +429,7 @@ __device__ TENUON_FORCEINLINE void add_segment_vjp_compact(
     const Real x = outside ? (before ? a.d : b.d) : cc;
     const Real z = M::mul_add(rc.c, scale, x);
     const bool z_pos = z > vjp_floor<Real>();
-    const bool bad = vjp_is_short_far(a.d, b.d, length_sq) | (z_pos & !vjp_rcp_in_range(z));
+    const bool bad = vjp_is_short_far(a.d, b.d, length_sq) || (z_pos && !vjp_rcp_in_range(z));
     off |= (active & bad) ? (leg << 8) : 0U;
     const Real ie = vjp_reciprocal(e);
     const Real iz = ((active & !bad) & z_pos) ? vjp_reciprocal(z) : Real(0);

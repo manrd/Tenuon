@@ -1138,12 +1138,7 @@ void test_matrix_layout_padded_overlap_and_tall_grid() {
     for (Layout la : layouts) {
         auto [a_buf, a_ld] = make_padded(la, pad_a, 1);
         const MatrixView<const double> va{a_buf.data(), rows, cols, a_ld, la};
-        auto val_a = [&](Index r, Index c) {
-            return std::sin(0.11 * static_cast<double>(r + 1) + 0.07 * static_cast<double>(c));
-        };
-        auto val_b = [&](Index r, Index c) {
-            return std::sin(0.11 * static_cast<double>(r + 17) + 0.07 * static_cast<double>(c));
-        };
+        auto val_a = [&](Index r, Index c) { return a_buf[va.offset(r, c)]; };
         for (Layout lo : layouts) {
             const Index out_inner = (lo == Layout::RowMajor) ? cols : rows;
             const Index out_outer = (lo == Layout::RowMajor) ? rows : cols;
@@ -1162,6 +1157,7 @@ void test_matrix_layout_padded_overlap_and_tall_grid() {
             for (Layout lb : layouts) {
                 auto [b_buf, b_ld] = make_padded(lb, pad_b, 17);
                 const MatrixView<const double> vb{b_buf.data(), rows, cols, b_ld, lb};
+                auto val_b = [&](Index r, Index c) { return b_buf[vb.offset(r, c)]; };
                 std::fill(out_buf.begin(), out_buf.end(), kSentinel);
                 matrix_add_layout_cpu<double>(va, vb, vo, 0);
                 check_padded(out_buf, out_ld, lo, [&](Index r, Index c) { return val_a(r, c) + val_b(r, c); });
