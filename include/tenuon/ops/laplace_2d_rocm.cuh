@@ -299,67 +299,60 @@ __global__ void __launch_bounds__(BLOCK_SIZE) laplace_2d_matrix_kernel(
     using Mask = std::conditional_t<(Op::kMaxGroup > 32), std::uint64_t, std::uint32_t>;
     constexpr int kValues = Op::kOutputs * Op::kRows;
     __shared__ SegmentTarget<Real> sh_target[Op::kMaxGroup];
+    const tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
+    const int count = (n_t - first < group) ? static_cast<int>(n_t - first) : group;
+    load_segment_targets(targets, first, count, sh_target);
     const tenuon::core::Index j =
         static_cast<tenuon::core::Index>(blockIdx.x) * BLOCK_SIZE + static_cast<int>(threadIdx.x);
-    const bool active = j < segs.size;
-    const tenuon::core::Index stride = static_cast<tenuon::core::Index>(gridDim.y) * group;
+    if (j >= segs.size) {
+        return;
+    }
+    const std::int64_t k = 2 * static_cast<std::int64_t>(j);
+    SegmentImage<Real> seg{segs.start[k], segs.start[k + 1], segs.end[k], segs.end[k + 1], false};
     const int passes = (opt.mirror_linear != Real(0)) ? 2 : 1;
-    for (tenuon::core::Index first = static_cast<tenuon::core::Index>(blockIdx.y) * group;
-         first < n_t;
-         first += stride) {
-        const int count = (n_t - first < group) ? static_cast<int>(n_t - first) : group;
-        load_segment_targets(targets, first, count, sh_target);
-        if (active) {
-            const std::int64_t k = 2 * static_cast<std::int64_t>(j);
-            SegmentImage<Real> seg{segs.start[k], segs.start[k + 1], segs.end[k], segs.end[k + 1], false};
-            for (int pass = 0; pass < passes; ++pass) {
-                const Real tol = Op::tolerance(opt, seg.mirrored);
-                SegmentFrameOf<Real> frame;
-                const bool valid = make_segment_frame(
-                    seg.ax, seg.ay, seg.bx, seg.by, (tol > Real(0)) ? tol : Real(0), tol >= Real(0), frame);
-                typename Op::Form form;
-                Op::setup(form, frame, seg, opt);
-                const auto store = [&](int t, const Real (&g)[kValues]) {
-                    std::int64_t at = static_cast<std::int64_t>(first + t) * Op::kRows * segs.size + j;
-                    for (int r = 0; r < Op::kRows; ++r) {
-                        const bool add = seg.mirrored;
-                        const Real w = opt.mirror_linear;
-                        out_1[at] = add ? out_1[at] + w * g[r] : g[r];
-                        if constexpr (Op::kOutputs == 2) {
-                            out_2[at] = add ? out_2[at] + w * g[Op::kRows + r] : g[Op::kRows + r];
-                        }
-                        at += segs.size;
-                    }
-                };
-                sweep_segment<Mask>(
-                    frame, valid, sh_target, count,
-                    [&](int t) {
-                        Real g[kValues];
-                        const bool ok = form.near(frame, sh_target[t].x, sh_target[t].y, g);
-                        if (ok) {
-                            store(t, g);
-                        }
-                        return ok;
-                    },
-                    [&](int t) {
-                        Real g[kValues];
-                        const bool ok = form.far(frame, sh_target[t].x, sh_target[t].y, g);
-                        if (ok) {
-                            store(t, g);
-                        }
-                        return ok;
-                    },
-                    [&](int t) {
-                        Real g[kValues];
-                        Op::reference(sh_target[t].x, sh_target[t].y, seg.geometry(), tol, opt, seg.mirrored, g);
-                        store(t, g);
-                    });
-                seg = SegmentImage<Real>{seg.ax, -seg.ay, seg.bx, -seg.by, true};
+    for (int pass = 0; pass < passes; ++pass) {
+        const Real tol = Op::tolerance(opt, seg.mirrored);
+        SegmentFrameOf<Real> frame;
+        const bool valid = make_segment_frame(
+            seg.ax, seg.ay, seg.bx, seg.by, (tol > Real(0)) ? tol : Real(0), tol >= Real(0), frame);
+        typename Op::Form form;
+        Op::setup(form, frame, seg, opt);
+        const auto store = [&](int t, const Real (&g)[kValues]) {
+            std::int64_t at = static_cast<std::int64_t>(first + t) * Op::kRows * segs.size + j;
+            for (int r = 0; r < Op::kRows; ++r) {
+                const bool add = seg.mirrored;
+                const Real w = opt.mirror_linear;
+                out_1[at] = add ? out_1[at] + w * g[r] : g[r];
+                if constexpr (Op::kOutputs == 2) {
+                    out_2[at] = add ? out_2[at] + w * g[Op::kRows + r] : g[Op::kRows + r];
+                }
+                at += segs.size;
             }
-        }
-        if (first + stride < n_t) {
-            __syncthreads();
-        }
+        };
+        sweep_segment<Mask>(
+            frame, valid, sh_target, count,
+            [&](int t) {
+                Real g[kValues];
+                const bool ok = form.near(frame, sh_target[t].x, sh_target[t].y, g);
+                if (ok) {
+                    store(t, g);
+                }
+                return ok;
+            },
+            [&](int t) {
+                Real g[kValues];
+                const bool ok = form.far(frame, sh_target[t].x, sh_target[t].y, g);
+                if (ok) {
+                    store(t, g);
+                }
+                return ok;
+            },
+            [&](int t) {
+                Real g[kValues];
+                Op::reference(sh_target[t].x, sh_target[t].y, seg.geometry(), tol, opt, seg.mirrored, g);
+                store(t, g);
+            });
+        seg = SegmentImage<Real>{seg.ax, -seg.ay, seg.bx, -seg.by, true};
     }
 }
 
@@ -858,12 +851,26 @@ void launch_segment_matrix(
     typename Op::Real* out_2,
     const tenuon::core::Stream& stream) {
     constexpr int kBlock = 64;
+    constexpr std::int64_t kMaxGridY = 65535;
     const int group = panel_target_group(static_cast<std::int64_t>(n_t) * segs.size, Op::kMaxGroup);
-    const dim3 grid(static_cast<unsigned int>((segs.size + kBlock - 1) / kBlock),
-                    cap_grid_y((static_cast<std::int64_t>(n_t) + group - 1) / group));
-    laplace_2d_matrix_kernel<Op, kBlock>
-        <<<grid, kBlock, 0, stream.native_handle()>>>(targets, n_t, segs, group, opt, out_1, out_2);
-    TENUON_GPU_CHECK(cudaGetLastError());
+    const std::int64_t max_chunk = kMaxGridY * static_cast<std::int64_t>(group);
+    const unsigned int grid_x = static_cast<unsigned int>((segs.size + kBlock - 1) / kBlock);
+    for (std::int64_t base = 0; base < static_cast<std::int64_t>(n_t); base += max_chunk) {
+        const std::int64_t rem = static_cast<std::int64_t>(n_t) - base;
+        const tenuon::core::Index chunk = static_cast<tenuon::core::Index>(rem < max_chunk ? rem : max_chunk);
+        const dim3 grid(grid_x, static_cast<unsigned int>((static_cast<std::int64_t>(chunk) + group - 1) / group));
+        const std::int64_t row_off = base * Op::kRows * static_cast<std::int64_t>(segs.size);
+        laplace_2d_matrix_kernel<Op, kBlock>
+            <<<grid, kBlock, 0, stream.native_handle()>>>(
+                targets + 2 * base,
+                chunk,
+                segs,
+                group,
+                opt,
+                out_1 + row_off,
+                (out_2 != nullptr) ? (out_2 + row_off) : nullptr);
+        TENUON_GPU_CHECK(cudaGetLastError());
+    }
 }
 
 /// Number of targets for each block of the tile kernel. With few targets, the pairs of a wave are
